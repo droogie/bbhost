@@ -17,16 +17,6 @@
 namespace label_landing {
 namespace {
 
-// BBHOST_LABEL_LANDING: 1 (the default) lands, 0 keeps the GPU fills. Windows
-// kept them until v0.2.41, until the thread that polls there (below) had been
-// measured: an RTX 3070 Ti and a Radeon 680M are as fast with either. A fill
-// can be late as a landing never is: into a command buffer the game has begun
-// again since it was recorded (gpu.cpp, fills_retired_locked, counts those).
-const bool g_on = [] {
-    const char* e = std::getenv("BBHOST_LABEL_LANDING");
-    return !(e && e[0] == '0');
-}();
-
 // BBHOST_LABEL_WAIT=block|poll: how the thread waits for the GPU. Block (the
 // driver's wait on the timeline, also for a submission not yet in the queue:
 // a timeline semaphore may be waited on before its signal is submitted) but
@@ -319,7 +309,6 @@ void thread_main() {
 
 }  // namespace
 
-bool on() { return g_on; }
 bool waits_block() { return g_block; }
 void set_before_land(void (*f)(std::uint64_t completed)) {
     for (auto& h : g_before_land) {
@@ -406,7 +395,6 @@ bool wait_landed_past(std::uint64_t seen, std::chrono::microseconds timeout) {
 }
 
 std::string report() {
-    if (!g_on) return "labels written by the GPU as fills at the end of their command buffer (BBHOST_LABEL_LANDING=1: by the host once it has run)";
     std::lock_guard<std::mutex> lk(g_mu);
     std::uint64_t total = 0;
     for (const std::uint64_t n : g_ages) total += n;
@@ -422,7 +410,7 @@ std::string report() {
     };
     char b[720];
     std::snprintf(b, sizeof(b),
-                  "labels written by the host once their submission had run (BBHOST_LABEL_LANDING=1, %s): %llu writes from %llu submissions "
+                  "labels written by the host once their submission had run (%s): %llu writes from %llu submissions "
                   "(%llu of them copies ahead of the labels, %llu KiB), "
                   "%llu landed by the landing thread and %llu by a wait for the GPU (a slot's retirement, a flush, a completion asked); "
                   "%llu polls, %llu waits in the driver (%llu begun before the submission was in the queue); %llu writes to unmapped memory "
@@ -436,8 +424,6 @@ std::string report() {
                   static_cast<unsigned long long>(g_most_writes), pct(0.5), pct(0.99), static_cast<unsigned long long>(g_batches.size()));
     return b;
 }
-
-bool drop_reused() { return g_drop_reused; }
 
 std::string reuse_report() {
     std::lock_guard<std::mutex> lk(g_mu);

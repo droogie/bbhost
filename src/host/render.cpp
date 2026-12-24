@@ -1635,7 +1635,7 @@ bool vb_race_wide_on() { return g_vb_race_level == 3; }
 void vb_race_note_locked(const char* name, std::uint64_t va, std::uint64_t bytes, bool mirrored, std::uint8_t why, std::uint64_t holder) {
     if (!g_vb_race) return;
     static const bool hooked = [] {
-        if (label_landing::on() && g_vb_race_land) label_landing::set_before_land(&vb_race_before_land);
+        if (g_vb_race_land) label_landing::set_before_land(&vb_race_before_land);
         return true;
     }();
     (void)hooked;
@@ -1649,7 +1649,7 @@ void vb_race_note_locked(const char* name, std::uint64_t va, std::uint64_t bytes
     }
     if (watched) {
         std::uint64_t done = 0;
-        if (g.timeline && vkGetSemaphoreCounterValue(g.device, g.timeline, &done) == VK_SUCCESS && done)
+        if (vkGetSemaphoreCounterValue(g.device, g.timeline, &done) == VK_SUCCESS && done)
             vb_race_retired_locked(done - 1);
     }
     if (!bytes || bytes > (16u << 20) || watched > (1u << 20) || !hle_kernel_va_mapped(va, bytes)) return;
@@ -1778,7 +1778,7 @@ void vb_race_retired_locked(std::uint64_t serial) {
             ++g_vb_why_changed[w.why];
             ++g_vb_hands_changed[w.hands & 31];
             if (w.loading) ++g_vb_loading_changed;
-            const bool late = !w.land_checked && label_landing::on() && label_landing::landed() > w.serial;
+            const bool late = !w.land_checked && label_landing::landed() > w.serial;
             if (late) ++g_vb_changed_late;
             if (g_vb_race_log_all && g_vb_changed <= 20000) {
                 // One line a change: what it was, how far behind the GPU ran,

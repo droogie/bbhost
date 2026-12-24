@@ -11,8 +11,8 @@
 // is never made holding the lock, and when it did not run out nothing waits
 // under the lock afterwards: no fence there that has not signalled. The command
 // processor's submissions made meanwhile are its own to retire. A wait that
-// runs out waits for the same submissions under the lock. No timeline, or the
-// switch off: the flush. No GPU: nothing.
+// runs out waits for the same submissions under the lock. The switch off: the
+// flush. No GPU: nothing.
 //
 // Then the timeline's poll (Windows): true at the read that reaches the need,
 // false once the timeout has passed, ~0 past any need.
@@ -46,7 +46,6 @@ struct Model {
     // The queue.
     bool locked = false;
     bool gpu_ok = true;
-    bool has_timeline = true;
     u64 now = 0;               // virtual ns
     int slots = 4;             // the ring
     u64 flushes = 0;           // submissions made (the next one's serial)
@@ -77,7 +76,6 @@ struct Model {
         locked = false;
     }
     bool ok() const { return gpu_ok; }
-    bool timeline() const { return has_timeline; }
     bool ran(u64 s) const { return s < done_at.size() && done_at[s] <= now; }
     bool free_block(int b) const { return b >= static_cast<int>(block_free.size()) || block_free[b]; }  // (never recorded: free)
     void land(u64 s) {
@@ -334,17 +332,7 @@ void cases() {
         check(m.in_flight.size() > 1 && m.in_flight[1] && !m.ran(1), "the command processor's later submission waited for by a run-out catch-up", at);
     }
     {
-        // 9. No timeline: the flush (everything recorded, run and retired, under the lock).
-        Model m;
-        m.has_timeline = false;
-        m.record({0});
-        m.cp_submit();
-        m.record({1});
-        catch_up(m, true, kTimeout, {Way::kFlushed}, ++at);
-        check(m.waits == 0, "a wait on a timeline that is not there", at);
-    }
-    {
-        // 10. BBHOST_GX_CATCH_UP=0: the flush.
+        // 9. BBHOST_GX_CATCH_UP=0: the flush.
         Model m;
         m.record({0});
         m.cp_submit();
@@ -353,14 +341,14 @@ void cases() {
         check(m.waits == 0, "the switch off, yet a wait without the lock", at);
     }
     {
-        // 11. No GPU: nothing done.
+        // 10. No GPU: nothing done.
         Model m;
         m.record({0});
         m.gpu_ok = false;
         catch_up(m, true, kTimeout, {Way::kNothing}, ++at);
     }
     {
-        // 12. The GPU lost while the catch-up waits: nothing retired after (fence_wait_locked waits for nothing more).
+        // 11. The GPU lost while the catch-up waits: nothing retired after (fence_wait_locked waits for nothing more).
         Model m;
         m.record({0});
         m.meanwhile = [](Model& mm) { mm.gpu_ok = false; };
@@ -371,7 +359,7 @@ void cases() {
         check(m.submits - submits0 == 1, "a loss: one submit", at);
     }
     {
-        // 13. A run of catch-ups as the GX threads make them, each between the command processor's jobs, with the
+        // 12. A run of catch-ups as the GX threads make them, each between the command processor's jobs, with the
         //     GPU's speed changing: each leaves the flush's outcome, the ring wraps through them.
         Model m;
         m.slots = 6;

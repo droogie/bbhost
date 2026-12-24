@@ -487,11 +487,11 @@ void tl_gpu_watch(std::uint64_t n, std::uint64_t call, std::uint64_t rec, std::u
     static std::once_flag started;
     static bool timeline = false;
     std::call_once(started, [] {
-        timeline = host_gpu_wait_completed_quiet(0, 0);  // at once with a timeline semaphore
+        timeline = host_gpu_wait_completed_quiet(0, 0);  // at once with a device
         if (timeline) {
             std::thread(tl_gpu_waiter).detach();
         } else {
-            host_log("flip-tg: no timeline semaphore - the frames' GPU completion is not timed");
+            host_log("flip-tg: no device - the frames' GPU completion is not timed");
         }
     });
     if (!timeline) return;
@@ -741,21 +741,14 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
                  static_cast<unsigned long long>(now.transfers - last.transfers),
                  static_cast<unsigned long long>(now.transfer_batches - last.transfer_batches), hle_gnm_flush_reasons().c_str());
         {
-            // The labels over the window: the GPU's fills into guest memory (BBHOST_LABEL_LANDING=0)
-            // by what they write, the writes the host landed, and the host completions stored in their place.
+            // The labels over the window: the writes the host landed, and the host completions stored in the place of others.
             static GpuLabelCounts last_l{};
             static DecompGxReclaimCounts last_r{};
             const GpuLabelCounts l = host_gpu_label_counts();
             const DecompGxReclaimCounts r = decomp_gx_reclaim_counts();
-            host_log("  labels: GPU fills into guest memory %llu in %llu batches (onto command-arena chunk markers %llu, 4-byte 4s %llu, "
-                     "others %llu); writes landed by the host %llu; host completions stored %llu (%llu timeline values read for them); "
+            host_log("  labels: writes landed by the host %llu; host completions stored %llu (%llu timeline values read for them); "
                      "GX's block pool: walks %llu, from an empty pool %llu (%llu freeing nothing at first, %llu steps a submission at a time)",
-                     static_cast<unsigned long long>((l.fills_marker + l.fills_four + l.fills_other) -
-                                                     (last_l.fills_marker + last_l.fills_four + last_l.fills_other)),
-                     static_cast<unsigned long long>(l.fill_batches - last_l.fill_batches),
-                     static_cast<unsigned long long>(l.fills_marker - last_l.fills_marker),
-                     static_cast<unsigned long long>(l.fills_four - last_l.fills_four),
-                     static_cast<unsigned long long>(l.fills_other - last_l.fills_other), static_cast<unsigned long long>(l.landed - last_l.landed),
+                     static_cast<unsigned long long>(l.landed - last_l.landed),
                      static_cast<unsigned long long>(l.completions - last_l.completions),
                      static_cast<unsigned long long>(l.completion_reads - last_l.completion_reads),
                      static_cast<unsigned long long>(r.walks - last_r.walks), static_cast<unsigned long long>(r.empty_walks - last_r.empty_walks),

@@ -476,8 +476,6 @@ std::uint64_t host_gpu_completed_submits();
 // The same without the GPU lock, as last stored (it may trail by a retirement):
 // for a recording thread that must not wait on the renderer.
 std::uint64_t host_gpu_completed_submits_seen();
-// BBHOST_ARENA_WATCH: logs where va resolves and which recent deferred writes carried value.
-void host_gpu_explain_value(std::uint64_t va, std::uint64_t value);
 // GDS counters (gcn::TranslateOptions::gds_counters; BBHOST_GDS_COUNTERS=0
 // turns them off, and GDS is dropped as before).
 bool host_gpu_gds_counters();
@@ -1110,13 +1108,12 @@ std::uint64_t host_gpu_work_needs();
 std::uint64_t host_gpu_submissions_completed();
 // host_gpu_wait_completed (below) without landing the labels it reaches: a diagnostic's
 // (BBHOST_FLIP_TIMELINE=2 times each frame's GPU completion without moving
-// when the game sees its labels). False without a timeline semaphore.
+// when the game sees its labels). False with no device.
 bool host_gpu_wait_completed_quiet(std::uint64_t need, std::uint64_t timeout_ns);
 // The GPU's PCI vendor (0x10de NVIDIA, 0x1002 AMD, 0x8086 Intel); 0 before the device is made.
 std::uint32_t host_gpu_vendor_id();
 // Sleeps until `need` submissions have finished (the timeline semaphore) or
-// `timeout_ns` passed: true when they have. False at once without a timeline
-// (the caller polls host_gpu_submissions_completed as before).
+// `timeout_ns` passed: true when they have. False at once with no device (yet).
 bool host_gpu_wait_completed(std::uint64_t need, std::uint64_t timeout_ns);
 // The same wait at a named site, counted by site - the waits, those whose value bb-submit had not handed to the driver
 // yet when they began, those that ran out, their time (host_gpu_timeline_sites_report).
@@ -1142,12 +1139,10 @@ void host_gpu_completion_token(int kind, std::uint64_t va);
 // whose submission has run stored - the timeline's value read, never waited
 // on, and those submissions' labels landed first.
 void host_gpu_apply_completions();
-// The labels' counts so far, for the 300-flip lines: GPU fills into guest
-// memory by what they write - onto command-arena chunk markers, 4-byte 4s (GX's
-// block-pool releases), others - and the batches they came in; writes the host
-// landed; host completions stored, and the timeline values read for them.
+// The labels' counts so far, for the 300-flip lines: writes the host landed;
+// host completions stored, and the timeline values read for them.
 struct GpuLabelCounts {
-    std::uint64_t fills_marker = 0, fills_four = 0, fills_other = 0, fill_batches = 0, landed = 0, completions = 0, completion_reads = 0;
+    std::uint64_t landed = 0, completions = 0, completion_reads = 0;
 };
 GpuLabelCounts host_gpu_label_counts();
 const char* host_present_step(double& seconds);  // window.cpp: what the presenting thread is doing  // BBHOST_STALL_TEST: hold the renderer, as a frame dump does

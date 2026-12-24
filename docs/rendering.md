@@ -102,41 +102,33 @@ Steam Deck).
 
 **Labels.** A submission carries its labels, and a thread of the host's,
 `bb-labels`, writes them into guest memory in the order the command processor
-made them once the timeline semaphore says the submission has run: the
-queue's order holds without barriers between fills, and a label's memory
-needs no import. A submission counts as completed for the rest of bbhost only
-once its labels are in memory, and the command arena's acquire, waiting for a
-chunk, looks again as each label lands. The game's occlusion counts land the
-same way, ahead of the labels: the GPU leaves each query's running total in a
-buffer of bbhost's, and the host writes it into the game's query block, a
-begin clearing the block as it lands. So no query needs its block imported or
-a copy on the GPU to clear it, which ended the render pass at every begin, and
-the culling tests are drawn in one pass (`BBHOST_OCCLUSION_LANDED=0`: written
-by the GPU, as where the labels are GPU fills; `=compare`: written by the GPU
-and checked against what the host would write). The thread waits in the
-driver, or polls on Windows (`BBHOST_LABEL_WAIT`), where NVIDIA's driver holds
-its lock through that wait. `BBHOST_LABEL_LANDING=0` leaves the labels to the
-GPU, as fills at the end of their submission's command buffer: on Windows that
-was the default until v0.2.41. The two are as fast there: on the Radeon 8060S
-(AMD's driver, the GPU the limit at 640x360) fills 200.0 and 200.8 fps, landed
-with the thread polling 199.6 and 200.9, waiting in the driver
-(`BBHOST_LABEL_WAIT=block`, no lock trouble on AMD's driver) 201.2 and 201.0 -
-2.5 million writes from 146,000 submissions in a 100-s run, landed 5.4-5.6 ms
-after the submit (p99 7.4 ms); on a laptop's GeForce RTX 3070 Ti at 1080p,
-Old and Central Yharnam, 150.8 and 155.1 fps with the fills and 153.0 and
-156.0 landed; on its Radeon 680M at 960x540 within 0.6% in four places. A
-label meant for a command buffer the game has begun writing again since the
-label's submission - YEBIS cycles two command buffers and reuses one without
-waiting for the GPU, so a GPU running behind lands the old round's fences on
-the new round's packets - is counted and not written: what it was written for
-is gone (`BBHOST_LABEL_REUSED_DROP=0` writes it anyway). As GPU fills, only
-those found reused when the fill is recorded can be left out; one the GPU
-gets to late goes into the new round's packets, a few to 150 of them in five
-of eight players' runs on Windows, just after an area's or a setting's new
-textures were made - which is why the host writes them there too since
-v0.2.42. The chunk rounds this needs come from the host command lists, and
-the exit report counts what was found (and the CP what it lost: a wait no
-value could pass, a token without its magic).
+made them once the timeline semaphore says the submission has run: the order is
+the queue's, and a label's memory needs no import. A submission counts as
+completed for the rest of bbhost only once its labels are in memory, and the
+command arena's acquire, waiting for a chunk, looks again as each label lands.
+The game's occlusion counts land the same way, ahead of the labels: the GPU
+leaves each query's running total in a buffer of bbhost's, and the host writes
+it into the game's query block, a begin clearing the block as it lands. So no
+query needs its block imported or a copy on the GPU to clear it, which ended the
+render pass at every begin, and the culling tests are drawn in one pass
+(`BBHOST_OCCLUSION_LANDED=0`: written by the GPU; `=compare`: written by the GPU
+and checked against what the host would write). The thread waits in the driver,
+or polls on Windows (`BBHOST_LABEL_WAIT`), where NVIDIA's driver holds its lock
+through that wait. Before v0.3.0 the GPU could write the labels itself, as fills
+at the end of their submission's command buffer (on Windows by default until
+v0.2.41); it was as fast on a Radeon 8060S, a Radeon 680M and a GeForce RTX 3070
+Ti Laptop GPU. On the 8060S a 100-s run wrote 2.5 million labels from 146,000
+submissions, each 5.4-5.6 ms after its submit (p99 7.4 ms). A label meant for a
+command buffer the game has begun writing again since the label's submission -
+YEBIS cycles two command buffers and reuses one without waiting for the GPU, so
+a GPU running behind lands the old round's fences on the new round's packets -
+is counted and not written: what it was written for is gone
+(`BBHOST_LABEL_REUSED_DROP=0` writes it anyway). A fill the GPU came to late
+could not be left out: a few to 150 of them went into the new round's packets in
+five of eight players' runs on Windows, just after an area's or a setting's new
+textures were made. The chunk rounds this needs come from the host command
+lists, and the exit report counts what was found (and the CP what it lost: a
+wait no value could pass, a token without its magic).
 
 **Host completions** (`BBHOST_GX_HOST_COMPLETIONS`, on by default; `=0`
 writes the game's labels as before). GX's upload heap hands a block out again

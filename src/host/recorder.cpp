@@ -15,7 +15,7 @@
 // With BBHOST_STREAM_SUBMIT (on unless 0, or with the recorder off) bb-record
 // owns the command pool's buffers: it begins each one (kBegin), records into
 // it, ends it and hands the submission to bb-submit (kEndSubmit). The submit
-// path's barriers, label fills and copies are ops, so a submission no longer
+// path's barriers, fills and copies are ops, so a submission no longer
 // waits for the recorder to finish the draws before it, and the command
 // processor makes no driver call for it at all. The presenter's blit goes
 // into the stream too (kForeignSubmit), behind the frame it shows. Anything

@@ -1901,7 +1901,6 @@ if(UNIX)
   target_include_directories(label_landing_test PRIVATE src include)
   target_link_libraries(label_landing_test PRIVATE pthread)
   add_test(NAME label_landing_test COMMAND label_landing_test)
-  set_tests_properties(label_landing_test PROPERTIES ENVIRONMENT "BBHOST_LABEL_LANDING=1")
   if(SDL3_FOUND)
     # Audio output lifetimes under concurrent writes, on SDL's dummy driver.
     add_executable(host_audio_test tests/host_audio_test.cpp src/host/audio.cpp src/host/audio_crush.cpp src/core/portable.cpp)

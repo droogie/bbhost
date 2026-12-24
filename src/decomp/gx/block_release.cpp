@@ -26,9 +26,8 @@
 // token in the label's place, a NOP {kGxReleaseMagic, node low, node high} -
 // four dwords for the label's six - and the command processor queues the node
 // with the submission the work before it is recorded into; the reclaim stores
-// the 4 before its walk once that submission has run. No label is recorded,
-// landed by bb-labels or filled into the node's imported memory by the GPU
-// (BBHOST_LABEL_LANDING=0). =2 writes both, the token first and the label right
+// the 4 before its walk once that submission has run. No label is recorded or
+// landed by bb-labels. =2 writes both, the token first and the label right
 // after it (room asked for both at once, so they share a chunk), for the
 // command processor to check the token's submission against the label's; =0
 // writes the game's label through the game's end-of-pipe writer (ours,

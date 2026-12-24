@@ -35,10 +35,9 @@
 //   block as it lands: no copy on the GPU's timeline for it, which ended the
 //   render pass at every begin, so the proxies are drawn in one pass, and the
 //   block's memory need not be imported.
-//   BBHOST_OCCLUSION_LANDED=0 (and where the labels are GPU fills,
-//   BBHOST_LABEL_LANDING=0): the shader writes the counts into guest memory
-//   by device address, before the submission's label writes, and a begin
-//   clears its block by a GPU copy in stream order.
+//   BBHOST_OCCLUSION_LANDED=0: the shader writes the counts into guest memory
+//   by device address, before the submission's labels, and a begin clears its
+//   block by a GPU copy in stream order.
 //   BBHOST_OCCLUSION_LANDED=compare: that, and what the host would write
 //   compared with what the GPU wrote.
 //   A query not available when the copy runs reads plainly visible, and its
@@ -160,7 +159,7 @@ const int g_landed_wanted = [] {
 }();
 
 bool g_on = false;  // decided at device creation
-int g_landed = kGpuWrites;  // the same: g_landed_wanted where the host lands the labels
+int g_landed = kGpuWrites;  // the same, once the queries' buffers are made
 bool g_precise = false;
 bool g_fragments = false;  // the proxies are counted by fragments (a pipeline-statistics query)
 VkShaderModule g_count_module = VK_NULL_HANDLE;  // shaders/occlusion_count.frag
@@ -332,7 +331,7 @@ void resolve_locked() {
     rec().push_constants(g_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     rec().dispatch(1, 1, 1);
     // The counts in memory before anything after them - the host's landing,
-    // the label fills, the game's own reads.
+    // the game's own reads.
     VkMemoryBarrier ab{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     ab.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     ab.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
@@ -384,7 +383,7 @@ void occlusion_device_features(VkPhysicalDeviceFeatures& enable, std::vector<con
 void occlusion_device_ready_locked() {
     if (!g_on) return;
     g_on = false;
-    const int landed = labels_landed_by_host() ? g_landed_wanted : static_cast<int>(kGpuWrites);
+    const int landed = g_landed_wanted;
     const char* failed = nullptr;
     if (!make_pipeline_locked()) failed = "its compute pipeline";
     MemOwner own_mem("occlusion queries");

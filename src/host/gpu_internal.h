@@ -395,9 +395,9 @@ struct Gpu {
     float max_lod_bias = 15.0f;               // maxSamplerLodBias
     bool mirror_clamp = false;                // samplerMirrorClampToEdge, enabled
     bool in_transfer = false;                 // a coalesced run of guest-memory transfers is open
-    // Fence writes held back to the end of the command buffer (see
-    // host_gpu_mem_write_serial): recording them inline broke the render pass and
-    // drained the pipeline hundreds of times a frame.
+    // The labels made so far in the recording under way
+    // (host_gpu_mem_write_serial): the host writes them once its submission has
+    // run (label_landing.h).
     struct SmallWrite {
         std::uint64_t va;
         std::uint32_t bytes;
@@ -472,8 +472,7 @@ struct Gpu {
     // The game's submissions' timeline (Vulkan 1.2 timeline semaphore): each
     // signals its serial + 1 (Gpu::flushes), so how far the GPU got is one
     // counter read without the renderer's lock, and a wait for a frame is a
-    // sleep in the driver, not a poll (host_gpu_wait_completed). Null without
-    // timelineSemaphore, or with BBHOST_TIMELINE=0: the slots' fences, polled.
+    // sleep in the driver, not a poll (host_gpu_wait_completed).
     VkSemaphore timeline = VK_NULL_HANDLE;
     // The presenter's own-queue copies' timeline (host_gpu_present_reads_locked):
     // each signals the value it registered. Made with `timeline`.
@@ -548,11 +547,6 @@ struct Gpu {
         std::vector<ImageMemory> dead_ranges;  // image-heap ranges, released once this slot retired
         std::vector<std::pair<VkDescriptorPool, VkDescriptorSet>> dead_sets;  // cached sets let go (render.cpp set cache)
         std::vector<VkImageView> dead_views;
-        // The command processor's writes this submission fills on the GPU
-        // (BBHOST_LABEL_LANDING=0), tagged: checked once it retired for one
-        // the GPU wrote over memory the game had written again since
-        // (note_fill_reused, fills_retired_locked).
-        std::vector<SmallWrite> fill_checks;
         // BBHOST_GLITCH=1 (glitch.cpp): an occlusion query around each draw,
         // and the draw record each one belongs to, read once the slot's fence
         // has signalled.
@@ -942,9 +936,6 @@ bool init_locked();
 // Closes an open run of guest-memory transfers (see transfer_begin_locked).
 // Must run before any work that reads what those transfers wrote.
 void transfer_flush_locked();
-// Records the fence writes host_gpu_mem_write_serial held back, at the end of
-// the command buffer they belong to.
-void flush_deferred_writes_locked();
 void flush_locked();       // submits and waits for every submission in flight
 void submit_locked();      // submits the current command buffer; waits only for the slot it moves to
 // Waits for submission `serial` and every one before it (those still in
@@ -2793,9 +2784,7 @@ bool occlusion_by_fragments();
 bool occlusion_draw_counted();
 // The counting stage's module (shaders/occlusion_count.frag) and its two specialization words (constant ids 0 and 1).
 VkShaderModule occlusion_count_stage(std::uint32_t sink[2]);
-void occlusion_submit_locked();  // before the submission's label writes
-// The command processor's labels are written by the host once their submission has run (label_landing.h).
-bool labels_landed_by_host();
+void occlusion_submit_locked();  // before the submission's labels are handed over
 std::string occlusion_report(bool totals);
 // BBHOST_GLITCH_WATCH=<pipeline prefix>[,...]: the guest ranges those
 // pipelines' draws bind are hashed when recorded and again once the GPU has

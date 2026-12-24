@@ -954,10 +954,10 @@ void note_token_counters(const GpuDispatch& d) {
 }
 
 // An occlusion query's begin where the GPU writes the counts
-// (host_gpu_zpass_begin says no: BBHOST_OCCLUSION_LANDED=0, or the labels are
-// GPU fills): its 128-byte block zeroed on the GPU's timeline, in stream order
-// - after the dumps of the block's last query, before this one's. Where the
-// block is not in imported memory, on the CPU.
+// (host_gpu_zpass_begin says no: BBHOST_OCCLUSION_LANDED=0): its 128-byte block
+// zeroed on the GPU's timeline, in stream order - after the dumps of the
+// block's last query, before this one's. Where the block is not in imported
+// memory, on the CPU.
 std::atomic<std::uint64_t> g_query_tokens[3] = {}, g_query_resets_cpu{0};
 void query_reset(std::uint64_t block) {
     static const std::uint8_t kZeros[128] = {};
@@ -2492,37 +2492,6 @@ void note_arena_extent(const std::uint64_t* allocator) {
     g_arena_extents[n] = {id, allocator[3], allocator[3] + allocator[2] * chunk_bytes, chunk_bytes};
     g_arena_extent_count.store(n + 1);
     host_lists::note_arena(allocator[3], chunk_bytes, allocator[2]);
-    // BBHOST_ARENA_WATCH=1: a thread that scans this arena's markers every
-    // 2 ms and logs each one that becomes anything but 0, 1 or 2, with what
-    // it was before and where the frame and the host GPU were. The protocol
-    // only ever writes those three; whoever writes anything else is what
-    // leaks the chunk.
-    if (const char* e = std::getenv("BBHOST_ARENA_WATCH"); e && e[0] == '1') {
-        const std::uint64_t base = allocator[3], count = allocator[2];
-        std::thread([base, count, chunk_bytes] {
-            std::vector<std::uint64_t> last(count, 0);
-            int logs = 0;
-            while (logs < 200) {
-                for (std::uint64_t i = 0; i < count; ++i) {
-                    const std::uint64_t v = guest_u64(base + (i + 1) * chunk_bytes - 8);
-                    if (v != last[i]) {
-                        if (v > 2 && logs++ < 200) {
-                            host_log("arena watch: chunk %llu marker 0x%llx: 0x%llx -> 0x%llx at flip %llu, host GPU "
-                                     "completed %llu",
-                                     static_cast<unsigned long long>(i),
-                                     static_cast<unsigned long long>(base + (i + 1) * chunk_bytes - 8),
-                                     static_cast<unsigned long long>(last[i]), static_cast<unsigned long long>(v),
-                                     static_cast<unsigned long long>(hle_video_flip_count()),
-                                     static_cast<unsigned long long>(host_gpu_completed_submits()));
-                            if (logs < 20) host_gpu_explain_value(base + (i + 1) * chunk_bytes - 8, v);
-                        }
-                        last[i] = v;
-                    }
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-        }).detach();
-    }
     host_log("arena: allocator 0x%llx: %llu chunks of %llu KiB at 0x%llx", static_cast<unsigned long long>(id),
              static_cast<unsigned long long>(allocator[2]), static_cast<unsigned long long>(chunk_bytes / 1024),
              static_cast<unsigned long long>(allocator[3]));
@@ -2658,13 +2627,9 @@ GUEST_ABI int hle_gx_arena_acquire(std::uint64_t* allocator, std::uint64_t* out)
     const auto start = std::chrono::steady_clock::now();
     do {
         host_gpu_submit();  // the completions the CP has recorded go to the GPU
-        if (label_landing::on()) {
-            // The retirement's 0 is a label the host writes once its
-            // submission has run (label_landing.h): look again when one lands.
-            label_landing::wait_landed_past(label_landing::landed(), std::chrono::milliseconds(1));
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        // Look again when a submission's labels land (label_landing.h): a
+        // retirement's 0 is stored behind them.
+        label_landing::wait_landed_past(label_landing::landed(), std::chrono::milliseconds(1));
         host_gpu_apply_completions();
         status = scan();
     } while (status != 0 && std::chrono::steady_clock::now() - start < std::chrono::seconds(10));

@@ -339,12 +339,7 @@ const bool g_submit_thread_on = [] {
 std::atomic<std::uint64_t> g_stream_submitted{0};
 std::atomic<std::uint64_t> g_foreign_submitted{0};
 std::atomic<bool> g_sub_holds{false};  // the thread keeps a presenter's copy back (SubmitJob::hold), for the reports
-std::atomic<bool> g_timeline_on{false};  // Gpu::timeline made: set once, before any submission
-// BBHOST_LABEL_LANDING (on by default), with a timeline
-// semaphore to say when a submission has run: the command processor's labels
-// are written by the host then (label_landing.h); without one, or with
-// BBHOST_LABEL_LANDING=0, they stay GPU fills.
-bool landing_on() { return label_landing::on() && g_timeline_on.load(std::memory_order_relaxed); }
+std::atomic<bool> g_timeline_on{false};  // Gpu::timeline made: set once, before any submission (false: no device yet, or none)
 void start_label_landing();  // once the timeline is made (init_locked)
 constexpr std::uint64_t kForeignTicket = 1ull << 63;  // host_gpu_submit_presenter's tickets for a kForeignSubmit
 
@@ -356,7 +351,7 @@ struct TimelineSignal {
     VkSemaphore sems[2] = {};
     std::uint64_t values[2] = {}, wait_values[2] = {};
     void add(VkSubmitInfo& si, std::uint64_t serial) {
-        if (!g.timeline || serial == ~0ull || si.signalSemaphoreCount > 1 || si.waitSemaphoreCount > 2) return;
+        if (serial == ~0ull || si.signalSemaphoreCount > 1 || si.waitSemaphoreCount > 2) return;
         const std::uint32_t n = si.signalSemaphoreCount;
         for (std::uint32_t i = 0; i < n; ++i) sems[i] = si.pSignalSemaphores[i];
         sems[n] = g.timeline;
@@ -435,10 +430,9 @@ const std::uint32_t g_submit_hold_us = [] {
 // sooner than this long after it was handed over - a GPU that runs everything
 // as fast as before but that much later. Its labels land that much later with
 // it, and so does all that waits on them (a flip, a wait for the GPU, a
-// chunk's retirement), whether the host lands them or the GPU fills them: a
-// slow device's timing - the command processor behind, labels landing tens of
-// milliseconds after their submission - at will (the counts of writes into
-// memory written again since, label_landing.h).
+// chunk's retirement): a slow device's timing - the command processor behind,
+// labels landing tens of milliseconds after their submission - at will (the
+// counts of writes into memory written again since, label_landing.h).
 const std::uint64_t g_test_gpu_delay_ns = [] {
     const char* e = std::getenv("BBHOST_TEST_GPU_DELAY_MS");
     return e && *e ? static_cast<std::uint64_t>(std::strtoul(e, nullptr, 10)) * 1000000ull : 0ull;
@@ -1035,11 +1029,11 @@ std::uint64_t g_table_written = 0, g_table_fresh = 0, g_table_fresh_busy = 0, g_
 std::uint32_t g_table_lagging = 0;  // windows whose entries name an older import than their window's (under g.mu)
 std::uint64_t timeline_value();     // below, with the label landing's hooks
 // Submissions run so far: the serial after the last one run - the timeline's
-// value where submissions signal one (read without waiting), else what the
-// retired slots say.
+// value (read without waiting), or what the retired slots say where that is
+// further.
 std::uint64_t queue_completed_locked() {
     std::uint64_t done = g.completed_submits;
-    if (g.timeline && g_timeline_on.load(std::memory_order_relaxed)) {
+    if (g_timeline_on.load(std::memory_order_relaxed)) {
         const std::uint64_t v = timeline_value();
         if (v != ~0ull) done = std::max(done, v);
     }
@@ -4008,7 +4002,6 @@ void staged_rings_queue_made(bool asked) {
     const char* why = nullptr;
     if (rings_xfer_wanted()) {
         if (!asked || g.xfer_family == UINT32_MAX) why = "the device has no transfer-only queue family";
-        else if (!g.timeline) why = "no timeline semaphores (or BBHOST_TIMELINE=0)";
         if (!why) {
             vkGetDeviceQueue(g.device, g.xfer_family, 0, &g.xfer_queue);
             VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
@@ -4735,12 +4728,11 @@ constexpr std::uint64_t kAuditPages = static_cast<std::uint64_t>(gcn::kDmemChunk
 std::atomic<std::uint64_t> g_audit_pages[kImportUses][kAuditPages / 64];
 std::atomic<std::uint64_t> g_audit_flex_bytes[kImportUses];
 
-// BBHOST_LABEL_READ_CHECK=1 (with BBHOST_IMPORT_AUDIT=1 and
-// BBHOST_LABEL_LANDING=1): every guest range the GPU side resolves
-// (audit_range: bindings, device addresses, the mirror's sources, transfers,
-// index and indirect reads) against the labels the host writes. The landing
-// rests on no GPU work reading one: such a read would see the label only once
-// the host has written it, whatever the queue's order says.
+// BBHOST_LABEL_READ_CHECK=1 (with BBHOST_IMPORT_AUDIT=1): every guest range
+// the GPU side resolves (audit_range: bindings, device addresses, the mirror's
+// sources, transfers, index and indirect reads) against the labels the host
+// writes. The landing rests on no GPU work reading one: such a read would see
+// the label only once the host has written it, whatever the queue's order says.
 const bool g_label_check = [] {
     const char* e = std::getenv("BBHOST_LABEL_READ_CHECK");
     return e && e[0] == '1';
@@ -4788,9 +4780,9 @@ void label_check_range(std::uint64_t va, std::uint64_t bytes, ImportUse use) {
             const std::uint64_t a = (p << 12) | d.off;
             if (a + 4 <= va || a >= va + bytes) continue;
             // Its landing still to come, from an earlier submission: a read
-            // recorded now may run before it lands, where after a GPU fill it
-            // would have read it. (One in this same submission it reads as
-            // it read a fill: the fills went at the command buffer's end.)
+            // recorded now may run before it lands, where on the console it
+            // would have read it. (One of this same submission is behind all
+            // of the submission's work.)
             const bool waiting = d.serial >= label_landing::landed() && d.serial < g.flushes;
             static const char* const names[kImportUses] = {"bound", "pagetable", "address", "mirror", "transfer", "index"};
             if (std::accumulate(std::begin(g_label_hits), std::end(g_label_hits), std::uint64_t{0}) < 48) {
@@ -6397,8 +6389,7 @@ bool init_locked() {
                                                          p12.roundingModeIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE}) &&
                             !(e && e[0] == '0');
         if (q12.shaderFloat16) f12.shaderFloat16 = VK_TRUE;
-        if (q12.timelineSemaphore && !(std::getenv("BBHOST_TIMELINE") && std::getenv("BBHOST_TIMELINE")[0] == '0'))
-            f12.timelineSemaphore = VK_TRUE;
+        f12.timelineSemaphore = VK_TRUE;  // (every device of Vulkan 1.2 on has it; Gpu::timeline)
         // FSR's library names the depth half alone in its barriers of a
         // depth-stencil image - what it is handed on a frame with no camera, a
         // loading screen's - which only this feature allows. (bbhost's own
@@ -6605,19 +6596,20 @@ bool init_locked() {
                                                              : g.compute_family == UINT32_MAX ? "the graphics family's queue 4 (no compute-only family)"
                                                                                               : "the graphics family's queue 4 (BBHOST_FG_COMPUTE_QUEUE=0)");
     }
-    if (f12.timelineSemaphore) {
+    {
         VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
         st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
         st.initialValue = 0;
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         sci.pNext = &st;
-        if (vkCreateSemaphore(g.device, &sci, nullptr, &g.timeline) != VK_SUCCESS) g.timeline = VK_NULL_HANDLE;
-        if (g.timeline && vkCreateSemaphore(g.device, &sci, nullptr, &g.present_timeline) != VK_SUCCESS)
-            g.present_timeline = VK_NULL_HANDLE;
+        if (vkCreateSemaphore(g.device, &sci, nullptr, &g.timeline) != VK_SUCCESS ||
+            vkCreateSemaphore(g.device, &sci, nullptr, &g.present_timeline) != VK_SUCCESS) {
+            host_log("gpu: the timeline semaphores that say how far the GPU got could not be made");
+            return false;
+        }
     }
-    g_timeline_on.store(g.timeline != VK_NULL_HANDLE, std::memory_order_release);
-    host_log("gpu: submissions %s", g.timeline ? "signal a timeline semaphore: completion is read and waited for without the renderer's lock"
-                                              : "are followed by their fences alone (no timeline semaphore, or BBHOST_TIMELINE=0)");
+    g_timeline_on.store(true, std::memory_order_release);
+    host_log("gpu: submissions signal a timeline semaphore: completion is read and waited for without the renderer's lock");
     staged_rings_queue_made(xfer_own);
     start_label_landing();
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -9702,7 +9694,7 @@ void note_indirect_locked(std::uint64_t args_va, int kind, bool counting) {
 // at the title in each of a friend's runs, 2026-10-14). The wait is nearly
 // always over at the first read.
 void present_reads_wait(std::uint64_t target) {
-    if (!g.present_timeline || g_device_lost.load(std::memory_order_relaxed)) return;
+    if (g_device_lost.load(std::memory_order_relaxed)) return;
     const auto start = std::chrono::steady_clock::now();
     for (int k = 0;; ++k) {
         std::uint64_t v = 0;
@@ -9774,11 +9766,6 @@ void landing_thread_start() {
 }
 
 void start_label_landing() {
-    if (!label_landing::on()) return;
-    if (!g_timeline_on.load(std::memory_order_relaxed)) {
-        host_log("gpu: the command processor's labels stay GPU fills: for the host to write them it takes a timeline semaphore");
-        return;
-    }
     label_landing::Hooks h;
     h.completed = timeline_value;
     h.submitted = stream_submitted_serial;
@@ -9797,13 +9784,10 @@ void start_label_landing() {
         return true;
     };
     label_landing::start(h);
-    host_log("gpu: the command processor's labels are written by the host once their submission has run, not filled by the GPU "
-             "(BBHOST_LABEL_LANDING=0: the fills)");
 }
 
 // At submit: the labels this submission carries go to the landing, written
-// by the host once it has run, in this order (label_landing.h) - in place of
-// flush_deferred_writes_locked's fills and the barriers between them.
+// by the host once it has run, in this order (label_landing.h).
 void hand_labels_to_landing_locked() {
     if (g.deferred_writes.empty()) return;
     static std::vector<label_landing::Write> ws;  // under g.mu
@@ -9818,7 +9802,6 @@ void hand_labels_to_landing_locked() {
 }
 }  // namespace
 
-void fills_retired_locked(Gpu::Slot& sl);  // below, with the fills
 void retire_slot_locked(int k) {
     Gpu::Slot& sl = g.slots[k];
     if (!sl.in_flight) return;
@@ -9902,8 +9885,7 @@ void retire_slot_locked(int k) {
     // recorded into this submission or an earlier one is in memory now - the
     // labels the host writes too, landed here if the landing thread has not
     // yet (label_landing.h).
-    if (landing_on()) label_landing::land_through(sl.serial + 1);
-    if (!sl.fill_checks.empty()) fills_retired_locked(sl);
+    label_landing::land_through(sl.serial + 1);
     if (g.completed_submits < sl.serial + 1) g.completed_submits.store(sl.serial + 1, std::memory_order_release);
     free_lingering_imports_locked(k, sl.serial);
     // Settled homes' captures copied in (host/gxvk_homes_settle.h) before the completion is published: a GX thread
@@ -11531,8 +11513,7 @@ void submit_locked() {
     // The occlusion counters this recording dumped land before its labels,
     // as the PS4's DBs write them before the end-of-pipe event that follows.
     occlusion_submit_locked();
-    if (landing_on()) hand_labels_to_landing_locked();  // written by the host once this submission has run
-    flush_deferred_writes_locked();  // (its transfer batch puts deferred copy-backs in place first)
+    hand_labels_to_landing_locked();  // written by the host once this submission has run
     transfer_flush_locked();
     render_end_pass_locked();
     view_clears_flush_locked(kVcwSubmit);  // the presenter and the next submission's readers see every clear made so far
@@ -12144,7 +12125,7 @@ void host_gpu_wait_work_submitted(std::uint64_t need) {
 bool host_gpu_submits_apart() { return g_sub_running; }
 
 bool host_gpu_queue_dry() {
-    if (!g.timeline || g_sub_failed.load(std::memory_order_relaxed)) return true;  // (a submission that failed is never done)
+    if (!g_timeline_on.load(std::memory_order_acquire) || g_sub_failed.load(std::memory_order_relaxed)) return true;  // (a submission that failed is never done)
     std::uint64_t done = 0;
     if (vkGetSemaphoreCounterValue(g.device, g.timeline, &done) != VK_SUCCESS) return true;  // (a lost device)
     return done >= stream_submitted_serial();
@@ -14541,255 +14522,6 @@ void twins_buffer_made(std::uint64_t memory, std::uint64_t bytes, std::uint8_t u
     }
 }
 
-// BBHOST_ARENA_WATCH: the last deferred writes replayed, with where each
-// resolved, so a value that turns up somewhere it should not can be traced
-// back to the write that carried it.
-struct ReplayedWrite {
-    std::uint64_t va, value, buffer, offset;
-    std::uint32_t bytes;
-};
-std::mutex g_replayed_mu;
-ReplayedWrite g_replayed[4096];
-std::uint64_t g_replayed_next = 0;
-const bool g_replay_watch = [] {
-    const char* e = std::getenv("BBHOST_ARENA_WATCH");
-    return e && e[0] == '1';
-}();
-// BBHOST_ARENA_RETIRE_ORDER (on unless 0): a command-arena chunk's retirement
-// waits for the labels written into its chunk before it in the same fills
-// (flush_deferred_writes_locked); counted at exit.
-const bool g_arena_retire_order = [] {
-    const char* e = std::getenv("BBHOST_ARENA_RETIRE_ORDER");
-    return !(e && e[0] == '0');
-}();
-std::atomic<std::uint64_t> g_arena_retires_ordered{0};
-
-// CP writes recorded as GPU fills (BBHOST_LABEL_LANDING=0) into memory the game
-// had already written again when the fill was recorded (host_lists.h
-// rounds_since), and those of them within what its new round had written.
-std::atomic<std::uint64_t> g_fills_reused{0}, g_fills_reused_over{0}, g_fills_landed_over{0}, g_fills_landed_unsubmitted{0}, g_fills_dropped{0};
-// The labels and CP writes filled by the GPU into guest memory (BBHOST_LABEL_LANDING=0), by what
-// they write: [0] a command-arena chunk's marker (8 bytes onto it), [1] a 4-byte 4 (what GX's block-pool releases
-// write), [2] anything else; and the batches they came in (a submission's that filled any).
-std::atomic<std::uint64_t> g_label_fills[3] = {}, g_label_fill_batches{0};
-// The others (class [2]) by the command processor's opcode that made them - EVENT_WRITE_EOP, _EOS, RELEASE_MEM,
-// WRITE_DATA, DMA_DATA, anything else - and their size (4 or 8 bytes).
-std::atomic<std::uint64_t> g_label_fills_other[6][2] = {};
-int fill_op_class(std::uint32_t op) {
-    switch (op) {
-        case 0x47: return 0;
-        case 0x48: return 1;
-        case 0x49: return 2;
-        case 0x37: return 3;
-        case 0x50: return 4;
-        default: return 5;
-    }
-}
-// Whether `w` goes into memory the game has written again (counted, the first
-// logged) and is to be left out (`drop`, but never in a GX arena chunk: see
-// label_landing.cpp); one that does not is kept to be looked at again once it
-// has run.
-bool note_fill_reused(const Gpu::SmallWrite& w, bool drop) {
-    if (!w.epoch) return false;
-    host_lists::Reuse at;
-    if (host_lists::rounds_since(w.va, w.bytes, w.epoch, &at) <= 0) {
-        if (g.slot_count) g.slots[g.slot].fill_checks.push_back(w);  // fills_retired_locked
-        return false;
-    }
-    drop = drop && !at.arena;
-    const bool over = at.written_to && w.va <= at.written_to;
-    if (over) g_fills_reused_over.fetch_add(1, std::memory_order_relaxed);
-    if (g_fills_reused.fetch_add(1, std::memory_order_relaxed) < 12) {
-        std::uint64_t value = 0, there = 0;
-        std::memcpy(&value, w.data, w.bytes < 8 ? w.bytes : 8);
-        std::memcpy(&there, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(w.va)), w.bytes < 8 ? w.bytes : 8);
-        host_log("gpu: a command-processor write (opcode 0x%02x) recorded as a fill into memory the game has written again since its "
-                 "submission: 0x%llx <- 0x%llx (%u bytes), there now 0x%llx; the command buffer 0x%llx..0x%llx %d round(s) on, %s",
-                 w.op, static_cast<unsigned long long>(w.va), static_cast<unsigned long long>(value), w.bytes,
-                 static_cast<unsigned long long>(there), static_cast<unsigned long long>(at.chunk_lo),
-                 static_cast<unsigned long long>(at.chunk_end), at.rounds_later,
-                 over ? "within what the new round has written" : "past what the new round has written");
-    }
-    return drop;
-}
-
-// A retired submission's tagged fills: one whose chunk has begun a round since
-// its submission and that the GPU wrote at a place the new round had written
-// before - its value there now, where the new round's packets were - landed
-// over them, as a late label would.
-void fills_retired_locked(Gpu::Slot& sl) {
-    for (const Gpu::SmallWrite& w : sl.fill_checks) {
-        host_lists::Reuse at;
-        if (host_lists::rounds_since(w.va, w.bytes, w.epoch, &at) <= 0 || !at.written_to || w.va > at.written_to) continue;
-        if (!hle_kernel_va_mapped(w.va, w.bytes) ||
-            std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(w.va)), w.data, w.bytes) != 0)
-            continue;
-        // The new round not submitted up to that place even now: the fill
-        // landed before its submission, so the walk reads it.
-        if (at.unsubmitted) g_fills_landed_unsubmitted.fetch_add(1, std::memory_order_relaxed);
-        if (g_fills_landed_over.fetch_add(1, std::memory_order_relaxed) < 12) {
-            std::uint64_t value = 0;
-            std::memcpy(&value, w.data, w.bytes < 8 ? w.bytes : 8);
-            host_log("gpu: a command-processor write (opcode 0x%02x) the GPU filled over a command buffer the game had written again: "
-                     "0x%llx holds its 0x%llx (%u bytes) inside the new round (its last packet at 0x%llx), the command buffer "
-                     "0x%llx..0x%llx %d round(s) on",
-                     w.op, static_cast<unsigned long long>(w.va), static_cast<unsigned long long>(value), w.bytes,
-                     static_cast<unsigned long long>(at.written_to), static_cast<unsigned long long>(at.chunk_lo),
-                     static_cast<unsigned long long>(at.chunk_end), at.rounds_later);
-        }
-    }
-    sl.fill_checks.clear();
-}
-
-// Replays the fence writes held back by host_gpu_mem_write_serial at the end of the
-// command buffer, in the order the command processor made them.
-//
-// They are **fills**, not vkCmdUpdateBuffer. Replayed as updates, a label
-// would now and then land holding the data of a write queued a few places
-// after it: a command-arena chunk's marker got the per-frame counter written
-// to 0x20b800000 (the chunk was never free again, and in the Stats screen the
-// arena ran dry within minutes, 0x2ab0a98), and a GX heap release node's state
-// got the counter or another label's value (0x2aaa97f). Every recorded write
-// resolved to the right buffer and offset; the data was what went astray. The
-// same replay as fills: none in a Stats run that turned ~200 markers bad in
-// ten seconds before.
-//
-// A fill carries at most one 32-bit pattern, so an 8-byte write whose halves
-// differ is two. Transfers are unordered without a barrier, so a write that
-// every later write in the batch overwrites is dropped, and a write that
-// overlaps an earlier one still standing gets a barrier first: the last value
-// wins, as it did on the command processor.
-void flush_deferred_writes_locked() {
-    if (g.deferred_writes.empty()) return;
-    const ImportSite site("a label or CP write, deferred");
-    if (label_landing::drop_reused()) {
-        // Not filled at all: what it was written for is gone (label_landing.h).
-        auto& all = g.deferred_writes;
-        const std::size_t before = all.size();
-        all.erase(std::remove_if(all.begin(), all.end(), [](const Gpu::SmallWrite& w) { return note_fill_reused(w, true); }), all.end());
-        g_fills_dropped.fetch_add(before - all.size(), std::memory_order_relaxed);
-        if (all.empty()) return;
-    } else {
-        for (const Gpu::SmallWrite& w : g.deferred_writes) note_fill_reused(w, false);
-    }
-    // Each ordinary run of transfers shares one barrier pair; this one starts
-    // its own, so nothing recorded before it can land after it.
-    transfer_flush_locked();
-    static std::unordered_map<std::uint64_t, std::size_t> last;  // dword -> index of the last write to it
-    static std::unordered_set<std::uint64_t> filled;             // dwords filled since the last barrier
-    const auto& ws = g.deferred_writes;
-    // A submission's few writes (a label or two, at most 8 bytes each) are
-    // compared with each other directly: the maps' node per dword was an
-    // allocation and a free, at every submission (~1.8% of the command
-    // processor at Mensis). Past kSmall the maps, as before.
-    constexpr std::size_t kSmall = 32;
-    const bool small = ws.size() <= kSmall;
-    std::uint64_t filled_small[2 * kSmall];
-    std::size_t nfilled = 0;
-    if (!small) {
-        last.clear();
-        filled.clear();
-        for (std::size_t i = 0; i < ws.size(); ++i) {
-            for (std::uint32_t k = 0; k < ws[i].bytes; k += 4) last[ws[i].va + k] = i;
-        }
-    }
-    // Whether a write after the i-th puts a dword at `at`, as `last` keys them.
-    const auto written_later = [&](std::size_t i, std::uint64_t at) {
-        for (std::size_t j = i + 1; j < ws.size(); ++j) {
-            if (at >= ws[j].va && at < ws[j].va + ws[j].bytes && (at - ws[j].va) % 4 == 0) return true;
-        }
-        return false;
-    };
-    bool filled_any = false;
-    // The command-arena chunks filled into since the last barrier.
-    std::uint64_t filled_chunks[8];
-    int nfilled_chunks = 0;
-    bool filled_chunks_lost = false;
-    for (std::size_t i = 0; i < ws.size(); ++i) {
-        const Gpu::SmallWrite& w = ws[i];
-        bool live = false, clash = false;
-        for (std::uint32_t k = 0; k < w.bytes; k += 4) {
-            if (small) {
-                live |= !written_later(i, w.va + k);
-                for (std::size_t f = 0; f < nfilled && !clash; ++f) clash = filled_small[f] == w.va + k;
-            } else {
-                live |= last[w.va + k] == i;
-                clash |= filled.count(w.va + k) != 0;
-            }
-        }
-        if (!live) continue;
-        Located loc;
-        if (!locate_range(w.va, w.bytes, loc)) continue;
-        // A command-arena chunk's retirement (its marker's 0) hands the chunk
-        // back to the game, which writes new packets into it at once - a
-        // thread waiting for a chunk takes it the moment it reads 0. Fills
-        // with no barrier between them land in any order, so a label written
-        // into that chunk earlier in this batch (an embedded one: YEBIS's
-        // compute utilities wait on theirs) could land after the 0, on top of
-        // the new packets. The hardware's end-of-pipe events retire in order:
-        // the retirement waits for the fills into its chunk before it.
-        std::uint64_t chunk = 0;
-        const bool in_arena = hle_gx_arena_overlap(w.va, w.bytes, &chunk);
-        if (g_arena_retire_order && in_arena && !clash && w.bytes == 8 && hle_gx_arena_marker(w.va)) {
-            bool earlier = filled_chunks_lost;
-            for (int k = 0; k < nfilled_chunks && !earlier; ++k) earlier = filled_chunks[k] == chunk;
-            if (earlier) {
-                clash = true;
-                g_arena_retires_ordered.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-        if (g_replay_watch) {
-            std::uint64_t v = 0;
-            std::memcpy(&v, w.data, w.bytes < 8 ? w.bytes : 8);
-            std::lock_guard<std::mutex> lk(g_replayed_mu);
-            g_replayed[g_replayed_next++ % 4096] = {w.va, v, reinterpret_cast<std::uint64_t>(loc.buffer), loc.offset, w.bytes};
-        }
-        transfer_begin_locked();
-        if (clash) {
-            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0,
-                                 nullptr);
-            filled.clear();
-            nfilled = 0;
-            nfilled_chunks = 0;
-            filled_chunks_lost = false;
-        }
-        std::uint32_t d[2] = {0, 0};
-        std::memcpy(d, w.data, w.bytes);
-        if (w.bytes == 8 && d[0] == d[1]) {
-            rec().fill_buffer(loc.buffer, loc.offset, 8, d[0]);
-        } else {
-            for (std::uint32_t k = 0; k < w.bytes; k += 4) rec().fill_buffer(loc.buffer, loc.offset + k, 4, d[k / 4]);
-        }
-        const int fill_class = in_arena && w.bytes == 8 && hle_gx_arena_marker(w.va) ? 0 : w.bytes == 4 && d[0] == 4 ? 1 : 2;
-        bump(g_label_fills[fill_class]);
-        if (fill_class == 2) bump(g_label_fills_other[fill_op_class(w.op)][w.bytes == 8 ? 1 : 0]);
-        filled_any = true;
-        for (std::uint32_t k = 0; k < w.bytes; k += 4) {
-            if (small) {
-                filled_small[nfilled++] = w.va + k;  // at most two dwords a write, kSmall writes
-            } else {
-                filled.insert(w.va + k);
-            }
-        }
-        if (in_arena) {
-            bool known = false;
-            for (int k = 0; k < nfilled_chunks && !known; ++k) known = filled_chunks[k] == chunk;
-            if (!known) {
-                if (nfilled_chunks < 8) {
-                    filled_chunks[nfilled_chunks++] = chunk;
-                } else {
-                    filled_chunks_lost = true;  // more than eight: every retirement after them is ordered
-                }
-            }
-        }
-    }
-    if (filled_any) bump(g_label_fill_batches);
-    g.deferred_writes.clear();
-}
-
 void transfer_flush_locked() {
     if (!g.in_transfer) return;
     g.in_transfer = false;
@@ -15097,34 +14829,6 @@ void host_gpu_note_shader_created(int stage, const std::uint8_t* container, std:
     note_shader_created(stage, container, size, flip);
 }
 
-// For BBHOST_ARENA_WATCH: where va resolves, and the replayed deferred writes
-// that carried `value` (logged).
-void host_gpu_explain_value(std::uint64_t va, std::uint64_t value) {
-    std::uint64_t buf = 0, off = 0;
-    {
-        std::lock_guard<GpuMutex> lock(g.mu);
-        Located loc;
-        if (locate_range(va, 8, loc)) {
-            buf = reinterpret_cast<std::uint64_t>(loc.buffer);
-            off = loc.offset;
-        }
-    }
-    host_log("arena watch:   0x%llx resolves to buffer 0x%llx offset 0x%llx", static_cast<unsigned long long>(va),
-             static_cast<unsigned long long>(buf), static_cast<unsigned long long>(off));
-    std::lock_guard<std::mutex> lk(gpu::g_replayed_mu);
-    int shown = 0;
-    for (std::uint64_t i = 0; i < 4096 && shown < 6; ++i) {
-        const auto& r = gpu::g_replayed[i];
-        if (r.bytes && (r.value == value || (r.buffer == buf && r.offset <= off && off < r.offset + r.bytes))) {
-            ++shown;
-            host_log("arena watch:   replayed write 0x%llx <- 0x%llx (%u bytes) resolved to buffer 0x%llx offset 0x%llx",
-                     static_cast<unsigned long long>(r.va), static_cast<unsigned long long>(r.value), r.bytes,
-                     static_cast<unsigned long long>(r.buffer), static_cast<unsigned long long>(r.offset));
-        }
-    }
-    if (!shown) host_log("arena watch:   no replayed write carried that value or hit that location");
-}
-
 std::uint64_t host_gpu_completed_submits() {
     std::lock_guard<GpuMutex> lock(g.mu);
     return g.completed_submits;
@@ -15133,7 +14837,6 @@ std::uint64_t host_gpu_completed_submits() {
 std::atomic<std::uint64_t> gpu::g_completed_submits_seen{0};
 std::uint64_t host_gpu_completed_submits_seen() { return gpu::g_completed_submits_seen.load(std::memory_order_relaxed); }
 std::atomic<std::uint64_t> gpu::g_open_recording{0};
-bool gpu::labels_landed_by_host() { return landing_on(); }
 // The submission this thread last recorded into (begin_recording_locked: every recording path's door - the command
 // processor's draws, its splices of the pool's work, its copies, the deferred writes that land at the submission's end):
 // the host completions' strict check (host_completions::check_due). ~0: none yet.
@@ -15172,10 +14875,11 @@ bool host_gpu_mem_write_serial(std::uint64_t va, const void* data, std::size_t b
         std::memcpy(&v, data, bytes < 8 ? bytes : 8);
         if (v > 2) note_gpu_write_over_marker("write", va, v, bytes);
     }
-    // A label the host writes once this submission has run
-    // (label_landing.h): no import, no fill. Whatever reads it in place reads
-    // it as behind this submission, as it did a GPU fill's.
-    if (bytes <= 8 && landing_on()) {
+    // Four or eight bytes are a label - "the work before this is done" - and
+    // no data any shader reads: the host writes it once this submission has run
+    // (label_landing.h), with no import and nothing recorded. Whatever reads it
+    // in place reads it as behind this submission.
+    if (bytes <= 8) {
         if ((va & 3) || (bytes & 3) || !hle_kernel_va_mapped(va, bytes)) return false;
         twin_missed_write_locked(va, bytes, "a label or small write");
         Gpu::SmallWrite w{va, static_cast<std::uint32_t>(bytes), {}, t_write_epoch, t_write_op ? *t_write_op : 0u};
@@ -15188,24 +14892,8 @@ bool host_gpu_mem_write_serial(std::uint64_t va, const void* data, std::size_t b
     }
     Located loc;
     if (!locate_range(va, bytes, loc)) return false;
-    // A four- or eight-byte write is a fence, not data any shader in this
-    // command buffer reads. Recording it here would mean leaving the render
-    // pass and draining the pipeline - about five hundred times a frame during
-    // a world load, which was most of the GPU time. Hold it back to the end of
-    // the command buffer instead: it still lands after every draw it fences,
-    // only later, and the command processor no longer stalls on these because
-    // WAIT_REG_MEM consults the recorded value.
-    if (bytes <= 8) {
-        Gpu::SmallWrite w{va, static_cast<std::uint32_t>(bytes), {}, t_write_epoch, t_write_op ? *t_write_op : 0u};
-        std::memcpy(w.data, data, bytes);
-        g.deferred_writes.push_back(w);
-        begin_recording_locked();
-        shadow_written_locked(va, bytes, true);  // lands on the GPU's timeline: the mirror's copies run before it
-        g.transfers.fetch_add(1);
-        return true;
-    }
-    // Staged and copied rather than vkCmdUpdateBuffer, which misplaced label
-    // data (flush_deferred_writes_locked).
+    // Staged and copied rather than vkCmdUpdateBuffer, which now and then
+    // landed the data of a write queued a few places after it.
     DevBuffer staging;
     VkDeviceSize staging_offset = 0;
     if (!acquire_staging_locked(staging, bytes, staging_offset)) return false;
@@ -16635,28 +16323,14 @@ std::uint64_t host_gpu_work_needs() {
 }
 
 std::uint64_t host_gpu_submissions_completed() {
-    if (g_timeline_on.load(std::memory_order_acquire)) {
-        std::uint64_t v = 0;
-        bool read = false;
-        if (!g_device_lost.load(std::memory_order_relaxed)) {
-            slow_calls::Scope timed(kTimelineValueSite);
-            read = vkGetSemaphoreCounterValue(g.device, g.timeline, &v) == VK_SUCCESS;
-        }
-        if (!read) v = ~0ull;  // nothing more will run: nothing to wait for
-        // What counts as run has its labels in memory (label_landing.h).
-        if (landing_on()) label_landing::land_through(v);
-        return v;
+    std::uint64_t v = ~0ull;  // no device, or a lost one: nothing more will run, nothing to wait for
+    if (!g_timeline_on.load(std::memory_order_acquire)) return v;
+    if (!g_device_lost.load(std::memory_order_relaxed)) {
+        slow_calls::Scope timed(kTimelineValueSite);
+        if (vkGetSemaphoreCounterValue(g.device, g.timeline, &v) != VK_SUCCESS) v = ~0ull;
     }
-    std::lock_guard<GpuMutex> lock(g.mu);
-    if (!g.ok) return ~0ull;  // nothing more will run: nothing to wait for
-    std::uint64_t done = g.completed_submits;
-    for (const Gpu::Slot& sl : g.slots) {
-        // Only a fence already submitted (bb-submit may be submitting it now).
-        if (sl.in_flight && sl.serial + 1 > done && sl.serial < stream_submitted_serial() && vkGetFenceStatus(g.device, sl.fence) == VK_SUCCESS) {
-            done = sl.serial + 1;
-        }
-    }
-    return done;
+    label_landing::land_through(v);  // what counts as run has its labels in memory (label_landing.h)
+    return v;
 }
 
 void* host_gpu_timeline() { return g_timeline_on.load(std::memory_order_acquire) ? g.timeline : VK_NULL_HANDLE; }
@@ -16674,11 +16348,11 @@ void host_gpu_present_reads_locked(std::uint64_t target) {
 bool host_gpu_wait_completed(std::uint64_t need, std::uint64_t timeout_ns) {
     if (!g_timeline_on.load(std::memory_order_acquire)) return false;
     if (g_device_lost.load(std::memory_order_relaxed)) {
-        if (landing_on()) label_landing::land_through(~0ull);
+        label_landing::land_through(~0ull);
         return true;
     }
     const bool done = timeline_wait(need, timeout_ns, kTimelineWaitSite);
-    if (done && landing_on()) label_landing::land_through(need);  // its labels in memory before the caller reads it
+    if (done) label_landing::land_through(need);  // its labels in memory before the caller reads it
     return done;
 }
 
@@ -16731,10 +16405,6 @@ void host_gpu_completion_token(int kind_in, std::uint64_t va) {
 
 GpuLabelCounts host_gpu_label_counts() {
     GpuLabelCounts c;
-    c.fills_marker = g_label_fills[0].load(std::memory_order_relaxed);
-    c.fills_four = g_label_fills[1].load(std::memory_order_relaxed);
-    c.fills_other = g_label_fills[2].load(std::memory_order_relaxed);
-    c.fill_batches = g_label_fill_batches.load(std::memory_order_relaxed);
     c.landed = label_landing::writes_landed();
     c.completions = host_completions::stored();
     c.completion_reads = g_hc_reads.load(std::memory_order_relaxed);
@@ -16745,20 +16415,18 @@ void host_gpu_apply_completions() {
     if (!host_completions::queued()) return;
     // How many submissions have run: the timeline's value, read - never a wait,
     // so no driver lock is held for a value bb-submit has still to hand over -
-    // and nothing landed with it (the labels are the landing's); without a
-    // timeline the fences' count; with the device lost, everything.
+    // and their labels in memory first, as for any completion asked of the GPU:
+    // what was written into memory behind the same work is there before
+    // anything is handed out again. With no device, or a lost one, everything.
     std::uint64_t v = ~0ull;
-    if (!g_timeline_on.load(std::memory_order_acquire)) {
-        v = host_gpu_submissions_completed();
-    } else if (!g_device_lost.load(std::memory_order_relaxed)) {
-        g_hc_reads.fetch_add(1, std::memory_order_relaxed);
-        slow_calls::Scope timed(kCompletionsValueSite);
-        if (vkGetSemaphoreCounterValue(g.device, g.timeline, &v) != VK_SUCCESS) v = ~0ull;
+    if (g_timeline_on.load(std::memory_order_acquire)) {
+        if (!g_device_lost.load(std::memory_order_relaxed)) {
+            g_hc_reads.fetch_add(1, std::memory_order_relaxed);
+            slow_calls::Scope timed(kCompletionsValueSite);
+            if (vkGetSemaphoreCounterValue(g.device, g.timeline, &v) != VK_SUCCESS) v = ~0ull;
+        }
+        label_landing::land_through(v);
     }
-    // The labels of those submissions in memory first (on the host's landing),
-    // as for any completion asked of the GPU: what was written into memory
-    // behind the same work is there before anything is handed out again.
-    if (landing_on()) label_landing::land_through(v);
     host_completions::apply(v);
 }
 
@@ -16780,7 +16448,7 @@ bool timeline_poll(std::uint64_t need, std::uint64_t timeout_ns, const slow_call
             if (k < 32) std::this_thread::yield();
             else host_sleep_us(50);
         });
-    if (done && landing_on()) label_landing::land_through(g_device_lost.load(std::memory_order_relaxed) ? ~0ull : need);
+    if (done) label_landing::land_through(g_device_lost.load(std::memory_order_relaxed) ? ~0ull : need);
     return done;
 }
 
@@ -16903,7 +16571,6 @@ struct CatchUpOps {
     void lock() { g.mu.lock(); }
     void unlock() { g.mu.unlock(); }
     bool ok() const { return g.ok; }
-    bool timeline() const { return g_timeline_on.load(std::memory_order_acquire); }
     void flush_locked() { gpu::flush_locked(); }
     void submit_locked() {
         catch_up_stall_record_locked();  // BBHOST_TEST_GPU_STALL_CATCH_UP
@@ -17265,7 +16932,7 @@ void host_gpu_report() {
         // the other order hung a timed exit with the CP still dispatching.
         const std::string lift = compute_lift_report();
         const std::string landing = label_landing::report();
-        const std::string landing_reused = label_landing::on() ? label_landing::reuse_report() : std::string();
+        const std::string landing_reused = label_landing::reuse_report();
         const std::string label_reads = label_check_report();
         std::lock_guard<std::mutex> lk(g_dispatch_census_mu);
         std::vector<std::pair<std::uint64_t, std::string>> by_count;
@@ -17275,50 +16942,24 @@ void host_gpu_report() {
                  static_cast<unsigned long long>(g_dispatch_image_blits.load()),
                  static_cast<unsigned long long>(g_dispatch_buf_to_image.load()));
         host_log("gpu: %s", indirect_clamp_report().c_str());
-        host_log("gpu: command-arena chunk retirements that came after a label into their own chunk in the same unordered "
-                 "fills, given a barrier ahead of the marker's 0: %llu",
-                 static_cast<unsigned long long>(g_arena_retires_ordered.load()));
         host_log("gpu: %s", landing.c_str());
-        if (!landing_reused.empty()) host_log("gpu: %s", landing_reused.c_str());
+        host_log("gpu: %s", landing_reused.c_str());
         if (host_completions::requested_mode() || host_completions::stored() || host_completions::queued()) {
             host_log("gpu: %s; recordings opened for a release token %llu; timeline values read to apply them %llu", host_completions::report().c_str(),
                      static_cast<unsigned long long>(g_hc_opened.load()), static_cast<unsigned long long>(g_hc_reads.load()));
-        }
-        if (const std::uint64_t fills = g_label_fills[0].load() + g_label_fills[1].load() + g_label_fills[2].load()) {
-            static const char* const kOp[6] = {"EVENT_WRITE_EOP", "EVENT_WRITE_EOS", "RELEASE_MEM", "WRITE_DATA", "DMA_DATA", "other"};
-            std::string others;
-            for (int o = 0; o < 6; ++o)
-                for (int b = 0; b < 2; ++b)
-                    if (const std::uint64_t n = g_label_fills_other[o][b].load())
-                        others += std::string(others.empty() ? "" : ", ") + kOp[o] + (b ? " 8-byte " : " 4-byte ") + std::to_string(n);
-            host_log("gpu: labels and command-processor writes filled by the GPU into guest memory: %llu in %llu batches - onto command-arena "
-                     "chunk markers %llu, 4-byte 4s (GX's block-pool releases) %llu, others %llu%s%s%s",
-                     static_cast<unsigned long long>(fills), static_cast<unsigned long long>(g_label_fill_batches.load()),
-                     static_cast<unsigned long long>(g_label_fills[0].load()), static_cast<unsigned long long>(g_label_fills[1].load()),
-                     static_cast<unsigned long long>(g_label_fills[2].load()), others.empty() ? "" : " (", others.c_str(), others.empty() ? "" : ")");
         }
         if (const std::uint64_t n = g_cu_n[0].load() + g_cu_n[1].load() + g_cu_n[2].load() + g_cu_n[3].load()) {
             using gpu_catch_up::Way;
             const auto at = [](Way w) { return static_cast<int>(w); };
             host_log("gpu: GX catch-ups (the block reclaim's and the discard rename's waits for the GPU): %llu - %llu waited for outside "
                      "the renderer's lock (%llu ms in all), %llu ran out after their timeout and waited under the lock as a flush does "
-                     "(%llu ms), %llu flushes (%s); the longest %llu ms",
+                     "(%llu ms), %llu flushes (BBHOST_GX_CATCH_UP=0); the longest %llu ms",
                      static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_cu_n[at(Way::kCaughtUp)].load()),
                      static_cast<unsigned long long>(g_cu_us[at(Way::kCaughtUp)].load() / 1000),
                      static_cast<unsigned long long>(g_cu_n[at(Way::kWaitedLocked)].load()),
                      static_cast<unsigned long long>(g_cu_us[at(Way::kWaitedLocked)].load() / 1000),
                      static_cast<unsigned long long>(g_cu_n[at(Way::kFlushed)].load()),
-                     catch_up_on() ? "no timeline" : "BBHOST_GX_CATCH_UP=0", static_cast<unsigned long long>(g_cu_longest_us.load() / 1000));
-        }
-        if (!landing_on()) {
-            host_log("gpu: command-processor writes recorded as fills into memory the game had written again since their submission (a "
-                     "command buffer begun again): %llu, %llu of them within what its new round had written; filled by the GPU over "
-                     "what a new round had written there (found once their submission retired): %llu, %llu of them before that round's "
-                     "submission; not filled %llu (BBHOST_LABEL_REUSED_DROP=%d)",
-                     static_cast<unsigned long long>(g_fills_reused.load()), static_cast<unsigned long long>(g_fills_reused_over.load()),
-                     static_cast<unsigned long long>(g_fills_landed_over.load()),
-                     static_cast<unsigned long long>(g_fills_landed_unsubmitted.load()), static_cast<unsigned long long>(g_fills_dropped.load()),
-                     label_landing::drop_reused() ? 1 : 0);
+                     static_cast<unsigned long long>(g_cu_longest_us.load() / 1000));
         }
         if (!label_reads.empty()) host_log("gpu: %s", label_reads.c_str());
         host_log("gpu: %s", lift.c_str());

@@ -16,8 +16,8 @@
 // A wait that runs out (`timeout_ns`: the GPU slow, or stuck) leaves step 3 to
 // wait for those same submissions under the lock, as the flush waited for
 // them, with its stuck-GPU handling (fence_wait_locked) - and no second
-// submit, so the submissions the GX layer forces stay one a catch-up. With no
-// timeline to wait on, or BBHOST_GX_CATCH_UP=0, it is the flush.
+// submit, so the submissions the GX layer forces stay one a catch-up. With
+// BBHOST_GX_CATCH_UP=0 it is the flush.
 //
 // The flush held the lock through its wait: on an RTX 4070 with a 4 GB card's
 // memory acted out (BBHOST_TEST_VRAM_MB=2950) at Old Yharnam the command
@@ -41,7 +41,7 @@ namespace gpu_catch_up {
 
 enum class Way : std::uint8_t {
     kNothing,       // no GPU (g.ok false): nothing done, as the flush did nothing
-    kFlushed,       // the flush: no timeline, or BBHOST_GX_CATCH_UP=0
+    kFlushed,       // the flush: BBHOST_GX_CATCH_UP=0
     kCaughtUp,      // waited for outside the lock, retired without a wait
     kWaitedLocked,  // the wait ran out: the same submissions waited for under the lock
 };
@@ -54,7 +54,6 @@ struct Result {
 // The renderer, as the catch-up uses it (gpu.cpp's CatchUpOps; the test's model):
 //   lock(), unlock()                    the renderer's lock (g.mu)
 //   ok()                                a GPU to run work (g.ok), under the lock
-//   timeline()                          a timeline semaphore to wait on
 //   flush_locked()                      the flush: submit, then wait for and retire everything submitted
 //   submit_locked()                     the recording under way handed over (nothing when none)
 //   submissions_locked()                submissions made so far (g.flushes)
@@ -76,7 +75,7 @@ Result run(Ops& o, bool on, std::uint64_t timeout_ns) {
     {
         Locked<Ops> l(o);
         if (!o.ok()) return res;
-        if (!on || !o.timeline()) {
+        if (!on) {
             o.flush_locked();
             res.way = Way::kFlushed;
             return res;
