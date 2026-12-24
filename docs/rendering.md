@@ -213,6 +213,23 @@ it falls behind - where the kernel's half of a submission is costly, as on a
 Steam Deck, whose driver makes every import of the game's memory resident
 again at each one - the submissions queued behind each other go to the queue
 as one (`BBHOST_SUBMIT_MERGE=1` keeps them apart, to compare).
+On a discrete AMD card (`BBHOST_STEADY_GPU=0`: nowhere, `=1`: with any GPU) four
+things keep the GPU's load even. `bb-submit` gathers: while the last queue
+submission has not begun, it waits up to 1,200 us (`BBHOST_SUBMIT_GATHER`, 0
+off) for the ones that follow and hands up to eight over as one, with up to 24
+in flight instead of 16, since the GPU rests a little between any two; at a
+frame cap too, within a frame, while the GPU has that much ahead of it. Those submissions
+have no fence each, the timeline semaphore's value says the same
+(`BBHOST_SLOT_FENCES=1`: a fence each). A light piece of arithmetic is
+dispatched beside FSR 4's densest step (`BBHOST_FSR_DAMP`,
+`src/host/fsr_dispatch.h`). And on a loading screen or the title at most 200
+frames a second are upscaled (`BBHOST_UPSCALE_IDLE_FPS`, 0 no bound).
+A group ends with its frame (`BBHOST_SUBMIT_FRAMES=0`: anywhere), since its work
+is only seen done at its end: on an RX 9070 XT at 500 fps the 1% low was about
+250 fps without this and about 420 with it.
+With any GPU, an FSR evaluation waits until the one three before it has run:
+FSR keeps the views of four evaluations and no more (`BBHOST_FSR_FRAMES=0`: no
+wait).
 Between two blocks `bb-record` spins (`BBHOST_RECORDER_SPIN`: 20,000 pauses
 with 16 hardware threads or more, 4,000 under) before it sleeps, which pays
 where the command processor limits the frame: a wake of a sleeping recorder is

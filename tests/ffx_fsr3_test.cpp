@@ -13,13 +13,16 @@
 // filled with a sentinel before the last dispatch, so a dispatch that writes
 // nothing fails. With the Khronos validation layer installed, any validation
 // error fails it too.
-//   ffx_fsr3_test LIBRARY       exit 77 without a Vulkan device
+//   ffx_fsr3_test LIBRARY           exit 77 without a Vulkan device
+//   ffx_fsr3_test LIBRARY damp      the same with a light dispatch ahead of the large ones (host/fsr_dispatch.h)
 #include <vulkan/vulkan.h>
 
 #include "ffx_api.h"
 #include "ffx_api_types.h"
 #include "ffx_upscale.h"
 #include "vk/ffx_api_vk.h"
+
+#include "host/fsr_dispatch.h"
 
 #include <dlfcn.h>
 
@@ -35,6 +38,7 @@
 namespace {
 
 int g_failures = 0;
+PFN_vkGetDeviceProcAddr g_procs = nullptr;  // `damp`: the host's functions for FSR (host/fsr_dispatch.h)
 void check(bool ok, const char* what) {
     std::printf("%s: %s\n", ok ? "ok" : "FAIL", what);
     if (!ok) ++g_failures;
@@ -357,6 +361,7 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR f_derivatives{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
     f_derivatives.computeDerivativeGroupLinear = VK_TRUE;
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    f12.bufferDeviceAddress = have12.bufferDeviceAddress;  // (the light arithmetic's shader, as bbhost's device has it)
     f12.shaderFloat16 = have12.shaderFloat16;
     if (derivatives) f12.pNext = &f_derivatives;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -411,6 +416,17 @@ int main(int argc, char** argv) {
            make_buffer(vk, &readback0, ow * oh * 8);
     check(made, "the test's images and buffers");
     if (!made) return 1;
+    // `damp`: a light dispatch ahead of each one of kDampFrom groups or more.
+    const bool damp = argc > 2 && !std::strcmp(argv[2], "damp");
+    if (damp) {
+        using fsr_dispatch::damp_of;
+        check(!damp_of(nullptr).groups && !damp_of("0").groups && damp_of("256").groups == 256 && damp_of("64:50").turns == 50 && !damp_of("64:50").only &&
+                  damp_of("64:50@20").only == 1u << 19 && damp_of("64:50@2,20").only == (1u << 19 | 2u) && damp_of("64@20").groups == 64,
+              "its setting");
+        fsr_dispatch::Damp d = damp_of("4:2");
+        d.from = 64;  // (a picture this size has none larger)
+        g_procs = fsr_dispatch::hook(vk.device, vkGetDeviceProcAddr, d);
+    }
 
     // One run: a context, 64 frames, FSR's picture after the first and after the last; the jitter handed to FSR times
     // `sign` (the picture is always drawn with it as it is).
@@ -422,7 +438,7 @@ int main(int argc, char** argv) {
         backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
         backend.deviceContext.vkDevice = vk.device;
         backend.deviceContext.vkPhysicalDevice = vk.phys;
-        backend.deviceContext.vkDeviceProcAddr = vkGetDeviceProcAddr;
+        backend.deviceContext.vkDeviceProcAddr = g_procs ? g_procs : vkGetDeviceProcAddr;
         ffxCreateContextDescUpscale cd{};
         cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         cd.header.pNext = &backend.header;
@@ -605,7 +621,7 @@ int main(int argc, char** argv) {
         backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
         backend.deviceContext.vkDevice = vk.device;
         backend.deviceContext.vkPhysicalDevice = vk.phys;
-        backend.deviceContext.vkDeviceProcAddr = vkGetDeviceProcAddr;
+        backend.deviceContext.vkDeviceProcAddr = g_procs ? g_procs : vkGetDeviceProcAddr;
         ffxCreateContextDescUpscale cd{};
         cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         cd.header.pNext = &backend.header;
@@ -675,6 +691,7 @@ int main(int argc, char** argv) {
         vkDestroyBuffer(vk.device, b->buffer, nullptr);
         vkFreeMemory(vk.device, b->memory, nullptr);
     }
+    if (damp) check(fsr_dispatch::damped() > 0, "dispatches had the light one ahead");
     vkDestroyDevice(vk.device, nullptr);
     if (messenger) {
         auto kill = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(vk.instance, "vkDestroyDebugUtilsMessengerEXT"));

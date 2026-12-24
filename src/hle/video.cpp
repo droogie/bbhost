@@ -1413,6 +1413,7 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
     // recording only when the frame is still in it (host_gpu_submit_for_flip).
     const std::uint64_t work = g_flip_after_gpu || recorded ? host_gpu_work_needs() : 0;
     const std::uint64_t gpu_need = g_flip_after_gpu ? work : 0;
+    if (recorded) host_gpu_note_frame_end(work);
     PresentFlip flip;
     flip.submit_need = recorded ? work : ~0ull;
     flip.display_copy = recorded ? host_gpu_display_copy_serial() : 0;

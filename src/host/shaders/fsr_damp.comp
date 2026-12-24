@@ -1,0 +1,33 @@
+#version 460
+// Light arithmetic dispatched beside FSR 4's densest step (host/fsr_dispatch.h).
+// Each invocation turns `turns` times through independent multiply-adds and
+// touches no memory, so what it holds of the GPU is a few waves of its
+// arithmetic units.
+//
+// Compiled offline (tools/build_shaders.sh) into fsr_damp.spv.h.
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Sink { uint word; };
+
+layout(push_constant) uniform Push {
+    Sink sink;  // never written, but the compiler can't know, so the turns are not taken out
+    uint turns;
+} pc;
+
+void main() {
+    const float s = float(gl_GlobalInvocationID.x & 1023u) * 0.0009765625;
+    vec4 a = vec4(s, s + 0.1, s + 0.2, s + 0.3), b = a + 0.4, c = a + 0.8, d = a + 1.2;
+    const uint n = min(pc.turns, 1u << 20);  // (bounded whatever the word holds)
+    for (uint i = 0u; i < n; ++i) {
+        for (int k = 0; k < 8; ++k) {  // each stays within 0..4
+            a = fma(a, vec4(0.75), vec4(0.3));
+            b = fma(b, vec4(0.70), vec4(0.4));
+            c = fma(c, vec4(0.65), vec4(0.5));
+            d = fma(d, vec4(0.60), vec4(0.6));
+        }
+    }
+    const vec4 r = a + b + c + d;
+    if (r.x + r.y + r.z + r.w < -1.0) pc.sink.word = 1u;
+}

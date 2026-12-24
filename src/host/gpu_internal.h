@@ -191,12 +191,15 @@ constexpr std::uint32_t kMaxImages = 32;
 constexpr std::uint32_t kMaxQueued = 2048;    // dispatches + draws per flush
 constexpr std::uint32_t kParamsStride = 512;  // bytes per StageParams slot in the ring (352 bytes, a multiple of 256)
 constexpr std::uint32_t kStageSlots = 2;      // VS + PS descriptor sets per draw
-// Command buffers in flight, at most (BBHOST_GPU_SLOTS picks fewer, Gpu::slot_count).
+// Command buffers in flight, at most (BBHOST_GPU_SLOTS picks another number, Gpu::slot_count).
 // The command processor submits after every game command buffer - about 11 a
 // frame in the world - so 8 let it run less than a frame ahead of the GPU: on
 // the laptop it waited 1.1-1.9 s of every 5 s for a slot in heavy views, and
 // the frame rate fell to 53-56 there. 16: 6-10 ms, 60 fps (2026-10-04).
-constexpr int kSlots = 16;
+// 24 where submissions are gathered up to eight at a time (BBHOST_SUBMIT_GATHER):
+// one such group running and two behind it.
+constexpr int kSlots = 24;
+constexpr int kSlotsDefault = 16;
 // Upload staging's chunk size: 64 MiB, BBHOST_STAGING_CHUNK_MB=<4..64> smaller
 // (each chunk given back in play is one vkFreeMemory, which on an RTX 4070
 // took 22-29 ms for 64 MiB and stalled the frame behind it; gpu.cpp).
@@ -566,7 +569,7 @@ struct Gpu {
     };
     Slot slots[kSlots];
     int slot = 0;
-    int slot_count = kSlots;  // slots in use (BBHOST_GPU_SLOTS); submission n is in slots[n % slot_count]
+    int slot_count = kSlotsDefault;  // slots in use (BBHOST_GPU_SLOTS); submission n is in slots[n % slot_count]
     // Upload staging chunks free for reuse (acquire_staging_locked).
     std::vector<DevBuffer> staging_free;
     std::uint64_t staging_free_bytes = 0;
@@ -3549,6 +3552,11 @@ void stream_submit_job(const VkCommandBuffer* cmds, std::uint32_t ncmds, VkSemap
                        VkFence fence, std::uint32_t items, std::uint64_t serial, std::uint64_t foreign_id, VkCommandBuffer xfer = VK_NULL_HANDLE,
                        std::uint64_t ring_wait = 0);
 std::uint64_t stream_submitted_serial();  // the game submissions gone to the queue: the last one's serial + 1
+// The changes that keep the load of a discrete AMD card even - submissions
+// gathered, light arithmetic beside FSR 4's densest step, the upscaler held back
+// outside the world - are on (BBHOST_STEADY_GPU=0: off, =1: with any GPU).
+bool steady_gpu_wanted();
+bool slot_run_locked(const Gpu::Slot& sl);  // its submission, already gone to the queue, has run
 // What a submission costs on its way (recorder.cpp reports it): the command
 // buffers' begin and end, wherever they run; slot retirement and its fence
 // wait.

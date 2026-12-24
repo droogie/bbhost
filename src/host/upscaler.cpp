@@ -326,7 +326,8 @@ void upscaler_device_done(VkResult r) {
     if (g_ub) g_ub->device_done(g_ctx, r);
 }
 
-void upscaler_attach(VkInstance instance, VkPhysicalDevice phys, VkDevice device, std::uint32_t frames_in_flight) {
+void upscaler_attach(VkInstance instance, VkPhysicalDevice phys, VkDevice device, std::uint32_t frames_in_flight,
+                     PFN_vkGetDeviceProcAddr procs) {
     ub_device_desc dd{};
     dd.struct_size = sizeof(dd);
     dd.frames_in_flight = frames_in_flight;
@@ -334,7 +335,7 @@ void upscaler_attach(VkInstance instance, VkPhysicalDevice phys, VkDevice device
     dd.physical_device = phys;
     dd.device = device;
     dd.get_instance_proc_addr = vkGetInstanceProcAddr;
-    dd.get_device_proc_addr = vkGetDeviceProcAddr;
+    dd.get_device_proc_addr = procs ? procs : vkGetDeviceProcAddr;
     UpscalerCaps c;
     if (g_ub && g_ub->attach_device(g_ctx, &dd) != UB_OK) {
         host_log("upscaler: attach failed: %s", g_ub->last_error(g_ctx));
