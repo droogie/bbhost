@@ -460,13 +460,13 @@ void register_object(std::uint64_t object, std::uint32_t extent = 0, std::uint64
 // Stage 7 (host/mw_native.h): YEBIS's views by object, apart from GX's table
 // above. They come and go every frame - PPFX wraps the frame's colour and
 // depth anew each frame, a view of its own with each, and YEBIS's passes make
-// views over them - so in GX's table (never emptied: GX makes its views at
-// area loads) they filled it within minutes, and GX's own objects made after
-// went without ids. Here a view's slot is its address's, direct-mapped: the
-// newest view at a slot replaces the one before, and a lookup checks the slot
-// still holds it after reading it. A view replaced while it is still in use is
-// put back by the next draw that binds it (gx_yebis_bound_view): before, its
-// draws went by address from there on until YEBIS made it again.
+// views over them - GX makes its views at area loads, and for these its table
+// would be swept every few minutes, in play. Here a view's slot is its
+// address's, direct-mapped: the newest view at a slot replaces the one before,
+// and a lookup checks the slot still holds it after reading it. A view
+// replaced while it is still in use is put back by the next draw that binds it
+// (gx_yebis_bound_view): before, its draws went by address from there on until
+// YEBIS made it again.
 //
 // A view's id is stable across those re-creations: the same kind of view of
 // the same resource (its generation) with the same T# (its words' hash) and
@@ -504,12 +504,7 @@ void register_yebis_view(std::uint32_t what, std::uint64_t view, std::uint32_t e
         id = g_obj_next.fetch_add(1, std::memory_order_relaxed);
         g_yebis_ids.emplace(key, id);
         g_yebis_ids_new.fetch_add(1, std::memory_order_relaxed);
-        if (gen) {
-            IdGen& ig = g_id_gen[id & (kIdGenSlots - 1)];
-            ig.id.store(0, std::memory_order_relaxed);
-            ig.gen.store(gen, std::memory_order_relaxed);
-            ig.id.store(id, std::memory_order_release);
-        }
+        if (gen) set_id_gen(id, gen);
     }
     YebisViewSlot& s = g_yebis_view[yebis_view_slot(view)];
     s.object.store(0, std::memory_order_relaxed);
