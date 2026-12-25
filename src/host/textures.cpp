@@ -3144,6 +3144,7 @@ int target_taken_by(RtImage& rt, std::uint64_t addr, std::uint64_t gen) {
     GxResourceInfo live;
     if (!gx_resource_at(addr, 1, &live) || static_cast<std::uint32_t>(live.gen) != static_cast<std::uint32_t>(gen)) return -1;
     if (live.initial_data && rt.written_seq <= live.created_submit) return -1;
+    if (gx_bound_as_depth(live) != rt.depth) return -1;  // (a depth image is no colour texture's, gx_successor_gen)
     rt.gx_gen = live.gen;
     rt.dead_ms = rt.dead_after = rt.dead_memory = 0;
     return 1;
@@ -6045,10 +6046,11 @@ std::vector<RetireEntry> g_retire_pending;  // under g_retire_mu
 std::atomic<std::uint64_t> g_retired_surfaces{0}, g_retired_bytes{0}, g_retire_kept_live{0}, g_retire_kept_other_gen{0},
     g_retired_by_gen{0}, g_retired_by_gen_live{0}, g_retire_kept_written{0}, g_retire_taken_next{0};
 
-std::uint64_t gx_successor_gen(std::uint64_t dead_memory, std::uint64_t image_base, std::size_t image_bytes) {
+std::uint64_t gx_successor_gen(std::uint64_t dead_memory, std::uint64_t image_base, std::size_t image_bytes, int depth) {
     GxResourceInfo live;
-    if (gx_resource_at(dead_memory, 1, &live) && live.memory == dead_memory && live.type >= 2 && !live.initial_data) return live.gen;
-    if (gx_resource_at(image_base, std::max<std::size_t>(image_bytes, 1), &live) && live.type >= 2 && !live.initial_data) return live.gen;
+    const auto takes_it = [&] { return live.type >= 2 && !live.initial_data && (depth < 0 || gx_bound_as_depth(live) == (depth != 0)); };
+    if (gx_resource_at(dead_memory, 1, &live) && live.memory == dead_memory && takes_it()) return live.gen;
+    if (gx_resource_at(image_base, std::max<std::size_t>(image_bytes, 1), &live) && takes_it()) return live.gen;
     return 0;
 }
 

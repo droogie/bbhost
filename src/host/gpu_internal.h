@@ -3534,8 +3534,10 @@ std::uint64_t textures_forget_region_locked(std::uint64_t lo, std::uint64_t hi);
 // (0: none, and the image goes): one made without data at the dead
 // resource's memory, or one covering the image [image_base, +image_bytes)
 // whole - the image the address rule kept. A texture made with data has
-// texels of its own (made ahead, or at its first bind).
-std::uint64_t gx_successor_gen(std::uint64_t dead_memory, std::uint64_t image_base, std::size_t image_bytes);
+// texels of its own (made ahead, or at its first bind). `depth`: the image's
+// kind, 1 a depth one, 0 a colour one; it goes only to a texture bound as
+// such (gx_bound_as_depth), the other's texels mean nothing to it. -1: to any.
+std::uint64_t gx_successor_gen(std::uint64_t dead_memory, std::uint64_t image_base, std::size_t image_bytes, int depth = -1);
 void textures_gx_written(std::uint64_t base, std::size_t bytes);  // a texture GX mapped (host_gpu_texture_written)
 void textures_submitted(int slot);                  // the recorded write-backs belong to this submission
 void textures_retired(int slot);                    // that submission completed: copy them to guest memory

@@ -663,7 +663,8 @@ registry has at their targets' memory at the call; the display's own buffers,
 which the present draws into, are no resource of the game's and the only
 targets found by their address. Copies and texture binds
 take a target there only if it is their resource's - drawn since the
-resource was made, or the resource made over it without data. A whole
+resource was made, or the resource made over it without data and bound as the
+image is, a depth image's as depth, a colour image's not. A whole
 texture copied from one a shader or a copy wrote is copied image to image,
 so the copy carries what the GPU wrote (`BBHOST_COPY_BY_RESOURCE=1` copies
 the memory under it instead, which the GPU's writes never reach; `=0` goes by

@@ -65,6 +65,9 @@ struct GxResourceInfo {
     // texture_name_of); 0 when not known.
     std::uint32_t name = 0;
 };
+// D3D11_BIND_DEPTH_STENCIL: drawn into and cleared as depth, and nothing without it ever is (the game's and YEBIS's
+// textures alike).
+inline bool gx_bound_as_depth(const GxResourceInfo& r) { return (r.bind & 0x40) != 0; }
 // A sampled hash of guest memory [va, va + bytes): whole up to 256 KiB, else 4096 runs of 64 bytes spread over it. Never
 // 0; 0 when not mapped.
 std::uint64_t gx_memory_hash(std::uint64_t va, std::uint64_t bytes);
