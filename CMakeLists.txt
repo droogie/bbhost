@@ -1717,6 +1717,13 @@ if(UNIX)
   add_executable(full_write_test tests/full_write_test.cpp)
   target_include_directories(full_write_test PRIVATE src)
   add_test(NAME full_write_test COMMAND full_write_test)
+  # The game's plain copy pass by its program's code (host/copy_pass.h), and the names the renderer goes by for other
+  # passes, each the only one of its code: against the game's programs (BBHOST_APP0, BBHOST_EBOOT).
+  add_executable(copy_pass_test tests/copy_pass_test.cpp src/host/shader_bundles.cpp)
+  target_include_directories(copy_pass_test PRIVATE src)
+  target_compile_definitions(copy_pass_test PRIVATE BBHOST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  target_link_libraries(copy_pass_test PRIVATE gcn)
+  add_test(NAME copy_pass_test COMMAND copy_pass_test)
   # Which draws start a command buffer of their own on lavapipe (tests/lvp_split_test.cpp).
   add_executable(lvp_split_test tests/lvp_split_test.cpp)
   target_include_directories(lvp_split_test PRIVATE src)

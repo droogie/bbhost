@@ -744,7 +744,9 @@ them - that the light of any texel can reach, and each blur, and the addition,
 is drawn in those alone: the game's own pixel shader over the game's own
 full-screen quad, cut to the regions by scissors, to the same result
 (`host/glow_regions.h` has the rule and why it holds; `BBHOST_GLOW_REGIONS=0`
-draws each whole). How far light
+draws each whole). The halving is known by its shader's code and not by a name:
+the game has that one, a plain copy, under thirteen names, and a pipeline goes by
+the name of whichever drew first (`host/copy_pass.h`). How far light
 reaches is taken from the glow before, so the first one through a set of images
 is drawn whole, as all are while a plugin hooks draws and wherever a pass is not
 what the rule was proved for. The addition also sets the picture's alpha to 1.

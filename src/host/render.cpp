@@ -21,6 +21,7 @@
 #include "host/draw_hooks.h"
 #include "host/state_vk.h"
 #include "host/copy_census.h"
+#include "host/copy_pass.h"
 #include "host/full_write.h"
 #include "host/gpu_internal.h"
 #include "host/options.h"
@@ -421,15 +422,16 @@ const std::map<std::string, std::uint32_t>& stage_walks(const ShaderStage& st) {
 // The sun shadow's blur, GXScreenSpaceShadow_Blur (host/post_tiles.h), behind the screen-space passes' vertex shader.
 constexpr const char* kShadowBlur = "061fbbf6+11ffdfb5";
 // The passes of the glow (host/glow_regions.h), glow_regions::Pass::Kind and one: the game's anti-aliasing (DLAA, whose
-// picture the glow is added to), PointSampleColor1, Sample13WeightforGlowKernel and Sample13WeightforGlow.
-std::uint8_t glow_pass_named(const std::string& name) {
-    static constexpr const char* kNames[] = {"dc609f83+da1faca9", "0b0acf50+f7229091", "0b0acf50+a61e325d", "0b0acf50+8c08444c"};
-    for (std::uint8_t k = 0; k < 4; ++k) {
-        if (name == kNames[k]) return static_cast<std::uint8_t>(k + 1);
-    }
-    return 0;
-}
+// picture the glow is added to), its plain copy, Sample13WeightforGlowKernel and Sample13WeightforGlow. The copy's program
+// has other names as well (host/copy_pass.h); each of the others' is the only one of its code.
+constexpr std::uint8_t kGlowOpaque = glow_regions::Pass::kOpaque + 1, kGlowCopy = glow_regions::Pass::kCopy + 1;
 constexpr std::uint8_t kGlowBlur = glow_regions::Pass::kBlur + 1, kGlowAdd = glow_regions::Pass::kAdd + 1;
+std::uint8_t glow_pass_of(const std::string& name, bool point_copy) {
+    if (point_copy) return kGlowCopy;
+    if (name == "dc609f83+da1faca9") return kGlowOpaque;
+    if (name == "0b0acf50+a61e325d") return kGlowBlur;
+    return name == "0b0acf50+8c08444c" ? kGlowAdd : 0;
+}
 constexpr VkFormat kGlowFormat = VK_FORMAT_B8G8R8A8_UNORM;  // each of its images', and the picture's
 // The draws the depth of field makes its pictures in, two each (host/merge_draws.h): the scene's copy, and the one that writes
 // the alpha over it, which has one of two vertex shaders; and the scene mixed with its blurred picture, one vertex shader
@@ -486,9 +488,11 @@ struct GfxPipeline {
     // (velo_classify): its matrices are given the upscaler's jitter
     // (ssr_unjitter_locked).
     bool ssr = false;
+    // The game's plain copy pass, by its programs (host/copy_pass.h): `name` is that of any of the thirteen that share it.
+    bool point_copy = false;
     // The sun shadow's blur (GXScreenSpaceShadow_Blur) with BBHOST_POST_TILES on (host/post_tiles.h), set when it is built:
     // its draws are taken in order, by tiles where they can be. `glow`: the same for the glow with BBHOST_GLOW_REGIONS on
-    // (glow_pass_named; 0: none of its passes), by regions. `tiles_bound`: the variant its last draw bound (under g.mu).
+    // (glow_pass_of; 0: none of its passes), by regions. `tiles_bound`: the variant its last draw bound (under g.mu).
     // In a variant: whether its pipeline for the tiles, or the regions, was asked for (under g.mu) and, once a worker has
     // made it, the pipeline (tiles_pipeline_of()); the addition's other one, there before that: the picture's alpha alone,
     // in the regions left out.
@@ -8151,7 +8155,8 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     pl.name = vs_name + "+" + ps_name;
     velo_classify(pl);
     pl.shadow_blur = post_tiles_mode() != post_tiles::kWhole && pl.name == kShadowBlur;
-    pl.glow = glow_regions_mode() != glow_regions::kWhole ? glow_pass_named(pl.name) : 0;
+    pl.point_copy = copy_pass::is(vs_name, ps_words);
+    pl.glow = glow_regions_mode() != glow_regions::kWhole ? glow_pass_of(pl.name, pl.point_copy) : 0;
     pl.merge = merge_draw_asked(pl.name);
     pl.lean = cb_no_fallback;
     pl.hlsl_salted = false;  // set by each lifted stage keyed with its edited shaders' salt
@@ -13959,13 +13964,11 @@ void note_feedback_loops(const DrawState& s, const StageImages* stages, int nsta
 }
 
 // BBHOST_COPY_CENSUS (host/copy_census.h): what a draw read and wrote, and
-// the game's copy pass (PointSampleColor1 / PointSampleColorClamp1 under
+// the game's copy pass (host/copy_pass.h, or PointSampleColorClamp1 under
 // ScreenSpaceQuadShader) as a copy of its first pixel-shader image into its
 // first colour target. The attachments first: a draw that samples a copy of
 // an image it draws into reads it after the image changed.
-bool census_point_copy(const std::string& name) {
-    return name.size() >= 17 && name.compare(0, 9, "0b0acf50+") == 0 && (name.compare(9, 8, "f7229091") == 0 || name.compare(9, 8, "ccbf44a6") == 0);
-}
+bool census_point_copy(const GfxPipeline& pl) { return pl.point_copy || pl.name == "0b0acf50+ccbf44a6"; }
 // The channels a colour format has (bits of a write mask).
 std::uint32_t format_channels(VkFormat f) {
     switch (f) {
@@ -14314,7 +14317,7 @@ std::string point_copy_detail_locked(const DrawState& s, const StageImages* stag
 }
 void census_draw_locked(const DrawState& s, const StageImages* stage_images, const std::string& name, const GfxPipeline& bound, const GpuDraw& draw,
                         const VertexInputPlan* vi) {
-    const bool point = census_point_copy(name);
+    const bool point = census_point_copy(bound);
     const char* who = name.c_str();
     // A draw that may write all of a target: every channel, no blending, the viewport and scissor over all of it (its
     // geometry and a discard can still leave some out - "may").
@@ -17864,7 +17867,7 @@ void copy_elide_undo_locked() {
     t_elide_canary_n = 0;
 }
 
-// Phase 2 B1: a PointSampleColor1 draw (0b0acf50+f7229091: mrt0 = the f16 round trip of a nearest sample of its image
+// Phase 2 B1: a draw of the game's plain copy pass (host/copy_pass.h: mrt0 = the f16 round trip of a sample of its image
 // at LOD 0 at the interpolated param0, which ScreenSpaceQuadShader exports from v8..v9 as read) that is an exact texel
 // copy of a render target into one of its size and format, left undrawn: a pending copy of the source into the
 // destination instead (copy_elide_defer_locked, as a copy token's). Exact when: one colour target, no depth or stencil
@@ -17876,7 +17879,9 @@ void copy_elide_undo_locked() {
 // with its source after the draw, then left pending (copy_elide_canary_after_draw).
 bool copy_elide_defer_locked(RtImage& src, RtImage& dst, std::uint32_t width, std::uint32_t height);  // below
 bool copy_elide_point_copy_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages) {
-    if (pl.name.size() < 17 || pl.name.compare(0, 17, "0b0acf50+f7229091") != 0) return false;
+    if (!pl.point_copy) return false;
+    // Drawn with another shader than the game's: a player's or a plugin's, or Native+'s own for the glow's source.
+    if (pl.hlsl_salted || pl.pixel_cut_on || pl.snap_cells[0] != 0.0f || pl.np_pass == nativeplus::Pass::GlowSource) return false;
     // A condition that does not hold: counted, and said once with what the draw had.
     const auto refuse = [&](int why, const char* detail) {
         ++g_ce_point_refused[why];
@@ -27623,7 +27628,7 @@ bool glow_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& p
     glow_regions::Pass p;
     const char* const other = glow_pass_of_locked(s, d, pl, vi, stages, gx, p);
     p.plain = !other && !hooked;
-    if (other && s.color[0] && s.color[0]->format == kGlowFormat) {  // (PointSampleColor1 makes other copies too)
+    if (other && s.color[0] && s.color[0]->format == kGlowFormat) {  // (the game makes other copies with it too)
         static std::set<std::string> said;  // under g.mu
         if (said.size() < 16 && said.insert(pl.name + other).second) {
             host_log("render: the glow by regions: %s is not as its rules ask: %s (flip %llu)", pl.name.c_str(), other, static_cast<unsigned long long>(flip));
