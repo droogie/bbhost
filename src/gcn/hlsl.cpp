@@ -2134,7 +2134,9 @@ private:
         std::vector<std::pair<std::uint32_t, std::uint32_t>> moves;  // phi, value
         for (const Ins* phi : b->second.phis) {
             for (std::size_t k = 0; k + 1 < phi->a.size(); k += 2) {
-                if (phi->a[k + 1] == from) moves.push_back({phi->id, phi->a[k]});
+                // (A way nothing reads the phi by, an undefined value of the module's: nothing to write. gcn/masked_writes.h.)
+                const auto c = consts.find(phi->a[k]);
+                if (phi->a[k + 1] == from && !(c != consts.end() && c->second.undef)) moves.push_back({phi->id, phi->a[k]});
             }
         }
         if (moves.empty()) return;
