@@ -14,14 +14,12 @@
 //   BBHOST_STAMP_RECORD=1 translator_stamp_test   records them (after a stamp moved)
 //
 // Skips (77) without the dump (BBHOST_APP0).
-#include "test_app0.h"
+#include "game_shaders.h"
 
 // The entries' encoding is part of what the stamp names: the cache's own.
 #include "host/translation_cache.cpp"
 
-#include "gcn/container.h"
 #include "gcn/hlsl.h"
-#include "gcn/half.h"
 #include "gcn/lift.h"
 #include "gcn/stamp.h"
 #include "gcn/translate.h"
@@ -48,11 +46,6 @@ using namespace gpu;
 
 namespace {
 
-struct Case {
-    gcn::Program prog;
-    gcn::TranslateOptions o;
-};
-
 // FNV-1a, 64 bits, over everything in order: two of them (another basis) for 128.
 struct Hash {
     std::uint64_t a = 0xcbf29ce484222325ull, b = 0x84222325cbf29ce4ull;
@@ -70,80 +63,6 @@ struct Hash {
         return s;
     }
 };
-
-// A device's switches, as gpu.cpp sets them (init_locked).
-struct Profile {
-    const char* name;
-    std::uint32_t subgroup_stages;
-    bool clip_demote, half_rtz, legacy_mul_select, runtime_offsets;
-};
-// An NVIDIA desktop card; an AMD APU under RADV with the lavapipe-like subgroup gate (fragment and compute only).
-constexpr Profile kProfiles[2] = {
-    {"nvidia", 0x7fffffffu, true, false, false, true},
-    {"amd", 0x30u /* VK_SHADER_STAGE_FRAGMENT_BIT | COMPUTE_BIT */, true, true, true, false},
-};
-
-void apply(const Profile& p) {
-    gcn::set_subgroup_stages(p.subgroup_stages);
-    gcn::set_clip_demote(p.clip_demote);
-    gcn::set_native_half_rtz(p.half_rtz);
-    gcn::set_legacy_mul_select(p.legacy_mul_select);
-    gcn::set_runtime_sample_offsets(p.runtime_offsets);
-    gcn::set_image_store_bounds(true);
-    gcn::set_index_bounds(false);
-}
-
-std::vector<Case> cases_of(const std::vector<std::string>& bundles) {
-    std::vector<Case> all;
-    std::set<std::string> seen;
-    for (const std::string& path : bundles) {
-        std::vector<std::uint8_t> raw;
-        if (!gcn::read_file(path, raw)) continue;
-        std::string err;
-        std::vector<gcn::BundleEntry> entries;
-        const std::vector<std::uint8_t> b = gcn::dcx_decompress(raw, &err);
-        if (b.empty() || !gcn::bnd4_entries(b, entries, &err)) continue;
-        for (const gcn::BundleEntry& e : entries) {
-            gcn::ShaderCode code;
-            if (!gcn::shader_code(e.data, code) || (code.type != 1 && code.type != 2 && code.type != 4)) continue;
-            std::size_t shdr = 0;
-            while (shdr + 0x50 <= e.data.size() && std::memcmp(e.data.data() + shdr, "Shdr", 4) != 0) ++shdr;
-            if (shdr + 0x50 > e.data.size()) continue;
-            std::uint32_t regs[16];
-            std::memcpy(regs, e.data.data() + shdr + 16, sizeof(regs));
-            const std::uint32_t used[6] = {code.type, regs[4], regs[5], regs[8], code.type == 4 ? regs[6] : 0, code.type == 4 ? regs[7] : 0};
-            std::string id(reinterpret_cast<const char*>(used), sizeof(used));
-            id.append(reinterpret_cast<const char*>(code.words.data()), code.words.size() * 4);
-            if (!seen.insert(std::move(id)).second) continue;
-            Case c;
-            c.prog = gcn::decode(code.words.data(), code.words.size());
-            if (!c.prog.errors.empty()) continue;
-            c.o.rsrc1 = regs[4];
-            c.o.rsrc2 = regs[5];
-            if (code.type == 4) {
-                c.o.stage = gcn::Stage::Compute;
-                for (int k = 0; k < 3; ++k) c.o.cs_threads[k] = regs[6 + k];
-                // As a dispatch's lean variant: buffers pushed (gpu.cpp compute_options).
-                c.o.cb_ssbo = c.o.cb_no_fallback = true;
-                c.o.cb_descriptor_set = 1;
-            } else {
-                // As the renderer's no-fallback variants: constant buffers on storage buffers, in the stage's own set, those
-                // read only at constant offsets uniform buffers in the lift (TranslateOptions::cb_uniform_dwords).
-                c.o.stage = code.type == 1 ? gcn::Stage::Vertex : gcn::Stage::Pixel;
-                c.o.cb_ssbo = c.o.cb_no_fallback = true;
-                c.o.cb_uniform_dwords = gcn::kCbUniformDwords;
-                if (code.type == 2) {
-                    c.o.ps_input_ena = regs[8];
-                    c.o.descriptor_set = 1;
-                } else {
-                    c.o.vs_out_cntl = regs[8];
-                }
-            }
-            all.push_back(std::move(c));
-        }
-    }
-    return all;
-}
 
 struct Golden {
     std::string translator_stamp, translator_hash, printer_stamp, printer_hash;
@@ -166,14 +85,7 @@ Golden read_golden(const std::string& path) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::vector<std::string> bundles;
-    for (int a = 1; a < argc; ++a) bundles.emplace_back(argv[a]);
-    if (bundles.empty()) {
-        for (const char* b : {"gxrenderershader", "gxposteffect", "gxffxshader", "gxdecal", "gxgui", "gxshader", "gxflvershader"}) {
-            bundles.push_back(test_app0_file((std::string("dvdroot_ps4/shader/") + b + ".shaderbnd.dcx").c_str()));
-        }
-    }
-    const std::vector<Case> cases = cases_of(bundles);
+    const std::vector<Case> cases = cases_of(game_shader_bundles(argc, argv));
     if (cases.empty()) {
         std::fprintf(stderr, "no shader bundles (BBHOST_APP0); skipped\n");
         return kTestSkip;
@@ -192,18 +104,14 @@ int main(int argc, char** argv) {
             translator.bytes(tw.out.data(), tw.out.size());
             translated += t.ok();
             if (!t.ok()) continue;
-            const gcn::LiftResult l = c.o.stage == gcn::Stage::Pixel    ? gcn::lift_pixel_shader(c.prog, c.o, t)
-                                      : c.o.stage == gcn::Stage::Vertex ? gcn::lift_vertex_shader(c.prog, c.o, t)
-                                                                        : gcn::lift_compute_shader(c.prog, c.o, t);
+            const gcn::LiftResult l = lift_of(c, t);
             Writer lw;
             write_lift(lw, l);
             translator.u64(lw.out.size());
             translator.bytes(lw.out.data(), lw.out.size());
             gcn::TranslateResult meta = t;
             meta.spirv.clear();
-            const gcn::LiftResult m = c.o.stage == gcn::Stage::Pixel    ? gcn::lift_pixel_shader(c.prog, c.o, meta)
-                                      : c.o.stage == gcn::Stage::Vertex ? gcn::lift_vertex_shader(c.prog, c.o, meta)
-                                                                        : gcn::lift_compute_shader(c.prog, c.o, meta);
+            const gcn::LiftResult m = lift_of(c, meta);
             Writer mw;
             write_lift(mw, m);
             meta_differs += mw.out != lw.out;
