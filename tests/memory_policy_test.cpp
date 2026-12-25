@@ -363,7 +363,7 @@ void test_describe() {
     CHECK(has(d, "GX's buffers bound by handle;"));
     CHECK(has(d, "a 16 MB window at a time") && has(d, "the upload staging kept"));
     d = memory_policy::describe(decide(Device::kTight, false, kSmallFree, false, none), none);
-    CHECK(has(d, "tight memory (under 12 GiB in all its heaps);") && has(d, "bound by handle, where the game keeps them;") && has(d, "imported whole"));
+    CHECK(has(d, "taken as one with tight memory (a graphics card by BBHOST_TIGHT_MEMORY=1 alone);") && has(d, "bound by handle, where the game keeps them;") && has(d, "imported whole"));
     CHECK(!has(memory_policy::describe(decide(Device::kRoomy, false, 0, false, none), none), "MiB free"));  // no device asked
     d = memory_policy::describe(decide(Device::kIntegratedRoomy, true, 8192 * kMiB, false, none), none);
     CHECK(has(d, "8 GiB of video memory or more") && has(d, "from their copies in its video memory"));

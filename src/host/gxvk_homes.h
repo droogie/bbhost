@@ -97,11 +97,10 @@
 // (0 / 1 / 2): the homes in host memory on a discrete card under
 // kSmallHomesFreeMiB free or with tight memory, by default; 2 the same in
 // compare mode; 0 the rule before (off there, Windows' run commit on). Unset
-// since v0.2.40 it is 1 under kSmallHomesFreeMiB free and 0 with tight memory
-// (RuleSwitches::tight; a graphics card's by BBHOST_TIGHT_MEMORY=1 alone since
-// v0.2.42): there GX's buffers stay on today's path and the pool's segments
-// with them, so under Windows the run commit would give way to the homes
-// alone. BBHOST_GXVK_HOMES_RATE (0 / 1 / 2): the default at 60
+// since v0.2.40 it is 1 under kSmallHomesFreeMiB free, and since v0.3.0 with
+// tight memory too (RuleSwitches::tight; a graphics card's by
+// BBHOST_TIGHT_MEMORY=1 alone since v0.2.42), where GX's buffers are bound by
+// handle in place beside them. BBHOST_GXVK_HOMES_RATE (0 / 1 / 2): the default at 60
 // fps and below where the run commit is not on by the platform's default
 // (Linux) - 1, on, unset since v0.2.40; 0 the rule before (above 60 only); 2
 // compare there. _APU unset is 1 on an integrated GPU (unset_for: a smaller
@@ -130,7 +129,7 @@ Mode env_mode();
 // kSmallHomesFreeMiB or more free at the start (the device rule above: no
 // tight memory) - and since v0.2.40 a discrete card with less
 // free, its homes in host memory (BBHOST_GXVK_HOMES_SMALL unset or 1; with tight
-// memory only at 1), and an integrated GPU (BBHOST_GXVK_HOMES_APU unset or 1: a
+// memory unset since v0.3.0), and an integrated GPU (BBHOST_GXVK_HOMES_APU unset or 1: a
 // smaller one since v0.2.40 and v0.2.42, one with room since v0.2.42) - with the pool's threads from the process's
 // CPUs (host/gxvk_lists.h pool_threads_for: two from 16 hardware threads, one
 // from 6, none under 6 - the homes alone there), and a frame rate above 60 (a

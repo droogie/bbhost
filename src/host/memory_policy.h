@@ -21,7 +21,7 @@
 //   the device                                  GX's buffers         imports          upload staging   idle windows
 //   a discrete GPU with room (7.5 GiB+ free)    by handle            by window        kept             let go (***)
 //   one with small video memory                 by handle, budgeted  by window        given back (**)  let go (***)
-//   one with tight memory (heaps under 12 GiB)  by handle (****)     whole            kept             (no windows)
+//   one taken as tight (BBHOST_TIGHT_MEMORY=1)  by handle (****)     whole            kept             (no windows)
 //   an integrated GPU with 8 GiB or more        by handle            by platform (*)  by platform (*)  let go
 //   a smaller integrated GPU (a Steam Deck)     by handle (****)     by platform (*)  by platform (*)  let go
 //   (*) by window and given back under Windows; whole and kept under Linux,
@@ -72,9 +72,21 @@
 // nothing by reading copies in the same RAM: it reads them where they lie.
 // By handle all the same, for the drawing pool, which commits only draws whose
 // vertices are bound so and made a Steam Deck's slow frames about a fifth
-// shorter (docs/rendering.md). A discrete GPU with tight memory holds nothing
-// more than it must: it reads them where they lie too, by handle for the same
-// pool.
+// shorter (docs/rendering.md). A graphics card taken as one with tight memory
+// holds nothing more than it must: it reads them where they lie too, by handle
+// for the same pool.
+//
+// A graphics card's class goes by its video memory alone (tight, small_vram
+// below). Until v0.2.42 one with under 12 GiB in all its heaps was taken as
+// tight - under Windows every 4 GB card in a PC with 16 GB of memory, half of
+// which the GPU may share: 12,016 MiB in all on a player's Radeon RX 570.
+// Tight, it held neither copies nor mirrors, and read every mesh the game draws
+// across the bus, every frame, with more than 1 GiB of its video memory unused.
+// Held to that card's 3,245 MiB free (BBHOST_TEST_VRAM_MB), 1080p, an RTX 4070
+// took 39.9, 44.6, 17.1 and 73.5 ms of GPU time a frame that way at Old
+// Yharnam, Central Yharnam, Vicar Amelia's room and the Nightmare of Mensis,
+// and 8.8, 10.1, 7.7 and 8.7 as the small card it is. BBHOST_TIGHT_MEMORY=1
+// takes any GPU as tight.
 //
 // Kept apart from Vulkan so a test can drive it.
 #include <cstdint>
