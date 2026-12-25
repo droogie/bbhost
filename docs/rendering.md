@@ -812,6 +812,26 @@ in the Cathedral Ward at 1280x800, and 1.6 to 2.4% more in the first three at
 960x600 with Model detail Low, the 60 fps profile's settings. The Deck is held
 by its 15 W there, so part of the work saved is saved as power: its GPU ran at a
 lower clock with it on. Other GPUs have not been measured yet.
+
+**Triangles the driver leaves out.** Mesa's driver for AMD cards goes on from
+there: from the RX 5000 series on, and on the Steam Deck, it has the vertex
+stage itself drop the triangles that face away, lie off the screen or fall
+between the pixels - but only in a stage that writes nothing to memory. bbhost's
+vertex stages did: each carried the store the upscalers' character motion needs
+(**Character motion** in [running.md](running.md)), which puts a moving mesh's
+corners where the next frame finds them, though of a frame's thousands of draws
+only the hunter's and the enemies' use it, some 30 to 70, and none without an
+upscaler. So the driver is now given every vertex stage without that store
+(`host/vertex_capture.h`), and the captured draws have pipelines of their own
+that keep it. A worker makes one when such a draw first comes, and until it
+joins, some frames later, that mesh's motion is the velocity map's. Of the
+G-buffer's triangles the Deck's driver then drops 70 to 74%, and uncapped at
+1280x800 it made 2.1% more frames in Central Yharnam, 1.4% in Old Yharnam, 1.2%
+in Vicar Amelia's room and 1.3% in the Nightmare of Mensis, and with FSR 3 at
+Quality 2.4, 0.3, 1.0 and 2.5%. The exit report counts the stages of either
+kind and the captured draws. `BBHOST_CAPTURE_PIPELINES=0` leaves the store in
+every stage, as before.
+
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle
@@ -2361,6 +2381,7 @@ another thread before the capture read it.
 | `gcndis` | disassembles GCN programs |
 | F12 in game | dumps the frame, every render target and the draw list into a folder of its own (`tools/f12_check.py` reads it; `BBHOST_F12_PNG=1` for PNG) |
 | `BBHOST_CAPTURE_DRAW` + `drawreplay` | captures one draw with its inputs and replays it outside the game; `BBHOST_CAPTURE_DISPATCH` does the same for a compute dispatch. A game-hull draw is captured on its native hull pipeline, as it was drawn - its LS's and hull's constant buffers' bytes as the draw bound them too - and replays so. A capture whose shaders read constant buffers as uniform buffers replays them so; `--ps`/`--vs` may give a module that reads them as storage buffers, and `--zero-past-range` gives those 0 where a uniform buffer reads 0 (past its V#'s range). `BBHOST_CAPTURE_PAST_RANGE=1` captures only a draw whose constant reads pass a V#'s range; `BBHOST_CAPTURE_ONCE=1` takes each matching pipeline once, a tessellated draw's once for each pair of vertex and hull shaders it is drawn with |
+| `BBHOST_CAPTURE_PIPELINES=0` | the characters' store in every vertex stage, as up to v0.3.0 (**Triangles the driver leaves out**, above); `BBHOST_CHAR_CAPTURE=0`: in none, and no motion of the characters' own |
 | `BBHOST_CB_UNIFORM=compare` | with the constant buffers read only at constant offsets as uniform buffers (the default; `=0` storage buffers), checks every 16th such draw: each uniform binding the storage binding's bytes from their first, and in the copies' ring the game's bytes, with zeros after a buffer shorter than what its stage reads |
 | `BBHOST_UBO_ALIGN=<bytes>` | takes the uniform-offset step as that many bytes (a power of two up to 256, larger than the device's), so the draws whose uniform buffers start off NVIDIA's 64-byte step start off it on any GPU and draw as they draw there |
 | `BBHOST_CB_CENSUS=1` | with `BBHOST_TOOLING=1`, counts every constant-buffer binding by stage, by what reads it, by size, by where it is bound from and by its first byte's alignment, and the stages by their buffer count |

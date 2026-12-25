@@ -97,6 +97,12 @@ inline std::vector<Case> cases_of(const std::vector<std::string>& bundles) {
     return all;
 }
 
+// A mesh for a vertex program: its fetch shader's call as eight attributes of four floats, v4 to v35. (Its own mesh is
+// known at a draw alone, and the lift takes no program that calls a fetch shader it knows nothing of.)
+inline void give_mesh(Case& c) {
+    for (std::uint32_t k = 0; k < 8; ++k) c.o.vertex_input.push_back({k, 4 + 4 * k, 4, 14u << 15 | 7u << 12 | 0xfac, 0});
+}
+
 inline gcn::LiftResult lift_of(const Case& c, const gcn::TranslateResult& t) {
     return c.o.stage == gcn::Stage::Pixel    ? gcn::lift_pixel_shader(c.prog, c.o, t)
            : c.o.stage == gcn::Stage::Vertex ? gcn::lift_vertex_shader(c.prog, c.o, t)

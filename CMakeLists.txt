@@ -2102,6 +2102,13 @@ if(UNIX)
     target_include_directories(vertex_affine_test PRIVATE src)
     target_link_libraries(vertex_affine_test PRIVATE ${SPIRV_TOOLS_LIB})
     add_test(NAME vertex_affine_test COMMAND vertex_affine_test)
+    # The characters' store taken out of a finished vertex module, or kept and marked (host/vertex_capture.h): hand-made stages
+    # and every vertex program of the game (with BBHOST_APP0), run as they were and as the driver gets them.
+    add_executable(vertex_capture_test tests/vertex_capture_test.cpp)
+    target_include_directories(vertex_capture_test PRIVATE src)
+    target_link_libraries(vertex_capture_test PRIVATE gcn ${SPIRV_TOOLS_LIB} Threads::Threads)
+    add_test(NAME vertex_capture_test COMMAND vertex_capture_test)
+    set_tests_properties(vertex_capture_test PROPERTIES TIMEOUT 900)
     # A mesh's runs of triangles, and the ones outside the view a draw leaves out (host/mesh_runs.h).
     add_executable(mesh_runs_test tests/mesh_runs_test.cpp src/host/mesh_runs.cpp src/host/vertex_affine.cpp)
     target_include_directories(mesh_runs_test PRIVATE src)

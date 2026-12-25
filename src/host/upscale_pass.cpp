@@ -3068,6 +3068,14 @@ std::uint64_t upscale_capture_draw_locked(std::uint64_t key, std::uint64_t order
     return g_cap.addr + (static_cast<std::uint64_t>(g_cap.slot) * kCapVertices + c.offset) * 16 - first * 16;
 }
 
+// The draw given its place as `order` binds no pipeline that writes there after all (render.cpp): out of the frame's list.
+void upscale_capture_forget_locked(std::uint64_t order) {
+    std::lock_guard<std::mutex> lk(g_cap_mu);
+    const auto it = std::find_if(g_cap.now.rbegin(), g_cap.now.rend(), [&](const CapDraw& c) { return c.order == order; });
+    if (it != g_cap.now.rend()) g_cap.now.erase(std::next(it).base());
+}
+std::uint64_t upscale_capture_frame_locked() { return g_cap.frames; }
+
 // The G-buffer's viewport as a camera draw had it, the jitter included.
 void upscale_capture_viewport_locked(const VkViewport& vp) {
     std::lock_guard<std::mutex> lk(g_cap_mu);

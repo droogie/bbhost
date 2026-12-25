@@ -2468,6 +2468,8 @@ bool upscale_view_terms(float* tan_x, float* tan_y, float* depth_z, float* depth
 // the G-buffer's jittered viewport; whether the capture runs.
 std::uint64_t upscale_capture_draw_locked(std::uint64_t key, std::uint64_t order, std::uint64_t index_va, const void* indices, std::uint32_t count,
                                           bool i32, std::int32_t base_vertex);
+void upscale_capture_forget_locked(std::uint64_t order);  // a draw given its place that writes nothing there: taken out of the frame's again
+std::uint64_t upscale_capture_frame_locked();             // the captured frames before the one being drawn
 void upscale_capture_viewport_locked(const VkViewport& vp);
 bool upscale_capture_viewport_known();  // one was given since the last frame's capture
 bool upscale_capture_on();

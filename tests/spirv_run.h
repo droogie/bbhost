@@ -124,6 +124,7 @@ public:
         std::copy(constants.begin(), constants.end(), regs.begin());
         std::fill(regs.begin() + static_cast<std::ptrdiff_t>(constants.size()), regs.end(), 0);
         std::fill(own.begin(), own.end(), 0);
+        for (const Word v : outer) begins(v);
         for (const Word v : undefined) {
             for (int i = 0; i < size[v]; ++i) regs[slot[v] + i] = mix(mix(seed, 77), mix(v, i)) & (scalar(type[v], i).kind == 'b' ? 1 : 0xffffffffu);
         }
@@ -181,6 +182,7 @@ private:
     std::vector<Word> undefined;
     std::vector<Bits> constants, regs;  // regs begin with the constants
     std::vector<int> home;              // variable -> its place in `own`, -1
+    std::vector<Word> initial, outer;   // variable -> the constant it begins with, 0; the module's own that begin with one
     std::vector<Bits> own;              // the outputs and the functions' variables, by their ids: at the same place in both versions
     const std::vector<char>* seen = nullptr;
     Bits seed = 0;
@@ -225,6 +227,7 @@ private:
         def.assign(bound, -1);
         block_of.assign(bound, -1);
         home.assign(bound, -1);
+        initial.assign(bound, 0);
         Word main = 0;
         std::uint32_t nameless = 0;
         std::vector<Word> variables;
@@ -252,7 +255,7 @@ private:
                 if (makes) {
                     def[o[2]] = static_cast<int>(code.size());
                     give_slot(o[2], o[1]);
-                    if (op == spv::OpVariable) f->variables.push_back(o[2]);
+                    if (op == spv::OpVariable) f->variables.push_back(o[2]), initial[o[2]] = n > 4 ? o[4] : 0;
                 }
                 f->blocks.back().end = static_cast<std::uint32_t>(code.size());
                 code.push_back({static_cast<std::uint32_t>(i), makes ? o[2] : ++nameless, static_cast<std::uint16_t>(op)});
@@ -304,7 +307,9 @@ private:
                 break;
             }
             case spv::OpUndef: give_slot(o[2], o[1]), undefined.push_back(o[2]); break;
-            case spv::OpVariable: give_slot(o[2], o[1]), variables.push_back(o[2]); break;
+            case spv::OpVariable:
+                give_slot(o[2], o[1]), variables.push_back(o[2]), initial[o[2]] = n > 4 ? o[4] : 0;
+                break;
             default:
                 if (op == spv::OpSpecConstantOp) throw Unknown("a computed specialization constant");
                 break;
@@ -320,6 +325,7 @@ private:
             if (p.storage != kOutput && p.storage != kPrivate && p.storage != kFunction) continue;
             home[v] = static_cast<int>(own.size());
             own.resize(own.size() + static_cast<std::size_t>(types[p.elem].comps));
+            if (def[v] < 0 && initial[v]) outer.push_back(v);
         }
         for (const Word v : variables) (def[v] < 0 ? constants[slot[v]] : regs[slot[v]]) = home[v] >= 0 ? kOwn | static_cast<Bits>(home[v]) : mix(0x7a11, v) >> 1;
     }
@@ -348,11 +354,15 @@ private:
         for (int i = 0; i < size[id]; ++i) note(regs[slot[id] + static_cast<std::uint32_t>(i)]);
     }
 
+    void begins(Word v) {
+        const int n = types[types[type[v]].elem].comps;
+        for (int i = 0; i < n; ++i) own[static_cast<std::size_t>(home[v] + i)] = initial[v] ? regs[slot[initial[v]] + static_cast<std::uint32_t>(i)] : 0;
+    }
     void function(Word id) {
         const Function& f = functions.at(id);
         for (const Word v : f.variables) {
             regs[slot[v]] = kOwn | static_cast<Bits>(home[v]);
-            std::fill_n(own.begin() + home[v], types[types[type[v]].elem].comps, 0);
+            begins(v);
         }
         int b = 0;
         Word from = 0;
