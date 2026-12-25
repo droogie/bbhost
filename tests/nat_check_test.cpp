@@ -69,12 +69,12 @@ void put32(std::vector<std::uint8_t>& v, std::uint32_t x) {
     put16(v, static_cast<std::uint16_t>(x));
 }
 
-int udp_bound(std::uint16_t port) {
+int udp_bound(std::uint16_t port, std::uint32_t address = INADDR_LOOPBACK) {
     const int s = ::socket(AF_INET, SOCK_DGRAM, 0);
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_addr.s_addr = htonl(address);
     if (::bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
         ::close(s);
         return -1;
@@ -87,8 +87,10 @@ std::uint16_t port_of(int s) {
     ::getsockname(s, reinterpret_cast<sockaddr*>(&a), &n);
     return ntohs(a.sin_port);
 }
+// A port nobody holds on any of this machine's addresses, as the probe binds it: one that is free on loopback alone may be a
+// browser's connection on the network's address, and the probe finds it taken.
 std::uint16_t free_port() {
-    const int s = udp_bound(0);
+    const int s = udp_bound(0, INADDR_ANY);
     const std::uint16_t p = port_of(s);
     ::close(s);
     return p;
