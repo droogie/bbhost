@@ -852,6 +852,23 @@ pipeline libraries, runs Full (the log's `gpu: variable-rate shading` line
 says which); a pixel shader that writes depth or stencil, or uses the sample
 mask, keeps a full rate unless the driver allows coarse shading with it. `BBHOST_VRS=0` turns the extension off.
 
+Distant characters (F9's Detail section, below Model detail; it changes at
+once) decides how often the characters past the nearest ten move. The game
+moves the ten nearest every frame and the others every second frame, by a step
+twice as long, if they are on the screen or among the nearest twenty; what is
+farther and behind the camera moves every fifth. So where more than ten are
+about - seven more in the Nightmare of Mensis from its north path - the farther
+ones move at half the frame rate beside near ones that move smoothly. Every
+frame, the default, moves them all as the game moves the near ones
+(`engine/chr_rate.h`: a number among the game's own settings for its
+characters, put out of reach); what is behind the camera keeps its fifth. On a
+Steam Deck those seven cost the main loop half a millisecond a frame and an
+uncapped frame rate about 1%; three more in Central Yharnam cost nothing to
+measure. While another player is in your world the game's own way stays: the
+order a session's characters are sent in goes by the same number.
+`BBHOST_DISTANT_CHARACTERS=0` or `=1` stands in for the setting for a run; the
+log's `characters:` line says which way it is.
+
 The native frame clock (experimental, off by default: Native frame clock
 (experimental) under F9's Frame rate, or the same switch on the setup
 window's Game page; it applies when the game starts) converts each frame,

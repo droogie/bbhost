@@ -107,6 +107,9 @@ struct HostSettings {
     float fog = 1.0f;           // 1.0 the area's own opacities, 0 clear
     float ao_strength = 1.0f;   // 1.0 the area's own, 0 none, 2 twice
     int lod_bias = 0;           // the game's model detail bias: -2 finest always, 0 its own, 2 coarsest
+    // Distant characters: every one on the screen moved each frame, not the
+    // nearest ten alone; in a world of one player (engine/chr_rate.h). Followed live.
+    bool distant_every_frame = true;
     // Texture quality (host/textures.cpp quality_drop): the top levels of each
     // texture's mip chain its image leaves out - 0 full size (High, 1.0x), 1
     // half each way (Medium, 0.5x), 2 a quarter (Low, 0.25x), 3 an eighth

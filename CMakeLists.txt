@@ -138,6 +138,7 @@ add_executable(bbhost
   src/engine/event_flags.cpp
   src/engine/player_data.cpp
   src/engine/world_chr.cpp
+  src/engine/chr_rate.cpp
   src/engine/playlog.cpp
   src/engine/sos_signs.cpp
   src/engine/change_appearance.cpp
@@ -1327,6 +1328,10 @@ if(UNIX)
   target_include_directories(live_table_test PRIVATE src)
   target_link_libraries(live_table_test PRIVATE Threads::Threads)
   add_test(NAME live_table_test COMMAND live_table_test)
+  # How many characters move every frame: the game's count, the setting's, and the game's again beside another player (engine/chr_rate.h).
+  add_executable(chr_rate_test tests/chr_rate_test.cpp)
+  target_include_directories(chr_rate_test PRIVATE src)
+  add_test(NAME chr_rate_test COMMAND chr_rate_test)
   # The presenting thread's turns, a picture's copy and its present apart, on an acted-out card and display (host/present_turns.h).
   add_executable(present_turns_test tests/present_turns_test.cpp)
   target_include_directories(present_turns_test PRIVATE src)

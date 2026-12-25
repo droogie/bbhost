@@ -32,6 +32,7 @@
 #include "engine/event_flags.h"
 #include "engine/player_data.h"
 #include "engine/world_chr.h"
+#include "engine/chr_rate.h"
 #include "engine/playlog.h"
 #include "engine/sos_signs.h"
 #include "engine/change_appearance.h"
@@ -419,6 +420,8 @@ void hle_patch_guest(ElfImage* image) {
     event_flags_install(image);
     player_data_install(image);
     world_chr_install(image);
+    // How often the distant characters move (engine/chr_rate.h).
+    chr_rate_install(image);
     // How often the play log goes to the private server (engine/playlog.h).
     playlog_install(image);
     // How long a touched summon sign may take (engine/sos_signs.h).

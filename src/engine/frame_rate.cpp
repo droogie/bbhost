@@ -22,6 +22,7 @@
 #include "engine/player_data.h"
 #include "engine/lua_events.h"
 #include "engine/world_chr.h"
+#include "engine/chr_rate.h"
 #include "engine/params.h"
 #include "engine/paramdef.h"
 #include "engine/sprj_flipper.h"
@@ -2318,6 +2319,7 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
     change_appearance_tick();  // the mirror's editor in character creation's frame (engine/change_appearance.h)
     rebirth_tick();     // the altar's rebirth: the host's half of its talk script (engine/rebirth.h)
     world_chr_tick();   // a test warp a plugin queued this frame (BBHOST_TEST_WARP, engine/world_chr.h)
+    chr_rate_tick();    // how many characters move every frame (the Distant characters setting, engine/chr_rate.h)
     loading_tick(hle_video_flip_count());  // the loading screens' lengths and the first in-game frame (engine/loading.h)
     auto* f = reinterpret_cast<SprjFlipper*>(static_cast<std::uintptr_t>(saved[5]));
     // A rate or an effect timing chosen in the menus since the last frame; from
