@@ -1123,7 +1123,7 @@ struct VramKind {
 struct VramCensus {
     // render.cpp: colour and depth targets (g_rts), the display buffers' size
     // apart; of all three, those no draw, fill or copy has written for 10 s
-    // (rt_idle); copy snapshots (g_snapshots), likewise.
+    // (rt_idle); copies' snapshots (RtImage::snapshot), likewise.
     VramKind rt_colour, rt_depth, rt_display, rt_idle, snapshots, snap_idle, rt_host;
     // textures.cpp: surfaces a shader or a copy wrote (and those not written
     // for 10 s), textures made ahead and never bound, textures no bind looked
@@ -2238,6 +2238,12 @@ struct RtImage {
     bool depth = false;
     bool storage = false;      // created with STORAGE usage (a depth snapshot: depth_copy_record_locked writes it)
     bool initialised = false;  // layout moved to GENERAL
+    // Made for a copy's destination, and no draw or clear has bound it yet: a
+    // colour image of the copied texels whatever the game's texture there is
+    // (a depth plane's copy is R32_SFLOAT). The first that binds it in its own
+    // shape makes it a target like any other; in another it is replaced as a
+    // target is (rt_image).
+    bool snapshot = false;
     // Depth targets: the HTILE metadata buffer (DB_HTILE_DATA_BASE). The
     // engine clears depth by filling HTILE; the next draw that binds the
     // target then clears the image to DB_DEPTH_CLEAR / DB_STENCIL_CLEAR.
@@ -2375,9 +2381,10 @@ void textures_drop_rt_regions_locked(std::uint64_t base);
 std::string image_reuse_report_locked();
 // The draws' and clears' target lookups by their views' resource generations (render.cpp rt_take_generation).
 std::string draw_gen_report_locked();
+// The image at `base` - a target's, or a copy's snapshot (RtImage::snapshot) - or null.
 RtImage* find_render_target(std::uint64_t base);
-// The colour or depth target of lowest base in (after, below), or null (g_rts
-// only: textures.cpp's mip chains of targets).
+// The colour or depth target of lowest base in (after, below), or null (no
+// copy's snapshot: textures.cpp's mip chains of targets).
 RtImage* next_render_target_locked(std::uint64_t after, std::uint64_t below);
 // RtImage::last_write's number as the draw at hand began its target lookups: a
 // target numbered above it is one that draw writes (render.cpp; in order only).
@@ -2534,7 +2541,6 @@ void copy_elide_bound_locked(std::uint64_t base);
 void copy_elide_flush_locked();                             // every pending copy made now
 std::string copy_elide_report_locked();
 void copy_elide_decide();                                   // BBHOST_COPY_ELIDE, or the default (render.cpp): said once
-RtImage* rt_at_locked(std::uint64_t base);                  // g_rts' target at `base`, else g_snapshots' snapshot, else null
 extern thread_local bool t_elide_lookup;                    // draw_impl's target lookups are on (an attachment bound is a write)
 // The targets at `a` and `b` exchanged their images: their sampled views go with
 // them, and what the view memos keep of a T# at either base becomes the other image's (textures.cpp).
@@ -2618,7 +2624,7 @@ extern std::atomic<std::uint64_t> g_layout_fixed[4];
 // format first): its channel layout's other numeric kinds, which keep RADV's
 // delta colour compression (render.cpp).
 std::uint32_t rt_view_formats(VkFormat format, VkFormat* out);
-const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes);  // a drawn target over the range, or null
+const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes);  // a drawn target over the range (no copy's snapshot), or null
 // Whether a clear or a fill is still owed over the range: a fill that met no image yet, left for the target or the
 // texture made there next (g_pending_clears), or a target's clear left for its next use (RtImage::view_clear). What
 // the range holds is then not its memory's.

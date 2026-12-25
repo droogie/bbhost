@@ -1593,7 +1593,7 @@ std::map<std::uint64_t, Surface> g_surfaces;        // by base VA
 
 // texture_view() is called for every image binding of every stage of every
 // draw - 6.1M times in a 1800-flip run - and each call decodes the T# and then
-// walks g_rts, g_snapshots (twice: the T# base and the V# base) and g_surfaces
+// walks g_rts (twice: the T# base and the V# base) and g_surfaces
 // before hashing a view key and walking sf.views. The descriptors repeat: the
 // whole run used about a thousand distinct ones, so a memo on the descriptor
 // words answers 100% of the calls after the first.

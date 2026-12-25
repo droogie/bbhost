@@ -298,7 +298,7 @@ bool primitive_topology(std::uint32_t prim, VkPrimitiveTopology& topo, bool& rec
 }
 
 // ---- images -----------------------------------------------------------------
-std::map<std::uint64_t, RtImage> g_rts;   // by base VA
+std::map<std::uint64_t, RtImage> g_rts;   // by base VA: the targets, and the copies' snapshots (RtImage::snapshot)
 // Stage 4b.1b: a target let go stays allocated - its node out of the map, its
 // Vulkan objects destroyed - for kRtGraveFlips flips, so the targets the
 // command processor published for the pool's draws stay readable while a
@@ -792,17 +792,15 @@ std::atomic<std::uint64_t> g_rt_created{0}, g_untraced_draws{0}, g_clears{0}, g_
 // line), and each source, destination and reason is logged once.
 enum CopyRefusal : int {
     kCopyRefusedSmaller,      // fewer bytes than the source target holds
-    kCopyRefusedSnapshot,     // the source is a copy's snapshot, not a drawn target
     kCopyRefusedUndrawn,      // a target nothing has drawn into yet
     kCopyRefusedDepthFormat,  // a depth format without a copy path
     kCopyRefusedNoImage,      // the destination image (or the depth scratch) could not be made
     kCopyRefusedCount
 };
-const char* const kCopyRefusedNames[kCopyRefusedCount] = {"smaller destination", "snapshot source", "undrawn source",
-                                                          "depth format", "no image"};
+const char* const kCopyRefusedNames[kCopyRefusedCount] = {"smaller destination", "undrawn source", "depth format", "no image"};
 const char* const kCopyRefusedWhy[kCopyRefusedCount] = {
-    "fewer bytes than the source target holds", "the source is a copy's snapshot, not a drawn target",
-    "nothing has drawn into the source yet", "a depth format without a copy path", "the destination image could not be made"};
+    "fewer bytes than the source target holds", "nothing has drawn into the source yet", "a depth format without a copy path",
+    "the destination image could not be made"};
 std::atomic<std::uint64_t> g_copy_refused[kCopyRefusedCount] = {};
 // Copies one destination long out of a larger target, the overlap copied
 // into the destination's image (copy_overlap_locked).
@@ -2130,9 +2128,6 @@ void image_barrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, 
                          1, &b);
 }
 
-// Copies of render targets made by the engine's buffer-copy shader, keyed
-// by the destination memory; sampled like the targets themselves.
-std::map<std::uint64_t, RtImage> g_snapshots;
 // For fills (find_rt_for_fill, render_htile_fill_locked): the largest target
 // or snapshot made, in bytes, so a fill looks only at targets that start
 // within that distance below it; and every address a depth target's HTILE
@@ -2146,7 +2141,7 @@ void destroy_rt_image(RtImage& r) {
     if (copy_census::on()) copy_census::retire(r.base);
     // A pending copy out of it is made from this image (destroyed once the work in
     // flight has run); one into it is never made (BBHOST_COPY_ELIDE).
-    if (copy_elide_live() && rt_at_locked(r.base) == &r) copy_elide_touch_locked(r.base, copy_elide::kRetire);
+    if (copy_elide_live() && find_render_target(r.base) == &r) copy_elide_touch_locked(r.base, copy_elide::kRetire);
     if (r.view_clear) {
         r.view_clear = r.view_clear_load = false;
         ++g_vc_dropped;
@@ -2292,20 +2287,18 @@ std::atomic<std::uint64_t> g_rt_gen{1};  // (atomic: stage 4b.1b's pool reads it
 // objects (a target's format and size are its object's for life).
 std::atomic<std::uint64_t> g_rt_erase_gen{1};
 
-// A target or snapshot out of its map, the next one's place returned; a
-// target's object to the graveyard. Its images are let go before, while it is
-// the map's still (destroy_rt_image makes a copy pending out of it), and both
-// under one cache_rw::Write(kTargets): the pool's draws look the maps up.
-std::map<std::uint64_t, RtImage>::iterator rt_unlink_locked(std::map<std::uint64_t, RtImage>& m, std::map<std::uint64_t, RtImage>::iterator it) {
+// A target or snapshot out of the map, the next one's place returned, its
+// object to the graveyard. Its images are let go before, while it is the
+// map's still (destroy_rt_image makes a copy pending out of it), and both
+// under one cache_rw::Write(kTargets): the pool's draws look the map up.
+std::map<std::uint64_t, RtImage>::iterator rt_unlink_locked(std::map<std::uint64_t, RtImage>::iterator it) {
     const auto next = std::next(it);
-    if (&m == &g_rts) {
-        g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);
-        rt_bury_locked(it);
-    } else {
-        m.erase(it);
-    }
+    g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);
+    rt_bury_locked(it);
     return next;
 }
+// What an image of the map is, for the log.
+const char* rt_kind(const RtImage& r) { return r.snapshot ? "snapshot" : r.depth ? "depth target" : "colour target"; }
 
 // Milliseconds of a monotonic clock, for ages of a second and more (the
 // reuse retire's idle times, the once-a-second sweeps). On Linux the kernel's
@@ -2514,18 +2507,18 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
     if (copy_elide_live()) {
         if (t_elide_lookup) {
             // An attachment of an in-order draw: noted for its decision (copy_elide_bound_locked) while the lookup keeps
-            // the target; one it replaces (another shape) or makes over a snapshot has the copy made first, as below.
+            // the target; one it replaces (another shape) or makes of a copy's snapshot has the copy made first, as below.
             if (g_elide_mutant != 1) {
-                const auto it = g_rts.find(base);
-                const RtImage* r = it != g_rts.end() ? &it->second : nullptr;
-                if (r && r->format == format && r->width == width && r->height == height && r->layers >= layers && r->depth == depth) {
+                const RtImage* r = find_render_target(base);
+                if (r && !r->snapshot && r->format == format && r->width == width && r->height == height && r->layers >= layers &&
+                    r->depth == depth) {
                     copy_elide_bound_locked(base);
                 } else {
                     copy_elide_touch_locked(base, copy_elide::kWrite);
                 }
             }
         } else if (copy_elide_hides(base) || g_elide.is_src(base)) {
-            const RtImage* r = rt_at_locked(base);
+            const RtImage* r = find_render_target(base);
             if (!r || r->format != format || r->width != width || r->height != height || r->layers < layers || r->depth != depth) {
                 static int logs = 0;  // under g.mu
                 if (logs < 16) {
@@ -2559,48 +2552,6 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         refill.fill_va = old.fill_va;
         refill.fill_bytes = old.fill_bytes;
     };
-    if (auto st = g_snapshots.find(base); st != g_snapshots.end()) {
-        RtImage& snap = st->second;
-        if (!depth && layers == 1 && snap.initialised && snap.format == format && snap.width == width && snap.height == height) {
-            // Copy dispatch wrote this address before any draw created a
-            // colour target here (the blur ping-pong dest). Keep those
-            // pixels: destroying the snapshot and allocating a new image
-            // left 0x1508e0000 black while 0x16ab40000 held the clinic.
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            if (auto it = g_rts.find(base); it != g_rts.end()) {
-                destroy_rt_image(it->second);
-                rt_unlink_locked(g_rts, it);
-                ++g_rt_gen;
-                bump_view_epoch();
-            }
-            RtImage promoted = std::move(snap);
-            g_snapshots.erase(st);
-            ++g_rt_gen;
-            bump_view_epoch();
-            if (g_pending_clears.erase(base)) ++g_pending_gen;
-            tex_event(base, static_cast<std::uint64_t>(width) * height * 4, "render target 0x%llx %ux%u format %d: promoted from a snapshot",
-                      static_cast<unsigned long long>(base), width, height, format);
-            static std::atomic<int> logs{0};
-            if (logs.fetch_add(1) < 16) {
-                host_log("render: promoted snapshot 0x%llx to colour target %ux%u format %d",
-                         static_cast<unsigned long long>(base), width, height, format);
-            }
-            ++g_rt_gen;
-            g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (the next run publishes its targets anew)
-            RtImage& kept = g_rts.emplace(base, std::move(promoted)).first->second;  // (a new object: the old one is unlinked)
-            g_max_rt_bytes = std::max<std::uint64_t>(g_max_rt_bytes, rt_size_bytes(kept));
-            rt_written(kept);
-            rt_take_generation(kept, gen);
-            return &kept;
-        }
-        g.rt_replacements.fetch_add(1);
-        take_fill(st->second);
-        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-        destroy_rt_image(st->second);
-        rt_unlink_locked(g_snapshots, st);
-        ++g_rt_gen;
-        bump_view_epoch();
-    }
     RtImage grown_from;  // a layered target that needs more layers; its layers are copied into the new image
     bool grow = false;
     bool carry = false;  // the same memory in another format of its texel size: grown_from's pixels carried over
@@ -2611,6 +2562,26 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         // faces are drawn one slice at a time), so fewer slices than the image
         // has is the same target.
         if (r.format == format && r.width == width && r.height == height && r.layers >= layers) {
+            if (r.snapshot) {
+                // A copy wrote this address before any draw bound a target
+                // here (the blur ping-pong's destination): its image is the
+                // target's from now on, pixels and all. What was looked up
+                // among the drawn targets alone is looked up again.
+                {
+                    cache_rw::Write rts_cw(cache_rw::kTargets);  // the pool's draws read it
+                    r.snapshot = false;
+                }
+                ++g_rt_gen;
+                g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (the next run publishes its targets anew)
+                bump_view_epoch();
+                tex_event(base, static_cast<std::uint64_t>(width) * height * 4, "render target 0x%llx %ux%u format %d: a copy's snapshot until now",
+                          static_cast<unsigned long long>(base), width, height, format);
+                static std::atomic<int> logs{0};
+                if (logs.fetch_add(1) < 16) {
+                    host_log("render: a copy's snapshot 0x%llx is a colour target from now on, %ux%u format %d",
+                             static_cast<unsigned long long>(base), width, height, format);
+                }
+            }
             if (!r.slice_bytes) r.slice_bytes = slice_bytes;
             apply_pending_clear(r);
             rt_written(r);
@@ -2663,7 +2634,7 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         }
         cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
         if (!grow && !carry) destroy_rt_image(r);
-        rt_unlink_locked(g_rts, it);
+        rt_unlink_locked(it);
         ++g_rt_gen;
         bump_view_epoch();
     }
@@ -2752,7 +2723,7 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
     ++g_rt_gen;
     cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
     g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (the next run publishes its targets anew)
-    if (const auto old = g_rts.find(base); old != g_rts.end()) rt_unlink_locked(g_rts, old);  // (a new object, never one in place)
+    if (const auto old = g_rts.find(base); old != g_rts.end()) rt_unlink_locked(old);  // (a new object, never one in place)
     RtImage& created = g_rts.emplace(base, r).first->second;
     g_max_rt_bytes = std::max<std::uint64_t>(g_max_rt_bytes, rt_size_bytes(created));
     rt_written(created);
@@ -15741,46 +15712,41 @@ void drain_target_blocks_locked() {
     };
     std::uint64_t moved = 0;
     int no_room = 0;  // (BBHOST_HEAP_DRAIN_FINISH) targets no hole took this turn, left for a later one
-    for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots}) {
-        for (auto& [base, r] : *m) {
-            if (!r.image || r.memory.block != block || !image_memory_in_vram(r.memory)) continue;
-            if (moved >= (32ull << 20)) return;
-            const std::uint64_t bytes = r.memory.size;
-            if (!rt_remake_locked(r, true)) {
-                // BBHOST_HEAP_DRAIN_FINISH: no other block's hole takes it, and
-                // the block is down to its last few - video memory of its own,
-                // and the block goes back.
-                const std::uint64_t left = image_heap_block_used_locked(block);
-                if (finish && heap_drain::leftover_own(true, left, bytes, vram_headroom()) &&
-                    rt_remake_locked(r, false, true)) {
-                    moved += bytes;
-                    g_td_bytes += bytes;
-                    ++g_td_targets;
-                    ++g_td_own;
-                    g_td_own_bytes += bytes;
-                    drain_diag("block %d: a %llu KiB %s no hole elsewhere takes, given video memory of its own (%llu MiB left in the block)",
-                               block, static_cast<unsigned long long>(bytes >> 10), m == &g_rts ? "target" : "snapshot",
-                               static_cast<unsigned long long>(left >> 20));
-                    continue;
-                }
-                if (finish) {  // the rest may still move: this one at a later turn
-                    if (no_room++ == 0)
-                        drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - the rest moves first", block,
-                                   static_cast<unsigned long long>(bytes >> 10), m == &g_rts ? "target" : "snapshot",
-                                   static_cast<unsigned long long>(left >> 20));
-                    if (no_room >= heap_drain::kNoRoomTurn) return;
-                    continue;
-                }
-                drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - passed over", block,
-                           static_cast<unsigned long long>(bytes >> 10), m == &g_rts ? "target" : "snapshot",
-                           static_cast<unsigned long long>(left >> 20));
-                pass_over();
-                return;
+    for (auto& [base, r] : g_rts) {
+        if (!r.image || r.memory.block != block || !image_memory_in_vram(r.memory)) continue;
+        if (moved >= (32ull << 20)) return;
+        const std::uint64_t bytes = r.memory.size;
+        if (!rt_remake_locked(r, true)) {
+            // BBHOST_HEAP_DRAIN_FINISH: no other block's hole takes it, and
+            // the block is down to its last few - video memory of its own,
+            // and the block goes back.
+            const std::uint64_t left = image_heap_block_used_locked(block);
+            if (finish && heap_drain::leftover_own(true, left, bytes, vram_headroom()) &&
+                rt_remake_locked(r, false, true)) {
+                moved += bytes;
+                g_td_bytes += bytes;
+                ++g_td_targets;
+                ++g_td_own;
+                g_td_own_bytes += bytes;
+                drain_diag("block %d: a %llu KiB %s no hole elsewhere takes, given video memory of its own (%llu MiB left in the block)",
+                           block, static_cast<unsigned long long>(bytes >> 10), rt_kind(r), static_cast<unsigned long long>(left >> 20));
+                continue;
             }
-            moved += bytes;
-            g_td_bytes += bytes;
-            ++g_td_targets;
+            if (finish) {  // the rest may still move: this one at a later turn
+                if (no_room++ == 0)
+                    drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - the rest moves first", block,
+                               static_cast<unsigned long long>(bytes >> 10), rt_kind(r), static_cast<unsigned long long>(left >> 20));
+                if (no_room >= heap_drain::kNoRoomTurn) return;
+                continue;
+            }
+            drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - passed over", block,
+                       static_cast<unsigned long long>(bytes >> 10), rt_kind(r), static_cast<unsigned long long>(left >> 20));
+            pass_over();
+            return;
         }
+        moved += bytes;
+        g_td_bytes += bytes;
+        ++g_td_targets;
     }
     if (heap_drain::turn_stuck(no_room, moved, dropped, pinned_left && reloc_moved)) {
         drain_diag("block %d: nothing moved this turn, %d target(s) no hole takes, %llu MiB left - passed over", block, no_room,
@@ -15910,9 +15876,8 @@ void compact_image_heap_locked() {
         }
         // Render targets and snapshots, largest first, while the credit lasts.
         std::vector<std::pair<std::uint64_t, RtImage*>> moves;
-        for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots})
-            for (auto& [base, r] : *m)
-                if (r.image && r.memory.block == block && image_memory_in_vram(r.memory)) moves.push_back({r.memory.size, &r});
+        for (auto& [base, r] : g_rts)
+            if (r.image && r.memory.block == block && image_memory_in_vram(r.memory)) moves.push_back({r.memory.size, &r});
         std::stable_sort(moves.begin(), moves.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         for (const auto& [bytes, r] : moves) {
             if (!heap_compact::may_copy(credit, copied)) break;
@@ -15944,10 +15909,9 @@ void compact_image_heap_locked() {
     }
     std::vector<std::vector<heap_compact::Item>> items(blocks.size());
     std::vector<bool> pinned(blocks.size(), false);
-    for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots})
-        for (const auto& [base, r] : *m)
-            if (r.image && r.memory.block >= 0 && static_cast<std::size_t>(r.memory.block) < items.size() && image_memory_in_vram(r.memory))
-                items[static_cast<std::size_t>(r.memory.block)].push_back({r.memory.size, heap_place::kTargets});
+    for (const auto& [base, r] : g_rts)
+        if (r.image && r.memory.block >= 0 && static_cast<std::size_t>(r.memory.block) < items.size() && image_memory_in_vram(r.memory))
+            items[static_cast<std::size_t>(r.memory.block)].push_back({r.memory.size, heap_place::kTargets});
     textures_compact_items_locked(items, pinned, heap_compact::kHotMs);
     for (const int k : g_hc_skip)
         if (k >= 0 && static_cast<std::size_t>(k) < pinned.size()) pinned[static_cast<std::size_t>(k)] = true;
@@ -16004,20 +15968,18 @@ void render_return_targets_locked() {
     const std::uint64_t now = steady_ms();
     if (now - last_ms < 1000) return;
     last_ms = now;
-    for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots}) {
-        for (auto& [base, r] : *m) {
-            if (!r.image || image_memory_in_vram(r.memory)) continue;
-            if (!vram_room_for(r.memory.size)) return;
-            const std::uint64_t bytes = r.memory.size;
-            if (!rt_return_one_locked(r)) return;
-            ++g_rt_returned;
-            g_rt_returned_bytes += bytes;
-            if (g_rt_returned <= 8)
-                host_log("render: %s 0x%llx %ux%u format %d back in video memory from host memory (%llu MiB)",
-                         m == &g_rts ? (r.depth ? "depth target" : "render target") : "snapshot", static_cast<unsigned long long>(base),
-                         r.width, r.height, static_cast<int>(r.format), static_cast<unsigned long long>(bytes >> 20));
-            return;
-        }
+    for (auto& [base, r] : g_rts) {
+        if (!r.image || image_memory_in_vram(r.memory)) continue;
+        if (!vram_room_for(r.memory.size)) return;
+        const std::uint64_t bytes = r.memory.size;
+        if (!rt_return_one_locked(r)) return;
+        ++g_rt_returned;
+        g_rt_returned_bytes += bytes;
+        if (g_rt_returned <= 8)
+            host_log("render: %s 0x%llx %ux%u format %d back in video memory from host memory (%llu MiB)", rt_kind(r),
+                     static_cast<unsigned long long>(base), r.width, r.height, static_cast<int>(r.format),
+                     static_cast<unsigned long long>(bytes >> 20));
+        return;
     }
 }
 
@@ -16032,22 +15994,18 @@ void render_vram_census_locked(VramCensus& c, std::uint32_t display_w, std::uint
             c.rt_host.add(bytes);
             continue;
         }
-        if (r.written_ms && now - r.written_ms >= kIdleMs) c.rt_idle.add(bytes);
+        const bool idle = r.written_ms && now - r.written_ms >= kIdleMs;
+        if (r.snapshot) {
+            c.snapshots.add(bytes);
+            c.note_block(r.memory.block, VramCensus::kBlockSnapshot, bytes);
+            if (idle) c.snap_idle.add(bytes);
+            continue;
+        }
+        if (idle) c.rt_idle.add(bytes);
         c.note_block(r.memory.block, r.depth ? VramCensus::kBlockDepth : VramCensus::kBlockColour, bytes);
         if (r.depth) c.rt_depth.add(bytes);
         else if (display_w && r.width == display_w && r.height == display_h) c.rt_display.add(bytes);
         else c.rt_colour.add(bytes);
-    }
-    for (const auto& [base, r] : g_snapshots) {
-        if (!r.image) continue;
-        const std::uint64_t bytes = r.memory.size;
-        if (!image_memory_in_vram(r.memory)) {
-            c.rt_host.add(bytes);
-            continue;
-        }
-        c.snapshots.add(bytes);
-        c.note_block(r.memory.block, VramCensus::kBlockSnapshot, bytes);
-        if (r.written_ms && now - r.written_ms >= kIdleMs) c.snap_idle.add(bytes);
     }
 }
 
@@ -16206,16 +16164,11 @@ bool ranges_overlap(std::uint64_t a, std::size_t na, std::uint64_t b, std::size_
     return a < b + nb && b < a + na;
 }
 
-RtImage* pick_rt(std::uint64_t base) {
-    auto it = g_rts.find(base);
-    if (it != g_rts.end()) return &it->second;
-    auto st = g_snapshots.find(base);
-    return st == g_snapshots.end() ? nullptr : &st->second;
-}
-
 // A drawn colour or depth target overlapping [va, va + bytes), for the
 // stale-read check (textures.cpp): its image is the only copy of what was
 // drawn there, so a texture uploaded from that memory reads something else.
+// (Not a copy's snapshot: a texture at its very base takes its image, and one
+// elsewhere over it was never asked about.)
 const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes) {
     const RtImage* hit = nullptr;
     auto it = g_rts.lower_bound(va + bytes);
@@ -16223,7 +16176,7 @@ const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes) {
         --it;
         const RtImage& r = it->second;
         if (r.base + g_max_rt_bytes <= va) break;
-        if (r.initialised && ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) hit = &r;
+        if (r.initialised && !r.snapshot && ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) hit = &r;
     }
     return hit;
 }
@@ -16245,35 +16198,32 @@ bool render_owed_clear_over_locked(std::uint64_t va, std::size_t bytes) {
 }
 
 RtImage* find_rt_for_fill_walk(std::uint64_t va, std::size_t bytes) {
-    if (RtImage* r = pick_rt(va)) return r;
+    if (RtImage* r = find_render_target(va)) return r;
     if (va && va < (1ull << 40) && (va << 8) > va) {
-        if (RtImage* r = pick_rt(va << 8)) return r;
+        if (RtImage* r = find_render_target(va << 8)) return r;
     }
     if ((va & 0xff) == 0 && va > 0xff) {
-        if (RtImage* r = pick_rt(va >> 8)) return r;
+        if (RtImage* r = find_render_target(va >> 8)) return r;
     }
     // The lowest-based target overlapping the fill, else the lowest snapshot
-    // (no exact base is left: pick_rt had those). Only targets starting below
-    // the fill's end and within the largest target's size of its start can
-    // overlap it; walking all of them was ~1.5% of the command processor.
-    RtImage* hit = nullptr;
-    auto scan = [&](std::map<std::uint64_t, RtImage>& m) {
-        auto it = m.lower_bound(va + bytes);
-        while (it != m.begin()) {
-            --it;
-            RtImage& r = it->second;
-            if (r.base + g_max_rt_bytes <= va) break;
-            if (ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) hit = &r;  // walking down: the last one is the lowest
-        }
-    };
-    scan(g_rts);
-    if (!hit) scan(g_snapshots);
-    return hit;
+    // (no exact base is left: the lookups above had those). Only targets
+    // starting below the fill's end and within the largest target's size of
+    // its start can overlap it; walking all of them was ~1.5% of the command
+    // processor.
+    RtImage *target = nullptr, *snapshot = nullptr;
+    auto it = g_rts.lower_bound(va + bytes);
+    while (it != g_rts.begin()) {
+        --it;
+        RtImage& r = it->second;
+        if (r.base + g_max_rt_bytes <= va) break;
+        if (ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) (r.snapshot ? snapshot : target) = &r;  // walking down: the last one is the lowest
+    }
+    return target ? target : snapshot;
 }
 
 // The game fills the same memory every frame, so the answer for (va, bytes)
 // is kept while no target or snapshot comes or goes (g_rt_gen: every insert
-// and erase of either map bumps it). The walk down the targets was ~1% of a
+// and erase bumps it). The walk down the targets was ~1% of a
 // Steam Deck's command processor. BBHOST_FILL_MEMO=0: walked every time.
 RtImage* find_rt_for_fill(std::uint64_t va, std::size_t bytes) {
     static const bool on = [] {
@@ -17189,14 +17139,13 @@ void render_report() {
 }
 
 RtImage* find_render_target(std::uint64_t base) {
-    auto it = g_rts.find(base);
-    if (it != g_rts.end()) return &it->second;
-    auto st = g_snapshots.find(base);
-    return st == g_snapshots.end() ? nullptr : &st->second;
+    const auto it = g_rts.find(base);
+    return it == g_rts.end() ? nullptr : &it->second;
 }
 
 RtImage* next_render_target_locked(std::uint64_t after, std::uint64_t below) {
     auto it = g_rts.upper_bound(after);
+    while (it != g_rts.end() && it->first < below && it->second.snapshot) ++it;
     return it != g_rts.end() && it->first < below ? &it->second : nullptr;
 }
 
@@ -17204,13 +17153,9 @@ RtImage* next_render_target_locked(std::uint64_t after, std::uint64_t below) {
 // there, or the GX texture the game made there, or nothing but memory.
 std::string copy_destination_describe_locked(std::uint64_t dst_base) {
     char buf[160];
-    if (auto rt = g_rts.find(dst_base); rt != g_rts.end()) {
-        const RtImage& d = rt->second;
-        std::snprintf(buf, sizeof(buf), "%s target %ux%u format %d%s", d.depth ? "depth" : "colour", d.width, d.height,
-                      static_cast<int>(d.format), d.initialised ? "" : " (never drawn)");
-    } else if (auto st = g_snapshots.find(dst_base); st != g_snapshots.end()) {
-        std::snprintf(buf, sizeof(buf), "a copy's snapshot %ux%u format %d", st->second.width, st->second.height,
-                      static_cast<int>(st->second.format));
+    if (const RtImage* d = find_render_target(dst_base)) {
+        std::snprintf(buf, sizeof(buf), "%s %ux%u format %d%s", rt_kind(*d), d->width, d->height, static_cast<int>(d->format),
+                      d->initialised ? "" : " (never drawn)");
     } else if (std::uint32_t t[8]; gx_resource_tsharp(dst_base, t)) {
         std::snprintf(buf, sizeof(buf), "GX texture %ux%u dfmt %u nfmt %u, no image of a target", (t[2] & 0x3fff) + 1,
                       ((t[2] >> 14) & 0x3fff) + 1, (t[1] >> 20) & 0x3f, (t[1] >> 26) & 0xf);
@@ -17229,8 +17174,7 @@ void note_copy_refused_locked(CopyRefusal why, const char* via, std::uint64_t sr
     char source[160];
     if (const RtImage* s = find_render_target(src_base)) {
         const std::size_t src_bytes = static_cast<std::size_t>(s->width) * s->height * (s->depth ? 4 : rt_bytes_per_pixel(*s));
-        std::snprintf(source, sizeof(source), "%s %ux%u format %d (0x%zx bytes)",
-                      !g_rts.count(src_base) ? "a copy's snapshot" : s->depth ? "depth target" : "colour target", s->width, s->height,
+        std::snprintf(source, sizeof(source), "%s %ux%u format %d (0x%zx bytes)", rt_kind(*s), s->width, s->height,
                       static_cast<int>(s->format), src_bytes);
     } else {
         std::snprintf(source, sizeof(source), "not a render target");
@@ -17262,13 +17206,16 @@ std::string render_target_copy_report() {
     return buf;
 }
 
-// A snapshot image for a copy into `dst_base`: `format`, width x height, one
-// layer, written by the depth copy's compute pass when it holds a depth plane
-// and that pass is there. Null when the image could not be made.
+// A snapshot image for a copy into `dst_base` (RtImage::snapshot): `format`,
+// width x height, one layer, written by the depth copy's compute pass when it
+// holds a depth plane and that pass is there. It takes the place of what stood
+// there - a target or an older snapshot of another shape, whose memory the copy
+// overwrites. Null when the image could not be made (what stood there stays).
 RtImage* make_copy_snapshot_locked(std::uint64_t src_base, std::uint64_t dst_base, VkFormat format, std::uint32_t width,
                                    std::uint32_t height, bool from_depth) {
     RtImage r;
     r.base = dst_base;
+    r.snapshot = true;
     r.format = format;
     r.width = width;
     r.height = height;
@@ -17325,8 +17272,13 @@ RtImage* make_copy_snapshot_locked(std::uint64_t src_base, std::uint64_t dst_bas
                  static_cast<unsigned long long>(src_base), static_cast<unsigned long long>(dst_base), r.width, r.height, r.format);
     }
     ++g_rt_gen;
-    cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers look the snapshots up too
-    RtImage& made = g_snapshots.emplace(dst_base, r).first->second;
+    cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+    if (const auto old = g_rts.find(dst_base); old != g_rts.end()) {
+        g.rt_replacements.fetch_add(1);
+        destroy_rt_image(old->second);
+        rt_unlink_locked(old);
+    }
+    RtImage& made = g_rts.emplace(dst_base, r).first->second;
     g_max_rt_bytes = std::max<std::uint64_t>(g_max_rt_bytes, rt_size_bytes(made));
     rt_written(made);
     made.created_flip = made.written_flip;
@@ -17592,13 +17544,6 @@ std::uint64_t g_ce_decided = 0, g_ce_proven_swaps = 0, g_ce_proven_drops = 0, g_
               g_ce_undone = 0;
 std::uint64_t g_ce_unproven[full_write::kFails] = {};
 
-
-RtImage* rt_at_locked(std::uint64_t base) {
-    if (auto it = g_rts.find(base); it != g_rts.end()) return &it->second;
-    if (auto it = g_snapshots.find(base); it != g_snapshots.end()) return &it->second;
-    return nullptr;
-}
-
 bool copy_elide_hides_tsharp(const std::uint32_t* w) {
     const std::uint64_t vbase = static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32);
     return copy_elide_hides(tsharp_base(w)) || (vbase != tsharp_base(w) && copy_elide_hides(vbase));
@@ -17608,7 +17553,7 @@ bool copy_elide_hides_tsharp(const std::uint32_t* w) {
 RtImage* copy_elide_source_locked(const RtImage& dst) {
     const std::uint64_t src = g_elide.redirect(dst.base);
     if (!src) return nullptr;
-    RtImage* s = rt_at_locked(src);
+    RtImage* s = find_render_target(src);
     if (!s || !s->image || s->width != dst.width || s->height != dst.height || s->format != dst.format) {
         ++g_ce_lost;  // the ledger's invariant says this cannot happen; bind the destination as it is
         return nullptr;
@@ -17623,8 +17568,8 @@ RtImage* copy_elide_source_locked(const RtImage& dst) {
 // been at its token, the census not counting it again. compare: it was made
 // then, and the source is compared with what it wrote.
 void copy_elide_make_locked(const copy_elide::Pending& p, copy_elide::End why) {
-    RtImage* s = rt_at_locked(p.src);
-    RtImage* d = rt_at_locked(p.dst);
+    RtImage* s = find_render_target(p.src);
+    RtImage* d = find_render_target(p.dst);
     if (!s || !d || !s->image || !d->image || s->width != d->width || s->height != d->height || s->format != d->format) {
         if (g_ce_lost++ < 8) {
             host_log("render: copy elision: a pending copy 0x%llx -> 0x%llx could not be made (%s): an image went without the ledger",
@@ -17643,8 +17588,8 @@ void copy_elide_make_locked(const copy_elide::Pending& p, copy_elide::End why) {
 }
 // A pending copy never made: its destination is overwritten whole or retired.
 void copy_elide_drop_locked(const copy_elide::Pending& p) {
-    RtImage* s = rt_at_locked(p.src);
-    RtImage* d = rt_at_locked(p.dst);
+    RtImage* s = find_render_target(p.src);
+    RtImage* d = find_render_target(p.dst);
     if (d) g_ce_saved_bytes += rt_size_bytes(*d);
     if (g_copy_elide == 2 && s && d && s->image && d->image && s->width == d->width && s->height == d->height && s->format == d->format) {
         copy_compare_record_locked(*s, *d, "dropped");
@@ -17682,8 +17627,8 @@ bool copy_elide_swap_locked(std::uint64_t src) {
         return false;
     }
     const copy_elide::Pending* p = g_elide.find_src(src);
-    RtImage* s = rt_at_locked(src);
-    RtImage* d = p ? rt_at_locked(p->dst) : nullptr;
+    RtImage* s = find_render_target(src);
+    RtImage* d = p ? find_render_target(p->dst) : nullptr;
     if (!s || !d || !rt_swappable(*s, *d) || g_elide_mutant == 5) {
         ++g_ce_swap_refused;
         return false;
@@ -17844,8 +17789,8 @@ void copy_elide_undo_locked() {
     t_elide_undo_n = 0;
     if (t_elide_drawn || !n) return;
     for (int i = 0; i < n; ++i) {
-        RtImage* a = rt_at_locked(t_elide_undo[i].from);
-        RtImage* b = rt_at_locked(t_elide_undo[i].to);
+        RtImage* a = find_render_target(t_elide_undo[i].from);
+        RtImage* b = find_render_target(t_elide_undo[i].to);
         if (a && b && a->format == b->format && a->width == b->width && a->height == b->height) {
             const copy_census::Quiet census_quiet;
             record_target_copy_raw_locked(*a, *b, a->width, a->height);
@@ -17904,7 +17849,7 @@ bool copy_elide_point_copy_locked(const DrawState& s, const GpuDraw& d, const Gf
     if (!stages[0].images.empty() || stages[1].images.size() != 1 || stages[1].samplers.size() != 1) return refuse(kPrImages, "not one image and one sampler");
     const StageImages::Image& im = stages[1].images[0];
     if (!im.resolved || !im.view || !stages[1].samplers[0]) return refuse(kPrImages, "image or sampler not resolved");
-    RtImage* const src = rt_at_locked(image_base(im));
+    RtImage* const src = find_render_target(image_base(im));
     const bool unorm8 = dst.format == VK_FORMAT_B8G8R8A8_UNORM || dst.format == VK_FORMAT_R8G8B8A8_UNORM;
     if (!src || src == &dst || src->depth || src->format != dst.format || !unorm8 || src->width != dst.width || src->height != dst.height ||
         src->layers != 1 || dst.layers != 1) {
@@ -17993,15 +17938,15 @@ void copy_elide_canary_after_draw() {
     if (!t_elide_canary_n && !t_elide_point_n) return;
     std::lock_guard<GpuMutex> lock(g.mu);
     for (int i = 0; i < t_elide_canary_n; ++i) {
-        if (RtImage* r = rt_at_locked(t_elide_canary[i].base)) {
+        if (RtImage* r = find_render_target(t_elide_canary[i].base)) {
             copy_canary_check_locked(*r, t_elide_canary[i].who);
             ++g_ce_canaries;
         }
     }
     t_elide_canary_n = 0;
     for (int i = 0; i < t_elide_point_n; ++i) {
-        RtImage* a = rt_at_locked(t_elide_point[i].src);
-        RtImage* b = rt_at_locked(t_elide_point[i].dst);
+        RtImage* a = find_render_target(t_elide_point[i].src);
+        RtImage* b = find_render_target(t_elide_point[i].dst);
         if (!a || !b) continue;
         copy_compare_record_locked(*a, *b, "point copy drawn");
         if (copy_elide_defer_locked(*a, *b, b->width, b->height)) ++g_ce_point_drawn;
@@ -18189,14 +18134,10 @@ bool copy_overlap_locked(RtImage& src, std::uint64_t src_base, std::uint64_t dst
     RtImage* dst = nullptr;
     const char* what = "";
     bool fresh = false;
-    if (auto rt = g_rts.find(dst_base); rt != g_rts.end()) {
-        if (rt->second.depth || rt_guest_bytes_per_pixel(rt->second) != bpp) return false;
-        dst = &rt->second;
-        what = "its target";
-    } else if (auto st = g_snapshots.find(dst_base); st != g_snapshots.end()) {
-        if (rt_guest_bytes_per_pixel(st->second) != bpp) return false;
-        dst = &st->second;
-        what = "its snapshot";
+    if (RtImage* there = find_render_target(dst_base)) {
+        if (there->depth || rt_guest_bytes_per_pixel(*there) != bpp) return false;
+        dst = there;
+        what = there->snapshot ? "its snapshot" : "its target";
     } else if (std::uint32_t t[8]; gx_resource_tsharp(dst_base, t)) {
         const std::uint32_t tw = (t[2] & 0x3fff) + 1, th = ((t[2] >> 14) & 0x3fff) + 1;
         if (tsharp_texel_bytes((t[1] >> 20) & 0x3f) != bpp || static_cast<std::size_t>(tw) * th * bpp > bytes) return false;
@@ -18248,10 +18189,8 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
         }
     }
     auto it = g_rts.find(src_base);
-    if (it == g_rts.end()) {
-        if (g_snapshots.count(src_base)) note_copy_refused_locked(kCopyRefusedSnapshot, via, src_base, dst_base, bytes);
-        return false;
-    }
+    if (it == g_rts.end()) return false;
+    if (src_base == dst_base) return true;  // onto itself: nothing changes
     if (!it->second.initialised) {
         note_copy_refused_locked(kCopyRefusedUndrawn, via, src_base, dst_base, bytes);
         return false;
@@ -18269,8 +18208,8 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
     // Native+: a copy of a 16-bit chain target makes its destination one too, from its next
     // lookup (Lantern's NoteCopyTarget); until then the copy converts (record_target_copy_raw_locked).
     if (!from_depth && src.guest != VK_FORMAT_UNDEFINED) {
-        if (auto d = g_rts.find(dst_base); d != g_rts.end() && !d->second.depth && d->second.guest == VK_FORMAT_UNDEFINED &&
-                                            nativeplus::note_copy(src_base, dst_base, d->second.width, d->second.height, d->second.format)) {
+        if (const RtImage* d = find_render_target(dst_base); d && !d->snapshot && !d->depth && d->guest == VK_FORMAT_UNDEFINED &&
+                                                             nativeplus::note_copy(src_base, dst_base, d->width, d->height, d->format)) {
             ++g_rt_gen;
         }
     }
@@ -18280,57 +18219,32 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
         note_copy_refused_locked(kCopyRefusedSmaller, via, src_base, dst_base, bytes);
         return false;
     }
-    // If a render target already lives at the destination, copy into *it*.
-    // find_render_target() - and so every sampler - prefers g_rts over
-    // g_snapshots, so writing a parallel snapshot here would leave the copy
-    // where nothing reads it: the game ping-pongs its full-screen blur between
-    // a target it renders into and one it copies into, and the copied half
-    // stayed at whatever the render half last left, which is how the composited
-    // frame went black once the world started using that chain.
-    RtImage* into = nullptr;
+    // Into the image that stands at the destination when it is of the source's
+    // shape, else into a new snapshot in its place: what stood there is stale,
+    // the copy overwrites the memory it stands for. (The game ping-pongs its
+    // full-screen blur between a target it renders into and one it copies
+    // into: a copy that went anywhere but into that second target's own image
+    // left it at whatever its draws last left, and the composited frame black
+    // once the world started using that chain.)
     // A Native+ chain target and the game's own 8-bit image of it hold the same thing: a copy
     // between them is made into the target there, converting (RtImage::guest).
-    if (auto rt = g_rts.find(dst_base);
-        rt != g_rts.end() && !rt->second.depth &&
-        (rt->second.format == snap_format || (!from_depth && rt_guest_format(rt->second) == rt_guest_format(src))) &&
-        rt->second.width == src.width && rt->second.height == src.height) {
-        into = &rt->second;
+    RtImage* into = nullptr;
+    if (RtImage* there = find_render_target(dst_base);
+        there && !there->depth && there->width == src.width && there->height == src.height &&
+        (there->format == snap_format || (!there->snapshot && !from_depth && rt_guest_format(*there) == rt_guest_format(src)))) {
+        into = there;
     }
-    RtImage* snap = nullptr;
     if (!into) {
-        auto st = g_snapshots.find(dst_base);
-        if (st != g_snapshots.end() &&
-            (st->second.format != snap_format || st->second.width != src.width || st->second.height != src.height)) {
-            g.rt_replacements.fetch_add(1);
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            destroy_rt_image(st->second);
-            rt_unlink_locked(g_snapshots, st);
-            ++g_rt_gen;
-            bump_view_epoch();
-            st = g_snapshots.end();
-        }
-        snap = st != g_snapshots.end() ? &st->second
-                                       : make_copy_snapshot_locked(src_base, dst_base, snap_format, src.width, src.height, from_depth);
-        if (!snap) {
+        into = make_copy_snapshot_locked(src_base, dst_base, snap_format, src.width, src.height, from_depth);
+        if (!into) {
             note_copy_refused_locked(kCopyRefusedNoImage, via, src_base, dst_base, bytes);
             return false;
         }
-        if (!from_depth) snap->guest = src.guest;  // a copy of a Native+ chain target is one too
-        // A render target at the destination that did not match is now stale -
-        // the copy overwrote the memory it stands for - and samplers would
-        // still prefer it over the snapshot. Drop it.
-        if (auto rt = g_rts.find(dst_base); rt != g_rts.end()) {
-            g.rt_replacements.fetch_add(1);
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            destroy_rt_image(rt->second);
-            rt_unlink_locked(g_rts, rt);
-            ++g_rt_gen;
-            bump_view_epoch();
-        }
     }
+    if (!from_depth && into->snapshot) into->guest = src.guest;  // a copy of a Native+ chain target is one too
     // BBHOST_COPY_ELIDE: left unmade while nothing needs it made (copy_elide_defer_locked).
-    if (copy_elide_defer_locked(src, into ? *into : *snap, src.width, src.height)) return true;
-    if (!record_target_copy_locked(src, into ? *into : *snap, src.width, src.height)) {
+    if (copy_elide_defer_locked(src, *into, src.width, src.height)) return true;
+    if (!record_target_copy_locked(src, *into, src.width, src.height)) {
         note_copy_refused_locked(kCopyRefusedNoImage, via, src_base, dst_base, bytes);
         return false;
     }
@@ -18585,9 +18499,8 @@ void stage_final_views(const gcn::TranslateResult& meta, const StageImages& pre,
             // Every bind counted by kind for the exit report.
             static SeenOnce<64, 16> said;
             const std::uint64_t base = image_base(im);
-            const auto rt = g_rts.find(base);
-            const auto sn = rt == g_rts.end() ? g_snapshots.find(base) : g_snapshots.end();
-            const int kind = rt != g_rts.end() ? (rt->second.depth ? 0 : 1) : sn != g_snapshots.end() ? 2 : 3;
+            const RtImage* rt = find_render_target(base);
+            const int kind = !rt ? 3 : rt->snapshot ? 2 : rt->depth ? 0 : 1;
             g_compare_binds[kind].fetch_add(1, std::memory_order_relaxed);
             if (said.first(base)) {
                 static const char* const kinds[4] = {"a depth target", "a colour target", "a snapshot of a target", "a texture"};
@@ -18741,19 +18654,14 @@ void render_pipeline_time_us(std::uint64_t out[5]) {
 bool render_pass_open_locked() { return g_pass.active; }
 
 bool render_target_newer_overlapping_locked(std::uint64_t va, std::size_t bytes, std::uint64_t after_flip, const RtImage* self) {
-    const auto scan = [&](const std::map<std::uint64_t, RtImage>& m) {
-        auto it = m.lower_bound(va + bytes);
-        while (it != m.begin()) {
-            --it;
-            const RtImage& r = it->second;
-            if (r.base + g_max_rt_bytes <= va) break;
-            if (&r != self && r.created_flip > after_flip && ranges_overlap(va, bytes, r.base, std::max<std::size_t>(rt_size_bytes(r), 1))) {
-                return true;
-            }
-        }
-        return false;
-    };
-    return scan(g_rts) || scan(g_snapshots);
+    auto it = g_rts.lower_bound(va + bytes);
+    while (it != g_rts.begin()) {
+        --it;
+        const RtImage& r = it->second;
+        if (r.base + g_max_rt_bytes <= va) break;
+        if (&r != self && r.created_flip > after_flip && ranges_overlap(va, bytes, r.base, std::max<std::size_t>(rt_size_bytes(r), 1))) return true;
+    }
+    return false;
 }
 
 std::uint64_t g_gen_retired_targets = 0, g_gen_retired_bytes = 0, g_gen_kept_written = 0, g_gen_adopted = 0;  // under g.mu
@@ -18770,23 +18678,22 @@ std::uint64_t g_gen_rebuild_n = 0, g_gen_rebuild_bytes = 0;  // under g.mu: of t
 // is), rather than each being retired and made again cleared. Retired under
 // a texture that only fills and copies, the fills fell to the textures and
 // the copies to the memory underneath, which the fills never reach.
-void retire_target_locked(std::map<std::uint64_t, RtImage>::iterator it, bool snapshot) {
+void retire_target_locked(std::map<std::uint64_t, RtImage>::iterator it) {
     RtImage& r = it->second;
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1) < 8) {
-        host_log("render: %s 0x%llx %ux%u format %d (%llu MiB) retired with its GX resource (generation %llu)",
-                 snapshot ? "snapshot" : r.depth ? "depth target" : "colour target", static_cast<unsigned long long>(r.base), r.width, r.height,
-                 static_cast<int>(r.format), static_cast<unsigned long long>(r.memory.size >> 20), static_cast<unsigned long long>(r.gx_gen));
+        host_log("render: %s 0x%llx %ux%u format %d (%llu MiB) retired with its GX resource (generation %llu)", rt_kind(r),
+                 static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format),
+                 static_cast<unsigned long long>(r.memory.size >> 20), static_cast<unsigned long long>(r.gx_gen));
     }
     ++g_gen_retired_targets;
     g_gen_retired_bytes += r.memory.size;
-    if (!snapshot) {
+    if (!r.snapshot) {
         if (g_gen_retired_at.size() > 65536) g_gen_retired_at.clear();
         g_gen_retired_at[r.base] = steady_ms();
     }
-    tex_event(r.base, rt_size_bytes(r), "%s 0x%llx %ux%u format %d retired with its GX resource (generation %llu)",
-              snapshot ? "snapshot" : r.depth ? "depth target" : "colour target", static_cast<unsigned long long>(r.base), r.width, r.height,
-              static_cast<int>(r.format), static_cast<unsigned long long>(r.gx_gen));
+    tex_event(r.base, rt_size_bytes(r), "%s 0x%llx %ux%u format %d retired with its GX resource (generation %llu)", rt_kind(r),
+              static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format), static_cast<unsigned long long>(r.gx_gen));
     // The unpadded extent learned at the address stays: a view-less pass
     // (YEBIS's, the wrapper's) that makes a target there again sizes it by it.
     textures_drop_rt_regions_locked(it->first);
@@ -18816,45 +18723,42 @@ std::uint64_t rebuild_successor_gen(std::uint64_t dead_memory, std::size_t dead_
 
 void render_retire_generation_locked(std::uint64_t base, std::size_t bytes, std::uint64_t gen, std::uint64_t after_submitted, bool rebuild) {
     bool gone = false;
-    for (int k = 0; k < 2; ++k) {
-        std::map<std::uint64_t, RtImage>& m = k ? g_snapshots : g_rts;
-        for (auto it = m.lower_bound(base); it != m.end() && it->first < base + bytes;) {
-            RtImage& r = it->second;
-            if (r.gx_gen != gen) {
-                ++it;
-                continue;
-            }
-            if (r.written_seq > after_submitted) {
-                // Drawn into by a submission made after its resource died: the
-                // memory's newer resource took it over (same base and shape).
-                r.gx_gen = rt_resource_gen(r.base, rt_size_bytes(r));
-                ++g_gen_kept_written;
-                ++it;
-                continue;
-            }
-            if (const std::uint64_t next = rebuild ? rebuild_successor_gen(base, bytes, r.base) : gx_successor_gen(base, r.base, rt_size_bytes(r))) {
-                r.gx_gen = next;
-                ++g_gen_taken_next;
-                ++it;
-                continue;
-            }
-            if (rebuild) {
-                // The old size's alone: it goes now (destroyed once the work in
-                // flight has run), not after the idle time.
-                ++g_gen_rebuild_n;
-                g_gen_rebuild_bytes += r.memory.size;
-                cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-                retire_target_locked(it, k == 1);
-                it = rt_unlink_locked(m, it);
-                gone = true;
-                continue;
-            }
-            r.dead_ms = steady_ms();
-            r.dead_after = after_submitted;
-            r.dead_memory = base;
-            ++g_gen_dead_marked;
+    for (auto it = g_rts.lower_bound(base); it != g_rts.end() && it->first < base + bytes;) {
+        RtImage& r = it->second;
+        if (r.gx_gen != gen) {
             ++it;
+            continue;
         }
+        if (r.written_seq > after_submitted) {
+            // Drawn into by a submission made after its resource died: the
+            // memory's newer resource took it over (same base and shape).
+            r.gx_gen = rt_resource_gen(r.base, rt_size_bytes(r));
+            ++g_gen_kept_written;
+            ++it;
+            continue;
+        }
+        if (const std::uint64_t next = rebuild ? rebuild_successor_gen(base, bytes, r.base) : gx_successor_gen(base, r.base, rt_size_bytes(r))) {
+            r.gx_gen = next;
+            ++g_gen_taken_next;
+            ++it;
+            continue;
+        }
+        if (rebuild) {
+            // The old size's alone: it goes now (destroyed once the work in
+            // flight has run), not after the idle time.
+            ++g_gen_rebuild_n;
+            g_gen_rebuild_bytes += r.memory.size;
+            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+            retire_target_locked(it);
+            it = rt_unlink_locked(it);
+            gone = true;
+            continue;
+        }
+        r.dead_ms = steady_ms();
+        r.dead_after = after_submitted;
+        r.dead_memory = base;
+        ++g_gen_dead_marked;
+        ++it;
     }
     if (gone) {
         ++g_rt_gen;
@@ -18864,36 +18768,33 @@ void render_retire_generation_locked(std::uint64_t base, std::size_t bytes, std:
 
 std::uint64_t dead_targets_waiting_locked() {
     std::uint64_t n = 0;
-    for (const auto* m : {&g_rts, &g_snapshots}) {
-        for (const auto& [base, r] : *m) n += r.dead_ms != 0;
-    }
+    for (const auto& [base, r] : g_rts) n += r.dead_ms != 0;
     return n;
 }
 
 void render_orphans_locked(OrphanImages out[2]) {
     out[0] = out[1] = OrphanImages{};
-    for (int k = 0; k < 2; ++k) {
-        for (const auto& [base, r] : k ? g_snapshots : g_rts) {
-            if (!r.image) continue;
-            if (r.gx_gen) {
-                GxResourceInfo live;
-                if (!gx_resource_at(base, 1, &live) || live.gen != r.gx_gen) {
-                    ++out[k].gone;
-                    out[k].gone_bytes += r.memory.size;
-                }
+    for (const auto& [base, r] : g_rts) {
+        if (!r.image) continue;
+        OrphanImages& o = out[r.snapshot ? 1 : 0];
+        if (r.gx_gen) {
+            GxResourceInfo live;
+            if (!gx_resource_at(base, 1, &live) || live.gen != r.gx_gen) {
+                ++o.gone;
+                o.gone_bytes += r.memory.size;
             }
-            const std::size_t span = std::max<std::size_t>(rt_size_bytes(r), 1);
-            if (gx_resource_at(base, span, nullptr)) continue;
-            if (gx_resource_overlapping(base, span, nullptr)) {
-                ++out[k].partial;
-                out[k].partial_bytes += r.memory.size;
-            } else {
-                ++out[k].n;
-                out[k].bytes += r.memory.size;
-                if (const int mw = gx_middleware_at(base, span)) {
-                    ++(mw == 1 ? out[k].yebis : out[k].scaleform);
-                    (mw == 1 ? out[k].yebis_bytes : out[k].scaleform_bytes) += r.memory.size;
-                }
+        }
+        const std::size_t span = std::max<std::size_t>(rt_size_bytes(r), 1);
+        if (gx_resource_at(base, span, nullptr)) continue;
+        if (gx_resource_overlapping(base, span, nullptr)) {
+            ++o.partial;
+            o.partial_bytes += r.memory.size;
+        } else {
+            ++o.n;
+            o.bytes += r.memory.size;
+            if (const int mw = gx_middleware_at(base, span)) {
+                ++(mw == 1 ? o.yebis : o.scaleform);
+                (mw == 1 ? o.yebis_bytes : o.scaleform_bytes) += r.memory.size;
             }
         }
     }
@@ -18902,73 +18803,63 @@ void render_orphans_locked(OrphanImages out[2]) {
 ReuseRetired render_retire_reused_locked(std::uint64_t now_ms, std::uint64_t idle_ms, std::chrono::steady_clock::time_point deadline,
                                          bool address_rule) {
     ReuseRetired out;
-    static std::uint64_t cursor_rts = 0, cursor_snapshots = 0;  // the next base each scan looks at
-    bool stopped = false;
-    const auto sweep = [&](std::map<std::uint64_t, RtImage>& m, bool snapshots, std::uint64_t& cursor) {
-        if (stopped) return;
-        int k = 0;
-        for (auto it = m.lower_bound(cursor); it != m.end();) {
-            if ((++k & 15) == 0 && std::chrono::steady_clock::now() >= deadline) {
-                cursor = it->first;
-                stopped = true;
-                return;
-            }
-            RtImage& r = it->second;
-            if (r.dead_ms && res_identity_on()) {
-                // Its GX resource died (render_retire_generation_locked).
-                if (r.written_seq > r.dead_after) {
-                    // Drawn into since by the memory's next resource: its now.
-                    r.gx_gen = rt_resource_gen(r.base, rt_size_bytes(r));
-                    r.dead_ms = 0;
-                    ++g_gen_adopted;
-                    ++it;
-                    continue;
-                }
-                if (const std::uint64_t next = gx_successor_gen(r.dead_memory, r.base, rt_size_bytes(r))) {
-                    // Made over its memory without data since: that texture's.
-                    r.gx_gen = next;
-                    r.dead_ms = 0;
-                    ++g_gen_taken_next;
-                    ++it;
-                    continue;
-                }
-                if (r.dead_ms + idle_ms <= now_ms) {
-                    cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-                    retire_target_locked(it, snapshots);
-                    it = rt_unlink_locked(m, it);
-                    out.dead_n += 1;
-                    continue;
-                }
+    static std::uint64_t cursor = 0;  // the next base the scan looks at
+    int k = 0;
+    auto it = g_rts.lower_bound(cursor);
+    while (it != g_rts.end()) {
+        if ((++k & 15) == 0 && std::chrono::steady_clock::now() >= deadline) break;
+        RtImage& r = it->second;
+        if (r.dead_ms && res_identity_on()) {
+            // Its GX resource died (render_retire_generation_locked).
+            if (r.written_seq > r.dead_after) {
+                // Drawn into since by the memory's next resource: its now.
+                r.gx_gen = rt_resource_gen(r.base, rt_size_bytes(r));
+                r.dead_ms = 0;
+                ++g_gen_adopted;
                 ++it;
                 continue;
             }
-            const std::size_t span = std::max<std::size_t>(rt_size_bytes(r), 1);
-            if (!address_rule || r.written_ms + idle_ms > now_ms || gx_resource_at(r.base, span, nullptr) ||
-                (!gx_resource_newer_overlapping(r.base, span, r.written_flip) &&
-                 !render_target_newer_overlapping_locked(r.base, span, r.written_flip, &r))) {
+            if (const std::uint64_t next = gx_successor_gen(r.dead_memory, r.base, rt_size_bytes(r))) {
+                // Made over its memory without data since: that texture's.
+                r.gx_gen = next;
+                r.dead_ms = 0;
+                ++g_gen_taken_next;
                 ++it;
                 continue;
             }
-            static std::atomic<int> logs{0};
-            if (logs.fetch_add(1) < 8) {
-                host_log("render: %s 0x%llx %ux%u format %d (%llu MiB) retired: a newer object holds its memory, last written %llu s ago",
-                         snapshots ? "snapshot" : r.depth ? "depth target" : "colour target", static_cast<unsigned long long>(r.base), r.width,
-                         r.height, static_cast<int>(r.format), static_cast<unsigned long long>(r.memory.size >> 20),
-                         static_cast<unsigned long long>((now_ms - r.written_ms) / 1000));
+            if (r.dead_ms + idle_ms <= now_ms) {
+                cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+                retire_target_locked(it);
+                it = rt_unlink_locked(it);
+                out.dead_n += 1;
+                continue;
             }
-            ++out.n;
-            out.bytes += r.memory.size;
-            if (g_reuse_retired_at.size() > 65536) g_reuse_retired_at.clear();
-            g_reuse_retired_at[it->first] = now_ms;
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            textures_drop_rt_regions_locked(it->first);
-            destroy_rt_image(r);
-            it = rt_unlink_locked(m, it);
+            ++it;
+            continue;
         }
-        cursor = 0;  // the scan reached the end: the next one starts over
-    };
-    sweep(g_rts, false, cursor_rts);
-    sweep(g_snapshots, true, cursor_snapshots);
+        const std::size_t span = std::max<std::size_t>(rt_size_bytes(r), 1);
+        if (!address_rule || r.written_ms + idle_ms > now_ms || gx_resource_at(r.base, span, nullptr) ||
+            (!gx_resource_newer_overlapping(r.base, span, r.written_flip) &&
+             !render_target_newer_overlapping_locked(r.base, span, r.written_flip, &r))) {
+            ++it;
+            continue;
+        }
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1) < 8) {
+            host_log("render: %s 0x%llx %ux%u format %d (%llu MiB) retired: a newer object holds its memory, last written %llu s ago",
+                     rt_kind(r), static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format),
+                     static_cast<unsigned long long>(r.memory.size >> 20), static_cast<unsigned long long>((now_ms - r.written_ms) / 1000));
+        }
+        ++out.n;
+        out.bytes += r.memory.size;
+        if (g_reuse_retired_at.size() > 65536) g_reuse_retired_at.clear();
+        g_reuse_retired_at[it->first] = now_ms;
+        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+        textures_drop_rt_regions_locked(it->first);
+        destroy_rt_image(r);
+        it = rt_unlink_locked(it);
+    }
+    cursor = it == g_rts.end() ? 0 : it->first;  // (at the end: the next scan starts over)
     if (out.n || out.dead_n) {
         ++g_rt_gen;
         bump_view_epoch();
@@ -19074,15 +18965,12 @@ void host_gpu_forget_region(std::uint64_t lo, std::uint64_t hi) {
     std::lock_guard<GpuMutex> lock(g.mu);
     if (!g.ok || hi <= lo) return;
     std::uint64_t n = 0, bytes = 0;
-    for (int k = 0; k < 2; ++k) {
-        std::map<std::uint64_t, RtImage>& m = k ? g_snapshots : g_rts;
-        for (auto it = m.lower_bound(lo); it != m.end() && it->first < hi;) {
-            ++n;
-            bytes += it->second.memory.size;
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            retire_target_locked(it, k == 1);
-            it = rt_unlink_locked(m, it);
-        }
+    for (auto it = g_rts.lower_bound(lo); it != g_rts.end() && it->first < hi;) {
+        ++n;
+        bytes += it->second.memory.size;
+        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+        retire_target_locked(it);
+        it = rt_unlink_locked(it);
     }
     if (n) ++g_rt_gen;  // (as with every other one gone: what was looked up among them is looked up again)
     // And the texture images made from that memory, the shader-written ones
@@ -22469,7 +22357,7 @@ RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint3
         *first = slice_start;
         *count = layers - slice_start;
         if (!create) {
-            RtImage* r = pick_rt(base);
+            RtImage* r = find_render_target(base);
             return r && !r->depth ? r : nullptr;
         }
         return target_image(9, base, fmt, pitch, padded_h, 0, 0, false, layers,
@@ -27325,7 +27213,7 @@ int shadow_blur_refusal_locked(const DrawState& s, const GpuDraw& d, const Verte
     }
     if (!stages[0].images.empty() || stages[1].images.size() != 1 || stages[1].samplers.size() != 1) return kSbImage;
     const StageImages::Image& im = stages[1].images[0];
-    RtImage* const from = im.resolved && im.view ? rt_at_locked(image_base(im)) : nullptr;
+    RtImage* const from = im.resolved && im.view ? find_render_target(image_base(im)) : nullptr;
     if (!from || from == target || from->depth || from->layers != 1 || from->format != target->format || from->width != target->width ||
         from->height != target->height) {
         return kSbImage;
@@ -27475,8 +27363,8 @@ static void shadow_blur_compare(const GpuDraw& d) {
     RtImage *drawn = nullptr, *whole = nullptr;
     {
         std::lock_guard<GpuMutex> lock(g.mu);
-        RtImage* const first = rt_at_locked(g_blur.first);
-        RtImage* const second = rt_at_locked(g_blur.second);
+        RtImage* const first = find_render_target(g_blur.first);
+        RtImage* const second = find_render_target(g_blur.second);
         if (first && second) {
             drawn = back ? first : second;
             whole = post_tiles_whole_locked(back ? 1 : 0, *drawn);
@@ -27605,7 +27493,7 @@ const char* glow_pass_of_locked(const DrawState& s, const GpuDraw& d, const GfxP
     const auto eight = [](VkFormat f) { return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_R8G8B8A8_UNORM; };
     if (stages[1].images.size() != 1 || stages[1].samplers.size() != 1 || !stages[0].images.empty()) return "its images";
     const StageImages::Image& im = stages[1].images[0];
-    const RtImage* const source = im.resolved && im.view ? rt_at_locked(image_base(im)) : nullptr;
+    const RtImage* const source = im.resolved && im.view ? find_render_target(image_base(im)) : nullptr;
     if (!source) return "its image is no target's";
     p.from = source->base;
     p.from_w = source->width;
@@ -27699,7 +27587,7 @@ bool glow_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& p
                    : g.oob.address                          ? kGrDiagnostics  // it reads the draws' word the regions' address goes in
                                                             : -1;
         if (w.unsorted < 0) {
-            RtImage* const source = rt_at_locked(p.from);
+            RtImage* const source = find_render_target(p.from);
             target_direct_locked(*source, false);
             if (!glow_regions_sort_locked(stages[1].images[0].view, p.from_w, p.from_h, a.reach)) w.unsorted = kGrSort;
         }
@@ -27733,7 +27621,7 @@ static void glow_compare(const GpuDraw& d) {
     RtImage *drawn = nullptr, *whole = nullptr;
     {
         std::lock_guard<GpuMutex> lock(g.mu);
-        drawn = rt_at_locked(at);
+        drawn = find_render_target(at);
         if (drawn) whole = post_tiles_whole_locked(2, *drawn);
         if (!whole) ++g_glow.not_compared;
     }
@@ -28211,7 +28099,7 @@ static void merge_compare_first(const GpuDraw& d) {
     if (!t_elide_drawn) return;  // it was not drawn
     {
         std::lock_guard<GpuMutex> lock(g.mu);
-        RtImage* const drawn = rt_at_locked(at);
+        RtImage* const drawn = find_render_target(at);
         RtImage* const whole = drawn ? post_tiles_whole_locked(3, *drawn) : nullptr;
         if (!whole || !record_target_copy_raw_locked(*drawn, *whole, drawn->width, drawn->height)) {
             ++m.not_compared;
@@ -28224,7 +28112,7 @@ static void merge_compare_first(const GpuDraw& d) {
     t_merge_hold = false;
     if (ok) return;
     std::lock_guard<GpuMutex> lock(g.mu);
-    RtImage* const drawn = rt_at_locked(at);
+    RtImage* const drawn = find_render_target(at);
     RtImage* const whole = drawn ? post_tiles_whole_locked(3, *drawn) : nullptr;
     if (whole) record_target_copy_raw_locked(*whole, *drawn, drawn->width, drawn->height);
     ++m.not_compared;
@@ -28238,7 +28126,7 @@ static void merge_compare(const GpuDraw& d) {
     RtImage *drawn = nullptr, *whole = nullptr;
     {
         std::lock_guard<GpuMutex> lock(g.mu);
-        drawn = rt_at_locked(at);
+        drawn = find_render_target(at);
         if (drawn) whole = post_tiles_whole_locked(3, *drawn);
         if (!whole) ++m.not_compared;
     }
@@ -36470,7 +36358,7 @@ void host_gpu_refill_selftest() {
         if (auto it = g_rts.find(kBase); it != g_rts.end()) {
             cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
             destroy_rt_image(it->second);
-            rt_unlink_locked(g_rts, it);
+            rt_unlink_locked(it);
             ++g_rt_gen;
             bump_view_epoch();
         }
@@ -36527,7 +36415,7 @@ void host_gpu_refill_selftest() {
         old->fill_last = false;
         render_handle_fill_locked(kInside, 256 * 256 * 4, magenta, 0, 0);
         RtImage* fresh = rt_image(kInside, VK_FORMAT_R8G8B8A8_SRGB, 256, 256, false);
-        old = pick_rt(kBase);
+        old = find_render_target(kBase);
         if (!fresh || !old) {
             host_log("refill test: lost a target");
         } else {
@@ -36541,7 +36429,7 @@ void host_gpu_refill_selftest() {
             if (auto it = g_rts.find(b); it != g_rts.end()) {
                 cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
                 destroy_rt_image(it->second);
-                rt_unlink_locked(g_rts, it);
+                rt_unlink_locked(it);
             }
             if (g_pending_clears.erase(b)) ++g_pending_gen;
         }
@@ -36688,7 +36576,7 @@ void host_gpu_watch_display(std::uint64_t display_va) {
         f.format = rt->format;
         f.width = rt->width;
         f.height = rt->height;
-        f.snapshot = g_rts.find(display_va) == g_rts.end();
+        f.snapshot = rt->snapshot;
         f.depth = rt->depth;
         f.mutable_format = rt->mutable_format;
         f.layers = rt->layers;
