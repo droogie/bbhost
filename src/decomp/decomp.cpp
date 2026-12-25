@@ -39,9 +39,11 @@ std::vector<Placed> g_placed;                // decomp_install's: room for them 
 std::atomic<std::size_t> g_placed_count{0};  // how many are in
 bool g_comparing = false;
 
-// Those placed so far, for any thread, also while more are being placed.
+// Those placed so far, for any thread, also while more are being placed: the
+// list itself is looked at only once one is in, behind the room's making.
 std::span<const Placed> placed() {
     const std::size_t n = g_placed_count.load(std::memory_order_acquire);
+    if (!n) return {};
     return {g_placed.data(), n};
 }
 
