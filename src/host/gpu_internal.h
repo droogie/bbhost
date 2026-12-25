@@ -2630,6 +2630,27 @@ const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes);  // a
 // the range holds is then not its memory's.
 bool render_owed_clear_over_locked(std::uint64_t va, std::size_t bytes);
 
+// Clears kept with a resource that has no image yet (host/kept_clears.h, render.cpp): what is about to use the resource
+// asks for them first, and says what it is.
+enum KeptUse : int {
+    kKeptDraw,     // a draw binds it as an attachment: the last clear stays owed to its new image, for the pass's load op
+    kKeptTexture,  // a view of it is sampled
+    kKeptCopy,     // a copy reads it, or writes a region of it
+    kKeptMany,     // no use: it has more clears than are kept
+    kKeptUses
+};
+// The clears kept at `base` for the resource of generation `gen` (0: the one the registry has there now) run on the image
+// their own views make. False when there were none.
+bool kept_clears_make_locked(std::uint64_t base, std::uint32_t gen, int use);
+// A copy of [src, src + bytes) to `dst` comes, by address: the source's kept clears run, the destination's go under it.
+void kept_clears_before_copy_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, std::uint32_t dst_gen, std::uint32_t src_gen);
+// What writes a resource with kept clears past its target's image - a shader's store or an upload's rows, into the
+// texture's own image (textures.cpp), which a target made there would hide; a fill by address; a copy into part of its
+// memory: its clears go the fill path's way first, by address, as every clear with no image did. The game does none of it.
+enum KeptByAddress : int { kKeptStore, kKeptUpload, kKeptFill, kKeptCopyPart, kKeptByAddresses };
+void kept_clears_written_locked(std::uint64_t base, int why);  // the whole resource's at `base`
+void kept_clears_by_address_locked(std::uint64_t va, std::uint64_t bytes, int why, std::uint32_t gen = 0);  // `gen`'s in a range (0: as above)
+
 // Ring of recent draws (render.cpp writes one per draw, under g.mu): printed
 // with a frame dump and a hang, and read by the glitch hunt (glitch.cpp).
 struct DrawRec {

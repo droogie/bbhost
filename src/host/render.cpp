@@ -41,6 +41,7 @@
 #include "host/import_fallback.h"
 #include "host/import_linger.h"
 #include "host/index_max.h"
+#include "host/kept_clears.h"
 #include "host/label_landing.h"
 #include "host/list_resolve.h"
 #include "host/lvp_split.h"
@@ -105,6 +106,7 @@
 #include <cstdarg>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <filesystem>
 #include <fstream>
@@ -2275,6 +2277,21 @@ bool take_pending_htile(std::uint64_t key, RtImage& r) {
 }
 std::atomic<std::uint64_t> g_fill_pending{0}, g_fill_applied{0};
 
+// Clear tokens whose view has no image yet, kept with the resource they clear
+// (host/kept_clears.h) until something uses it (kept_clears_make_locked).
+// BBHOST_KEPT_CLEARS=0: such a clear goes by address, as a fill does
+// (clear_by_address_locked), as before.
+kept_clears::Table<GpuClearView> g_kept;  // under g.mu
+struct KeptCounts {
+    std::uint64_t kept = 0, resources = 0;          // clears kept; the first ones a resource had at a place
+    std::uint64_t covered = 0;                      // by a later clear
+    std::uint64_t ran[kKeptUses] = {};              // at the resource's first use, by what it was
+    std::uint64_t images[kKeptUses] = {};           // and the images that made
+    std::uint64_t copied_over = 0, gone = 0;        // by a copy over the whole image; with their resource
+    std::uint64_t by_address[kKeptByAddresses] = {};
+    std::uint64_t no_image = 0;                     // no image could be made for them
+} g_kept_n;  // under g.mu
+
 // Bumped whenever what rt_image() would answer for the same registers can
 // change: a target or snapshot made, dropped or replaced, or an unpadded
 // extent learned. target_image() reuses its last answer until then.
@@ -2555,6 +2572,7 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
     RtImage grown_from;  // a layered target that needs more layers; its layers are copied into the new image
     bool grow = false;
     bool carry = false;  // the same memory in another format of its texel size: grown_from's pixels carried over
+    kept_clears_make_locked(base, gen, kKeptDraw);  // the clears its resource had before any image: they make it
     auto it = g_rts.find(base);
     if (it != g_rts.end()) {
         RtImage& r = it->second;
@@ -16365,6 +16383,7 @@ const bool g_fill_textures = [] {
 
 bool render_handle_fill_locked(std::uint64_t va, std::size_t bytes, const float rgba[4], std::uint32_t depth_clear,
                                std::uint32_t stencil_clear) {
+    kept_clears_by_address_locked(va, bytes, kKeptFill);  // older ones of the resources it covers go first, its way
     RtImage* r = find_rt_for_fill(va, bytes);
     // Found by overlap, starting inside it (not an exact or encoded base):
     // the fill belongs to whatever is placed at `va` next, so it waits there.
@@ -18722,6 +18741,9 @@ std::uint64_t rebuild_successor_gen(std::uint64_t dead_memory, std::size_t dead_
 }
 
 void render_retire_generation_locked(std::uint64_t base, std::size_t bytes, std::uint64_t gen, std::uint64_t after_submitted, bool rebuild) {
+    // Clears of it that nothing came to use go with it: every submission that could is walked. Not on to the memory's
+    // next resource, as an image is below: that one is cleared, written or drawn whole before it is read.
+    g_kept_n.gone += g_kept.drop(base, bytes, static_cast<std::uint32_t>(gen));
     bool gone = false;
     for (auto it = g_rts.lower_bound(base); it != g_rts.end() && it->first < base + bytes;) {
         RtImage& r = it->second;
@@ -22336,8 +22358,11 @@ std::uint32_t clear_gen(const GpuClearView& c) {
 }
 // What a clear token resolves to: the image a draw binding the view would
 // draw into, found exactly as the draw finds it (target_image, from the same
-// words), and the layers the view covers. `create` false only looks.
-RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint32_t* first, std::uint32_t* count) {
+// words), and the layers the view covers. `create` false only looks; true
+// makes it, with `least_layers` at least (a cube's faces cleared one by one
+// before it had an image: made with all of them, not grown a face at a time).
+RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint32_t* first, std::uint32_t* count,
+                                  std::uint32_t least_layers = 0) {
     if (!c.depth) {
         const std::uint32_t* w = c.color;
         const CbInfo info = CbInfo::from(w[4]);
@@ -22360,7 +22385,7 @@ RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint3
             RtImage* r = find_render_target(base);
             return r && !r->depth ? r : nullptr;
         }
-        return target_image(9, base, fmt, pitch, padded_h, 0, 0, false, layers,
+        return target_image(9, base, fmt, pitch, padded_h, 0, 0, false, std::max(layers, least_layers),
                             static_cast<std::uint64_t>(pitch) * padded_h * format_bytes_per_pixel(fmt), c.extent, clear_gen(c), kAskClear);
     }
     const VkFormat df = db_format(c.z_info, c.stencil_info);
@@ -22377,7 +22402,8 @@ RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint3
         return it != g_rts.end() && it->second.depth ? &it->second : nullptr;
     }
     const std::size_t bpp = df == VK_FORMAT_D16_UNORM ? 2 : 4;
-    RtImage* r = target_image(9, dbase, df, w, h, 0, 0, true, layers, static_cast<std::uint64_t>(w) * h * bpp, c.extent, clear_gen(c), kAskClear);
+    RtImage* r = target_image(9, dbase, df, w, h, 0, 0, true, std::max(layers, least_layers), static_cast<std::uint64_t>(w) * h * bpp, c.extent,
+                              clear_gen(c), kAskClear);
     if (r) {
         // What a draw binding the view learns about its HTILE, so fills of
         // that HTILE from anywhere else still find the target.
@@ -22757,54 +22783,32 @@ bool host_gpu_clear_view_resolvable(const GpuClearView& c, const char** why) {
     return true;
 }
 
-bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* out) {
-    std::lock_guard<GpuMutex> lk(g.mu);
-    if (!g.ok) return false;
-    const copy_census::As census_as(copy_census::kTouchClear);
+namespace {
+// A clear by address, as the fill path makes one: a fill of the view's slices
+// (the textures there take it; a target made there later starts with it), or
+// for a depth view the depth clear its first draw makes. What every clear with
+// no image went by (BBHOST_KEPT_CLEARS=0), and one still does whose resource
+// is then written by address (kept_clears_by_address_locked).
+bool clear_by_address_locked(const GpuClearView& c, std::uint32_t first, std::uint32_t count) {
+    if (!c.depth) {
+        const std::uint32_t slice_px = ((c.color[2] & 0x3fffff) + 1) * 64;
+        const VkFormat fmt = cb_format(CbInfo::from(c.color[4]));
+        const std::uint64_t slice_bytes = static_cast<std::uint64_t>(slice_px) * format_bytes_per_pixel(fmt);
+        const std::uint64_t base = static_cast<std::uint64_t>(c.color[0]) << 8;
+        render_handle_fill_locked(base + slice_bytes * first, slice_bytes * std::max(1u, count), c.rgba, 0, 0);
+    } else {
+        const DepthClearPlanes p = depth_clear_planes(c);
+        const auto scaled = static_cast<std::uint32_t>(std::floor(p.depth_value * 16383.0f));
+        g_pending_htile[static_cast<std::uint64_t>(c.z_read_base) << 8] = PendingHtile{scaled << 18, p.stencil_value};
+        ++g_pending_htile_gen;
+    }
+    return true;
+}
+
+// A clear on the image its view names, layers [first, first + count): owed to
+// it until its next use (lazy clears), or made now.
+bool clear_view_run_locked(const GpuClearView& c, RtImage* r, std::uint32_t first, std::uint32_t count) {
     const int kind = clear_view_kind(c);
-    std::uint32_t first = 0, count = 0;
-    const std::size_t before = g_rts.size();
-    // Only an image that is already there is cleared: a view no draw has
-    // bound yet keeps its clear the fill path's way (below) - the textures
-    // over its memory take it and it waits there for the first draw that
-    // makes the image - instead of an image made now, which samplers would
-    // then read in place of those textures. (Views the game clears and
-    // never draws into stay that way: two 64x64 depth views ~200 times a
-    // second in the world.)
-    RtImage* r = clear_view_target_locked(c, false, &first, &count);
-    if (r && apply) r = clear_view_target_locked(c, true, &first, &count);
-    if (out) {
-        out->image = r;
-        out->first_layer = first;
-        out->layers = count;
-        out->created = apply && g_rts.size() > before;
-    }
-    if (!apply) return r != nullptr;
-    if (!r) {
-        // No image for the view yet: the fill path's way, by address - a fill
-        // of the view's slices (the textures there take it; a target made
-        // there later starts with it), or for a depth view the depth clear
-        // its first draw makes.
-        ++g_cv_none[kind];
-        if (!c.depth) {
-            const std::uint32_t pitch = ((c.color[1] & 0x7ff) + 1) * 8;
-            const std::uint32_t slice_px = ((c.color[2] & 0x3fffff) + 1) * 64;
-            const VkFormat fmt = cb_format(CbInfo::from(c.color[4]));
-            const std::uint64_t slice_bytes = static_cast<std::uint64_t>(slice_px) * format_bytes_per_pixel(fmt);
-            const std::uint64_t base = static_cast<std::uint64_t>(c.color[0]) << 8;
-            (void)pitch;
-            render_handle_fill_locked(base + slice_bytes * first, slice_bytes * std::max(1u, count), c.rgba, 0, 0);
-        } else {
-            const DepthClearPlanes p = depth_clear_planes(c);
-            const auto scaled = static_cast<std::uint32_t>(std::floor(p.depth_value * 16383.0f));
-            g_pending_htile[static_cast<std::uint64_t>(c.z_read_base) << 8] = PendingHtile{scaled << 18, p.stencil_value};
-            ++g_pending_htile_gen;
-        }
-        return true;
-    }
-    ++g_cv_run[kind];
-    if (g_rts.size() > before) ++g_cv_made[kind];
-    const bool part = c.depth && c.rect[2] && c.rect[3];  // of the view (GpuClearView::rect)
     {
         const std::size_t bpp = r->depth ? (r->format == VK_FORMAT_D16_UNORM ? 2 : 4) : rt_bytes_per_pixel(*r);
         const std::uint64_t texels = part ? static_cast<std::uint64_t>(c.rect[2]) * c.rect[3]
@@ -22941,6 +22945,192 @@ bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* 
     return true;
 }
 
+// ---- kept clears (host/kept_clears.h) ----
+bool kept_clears_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_KEPT_CLEARS");
+        return !(e && e[0] == '0') && res_identity_on();  // (a resource's end is told by its generation)
+    }();
+    return on;
+}
+
+// The planes a target's format holds, as a clear's Part has them.
+std::uint32_t planes_of(VkFormat f) {
+    return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT ? 3 : 1;
+}
+
+// Where a clear's view begins in memory - its image's base, as a draw that
+// binds the view finds it (clear_view_target_locked) - and what of that image
+// it covers.
+std::uint64_t clear_view_base(const GpuClearView& c) {
+    if (c.depth) return static_cast<std::uint64_t>(c.z_read_base) << 8;
+    const bool linear_general = ((c.color[4] >> 7) & 1) != 0;
+    return (static_cast<std::uint64_t>(c.color[0]) << 8) | (linear_general ? (c.color[3] & 0xff) : 0u);
+}
+std::uint32_t clear_view_layers(const GpuClearView& c) { return (((c.depth ? c.depth_view : c.color[3]) >> 13) & 0x7ff) + 1; }
+kept_clears::Part clear_view_part(const GpuClearView& c, std::uint32_t first, std::uint32_t count) {
+    kept_clears::Part p;
+    p.first = first;
+    p.count = count;
+    if (!c.depth) {
+        p.image = {c.color[1], c.color[2], c.color[4], c.extent, 0};
+        p.bytes = (static_cast<std::uint64_t>(c.color[2] & 0x3fffff) + 1) * 64 * format_bytes_per_pixel(cb_format(CbInfo::from(c.color[4]))) *
+                  clear_view_layers(c);
+        return p;
+    }
+    p.image = {c.z_info, c.stencil_info, c.depth_size, c.extent, 1};
+    const VkFormat df = db_format(c.z_info, c.stencil_info);
+    const DepthClearPlanes planes = depth_clear_planes(c);
+    p.planes = ((planes.depth ? 1u : 0u) | (planes.stencil ? 2u : 0u)) & planes_of(df);
+    p.bytes = static_cast<std::uint64_t>((c.depth_size & 0x7ff) + 1) * 8 * (((c.depth_size >> 11) & 0x7ff) + 1) * 8 * (df == VK_FORMAT_D16_UNORM ? 2 : 4) *
+              clear_view_layers(c);
+    if (c.rect[2] && c.rect[3]) {  // of layer 0 (clear_depth_rect_locked)
+        std::copy(std::begin(c.rect), std::end(c.rect), p.rect.begin());
+        p.first = 0;
+        p.count = 1;
+    }
+    return p;
+}
+
+// Past these a clear makes its image at once: one resource's clears that never
+// cover each other (parts at ever new places), and places whose resources'
+// ends are never told.
+constexpr std::size_t kKeptMostThere = 64, kKeptMostPlaces = 4096;
+
+// A clear whose view has no image: kept with its resource.
+bool keep_clear_locked(const GpuClearView& c, std::uint32_t first, std::uint32_t count) {
+    const std::uint64_t base = clear_view_base(c);
+    const std::uint32_t gen = c.gen ? c.gen : static_cast<std::uint32_t>(rt_resource_gen(base, 1));
+    const kept_clears::Part part = clear_view_part(c, first, count);
+    if (!part.planes) return true;  // of a plane its format does not have: nothing to clear
+    ++g_kept_n.kept;
+    if (g_kept.add(base, gen, part, c, g_kept_n.covered)) {
+        ++g_kept_n.resources;
+        // What the memos of its views remember - the texture's own image, or none - is not what a view of it finds
+        // from here on (texture_view_uncached).
+        bump_view_epoch();
+        tex_event(base, part.bytes, "a clear of 0x%llx (generation %u) kept: no image yet", static_cast<unsigned long long>(base), gen);
+    }
+    if (g_kept.count(base, gen) > kKeptMostThere || g_kept.places() > kKeptMostPlaces) kept_clears_make_locked(base, gen, kKeptMany);
+    return true;
+}
+}  // namespace
+
+namespace gpu {
+bool kept_clears_make_locked(std::uint64_t base, std::uint32_t gen, int use) {
+    if (!g_kept.any(base)) return false;
+    if (!gen) gen = static_cast<std::uint32_t>(rt_resource_gen(base, 1));
+    const std::vector<kept_clears::Table<GpuClearView>::Kept> kept = g_kept.take(base, gen);  // (first: the look-ups below come here again)
+    if (kept.empty()) return false;
+    const copy_census::As census_as(copy_census::kTouchClear);
+    // The look-ups are the clears', not the attachments of the draw that asks.
+    const bool attachments = t_elide_lookup, memo_hit = g_target_memo_hit;
+    t_elide_lookup = false;
+    std::uint32_t layers = 1;
+    for (const auto& k : kept) layers = std::max(layers, clear_view_layers(k.clear));
+    RtImage* r = nullptr;
+    std::size_t ran = 0;
+    for (const auto& k : kept) {
+        const GpuClearView& c = k.clear;
+        std::uint32_t first = 0, count = 0;
+        r = clear_view_target_locked(c, true, &first, &count, layers);
+        if (!r) {
+            ++g_kept_n.no_image;
+            continue;
+        }
+        if (!ran && c.depth && !(k.part.whole_slices() && !k.part.first && k.part.count >= r->layers && k.part.planes == planes_of(r->format))) {
+            // What none of them reaches of a new depth image starts at the first one's values, as the fill path's clear
+            // of its first draw had it (a new colour image starts at zero, rt_image).
+            const DepthClearPlanes p = depth_clear_planes(c);
+            clear_depth_layers_locked(*r, true, true, p.depth_value, p.stencil_value, 0, r->layers);
+        }
+        clear_view_run_locked(c, r, first, count);
+        ++ran;
+    }
+    r = find_render_target(base);
+    if (ran && r) {
+        g_kept_n.ran[use] += ran;
+        ++g_kept_n.images[use];
+        // A sampled view and a copy take an image as it is; a draw's pass takes the clear as its load op.
+        if (r->view_clear && (use == kKeptTexture || use == kKeptCopy)) view_clear_apply_locked(*r, use == kKeptTexture ? kVcwTexture : kVcwCopy);
+        static const char* const kUse[kKeptUses] = {"a draw", "a texture", "a copy", "more clears than are kept"};
+        tex_event(base, rt_size_bytes(*r), "0x%llx %ux%u x%u format %d made for %s: %zu clears kept for generation %u run on it",
+                  static_cast<unsigned long long>(base), r->width, r->height, r->layers, static_cast<int>(r->format), kUse[use], ran, gen);
+        static int logs = 0;  // under g.mu
+        if (logs++ < 16) {
+            host_log("render: %s target 0x%llx %ux%u x%u format %d first used by %s: %zu clears kept for generation %u run on its new image",
+                     r->depth ? "depth" : "colour", static_cast<unsigned long long>(base), r->width, r->height, r->layers,
+                     static_cast<int>(r->format), kUse[use], ran, gen);
+        }
+    }
+    t_elide_lookup = attachments;
+    g_target_memo_hit = memo_hit;
+    return ran != 0;
+}
+
+void kept_clears_by_address_locked(std::uint64_t va, std::uint64_t bytes, int why, std::uint32_t gen) {
+    for (const std::uint64_t base : g_kept.places(va, bytes)) {
+        for (const auto& k : g_kept.take(base, gen ? gen : static_cast<std::uint32_t>(rt_resource_gen(base, 1)))) {
+            std::uint32_t first = 0, count = 0;
+            clear_view_target_locked(k.clear, false, &first, &count);
+            ++g_kept_n.by_address[why];
+            clear_by_address_locked(k.clear, first, count);
+        }
+    }
+}
+
+void kept_clears_written_locked(std::uint64_t base, int why) {
+    if (!g_kept.places()) return;
+    GxResourceInfo r;
+    const bool known = gx_resource_at(base, 1, &r) && r.type >= 2;
+    kept_clears_by_address_locked(known ? r.memory : base, known ? r.bytes : 1, why);
+}
+
+void kept_clears_before_copy_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, std::uint32_t dst_gen, std::uint32_t src_gen) {
+    if (!g_kept.places()) return;
+    for (const std::uint64_t base : g_kept.places(src, bytes)) kept_clears_make_locked(base, src_gen, kKeptCopy);
+    if (g_kept.places(dst, bytes).empty()) return;
+    if (!dst_gen) dst_gen = static_cast<std::uint32_t>(rt_resource_gen(dst, 1));
+    g_kept_n.copied_over += g_kept.overwrite(dst, bytes, dst_gen);
+    kept_clears_by_address_locked(dst, bytes, kKeptCopyPart, dst_gen);
+}
+}  // namespace gpu
+
+namespace {
+bool clear_view_locked(const GpuClearView& c, bool apply, GpuClearViewResult* out) {
+    const copy_census::As census_as(copy_census::kTouchClear);
+    const int kind = clear_view_kind(c);
+    std::uint32_t first = 0, count = 0;
+    const std::size_t before = g_rts.size();
+    // Only an image that is already there is cleared. A resource nothing has
+    // used yet keeps the clear, and its first use makes the image by it
+    // (keep_clear_locked): what is cleared and never used - most of YEBIS's
+    // targets, once each; two 64x64 depth views ~200 times a second in the
+    // world - gets none.
+    RtImage* r = clear_view_target_locked(c, false, &first, &count);
+    if (r && apply) r = clear_view_target_locked(c, true, &first, &count);
+    if (out) {
+        out->image = r;
+        out->first_layer = first;
+        out->layers = count;
+        out->created = apply && g_rts.size() > before;
+    }
+    if (!apply) return r != nullptr;
+    if (!r) {
+        ++g_cv_none[kind];
+        return kept_clears_on() && count ? keep_clear_locked(c, first, count) : clear_by_address_locked(c, first, count);
+    }
+    ++g_cv_run[kind];
+    if (g_rts.size() > before) ++g_cv_made[kind];
+    return clear_view_run_locked(c, r, first, count);
+}
+}  // namespace
+
+bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* out) {
+    std::lock_guard<GpuMutex> lk(g.mu);
+    return g.ok && clear_view_locked(c, apply, out);
+}
+
 void host_gpu_clear_view_check_begin(const GpuClearView& c, const GpuClearViewResult& expect) {
     std::lock_guard<GpuMutex> lk(g.mu);
     if (g_ccheck.active) ccheck_count(kCoNoFill, "another clear token came first");
@@ -22961,7 +23151,7 @@ std::string host_gpu_clear_view_report() {
     for (int k = 0; k < kCvKinds; ++k) {
         if (!g_cv_run[k] && !g_cv_none[k]) continue;
         char buf[200];
-        std::snprintf(buf, sizeof(buf), " %s %llu (images made %llu, no image yet so by address %llu, one aspect only %llu);", kClearViewKindName[k],
+        std::snprintf(buf, sizeof(buf), " %s %llu (images made %llu, no image yet %llu, one aspect only %llu);", kClearViewKindName[k],
                       static_cast<unsigned long long>(g_cv_run[k]), static_cast<unsigned long long>(g_cv_made[k]),
                       static_cast<unsigned long long>(g_cv_none[k]), static_cast<unsigned long long>(g_cv_aspects[k]));
         out += buf;
@@ -22974,6 +23164,21 @@ std::string host_gpu_clear_view_report() {
             row += " " + std::string(kClearCheckName[o]) + " " + std::to_string(g_ccheck_counts[k][o]) + ",";
         }
         if (!row.empty()) checks += " [" + std::string(kClearViewKindName[k]) + ":" + row + "]";
+    }
+    if (g_kept_n.kept || g_kept_n.no_image) {
+        const auto n = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        const KeptCounts& k = g_kept_n;
+        const std::uint64_t ran = std::accumulate(std::begin(k.ran), std::end(k.ran), std::uint64_t{0});
+        const std::uint64_t moved = std::accumulate(std::begin(k.by_address), std::end(k.by_address), std::uint64_t{0});
+        const std::uint64_t still = g_kept.clears(), told = k.covered + ran + k.copied_over + k.gone + moved + k.no_image + still;
+        host_log("render: clears with no image yet: %llu kept for %llu resources: covered by a later one %llu; run at the first use %llu, "
+                 "making %llu images for a draw, %llu for a texture, %llu for a copy, %llu for more clears than are kept; under a copy of the "
+                 "whole image %llu; gone with their resource %llu; sent by address %llu (a store %llu, an upload %llu, a fill %llu, a copy "
+                 "into part %llu); no image to be had %llu; still kept %llu at %zu places%s",
+                 n(k.kept), n(k.resources), n(k.covered), n(ran), n(k.images[kKeptDraw]), n(k.images[kKeptTexture]), n(k.images[kKeptCopy]),
+                 n(k.images[kKeptMany]), n(k.copied_over), n(k.gone), n(moved), n(k.by_address[kKeptStore]), n(k.by_address[kKeptUpload]),
+                 n(k.by_address[kKeptFill]), n(k.by_address[kKeptCopyPart]), n(k.no_image), n(still), g_kept.places(),
+                 told == k.kept ? "" : (" - AND " + std::to_string(static_cast<std::int64_t>(k.kept - told)) + " NOT ACCOUNTED FOR").c_str());
     }
     if (g_cv_run[kCvDsvHtile] || g_cv_run[kCvDsv]) {
         host_log("render: depth clear tokens as GX leaves them (HTILE's fill whatever the flags): %llu cleared the stencil with the depth "
@@ -36320,6 +36525,283 @@ const char* host_gpu_capture_ext() {
     return png ? ".png" : ".ppm";
 }
 
+namespace {
+// Clears kept with a resource that has no image yet (host/kept_clears.h), on
+// the real device: random clears of a view nothing has drawn into - whole, of
+// some layers, of one plane, of a rectangle, a few or more than are kept -
+// each painted on a picture here as well; then the first use, by a draw, a
+// texture or a copy. The image it makes must hold the picture wherever a clear
+// reached. And it must differ from the same clears painted wrong (Wrong),
+// which says that the comparison would see such a fault.
+void kept_clears_selftest_locked() {
+    if (!kept_clears_on()) {
+        host_log("kept clears test: off (BBHOST_KEPT_CLEARS=0, or no resource identity): nothing tested");
+        return;
+    }
+    constexpr std::uint64_t kBase = 0x7e10000000ull;  // outside the guest's windows
+    constexpr std::uint32_t kSide = 64, kTexels = kSide * kSide, kMostLayers = 6, kRounds = 240;
+    constexpr std::uint64_t kBytes = kTexels * 4;
+    enum Wrong { kRight, kOtherOrder, kWiderRects, kBothPlanes, kEveryLayer, kWithoutLast, kWrongs };
+    std::uint64_t seed = 20261224;
+    const auto lot = [&](std::uint32_t n) {  // 0 to n - 1
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint32_t>(seed >> 33) % n;
+    };
+    const auto view_token = [&](bool depth, bool stencil, std::uint32_t first, std::uint32_t last, std::uint32_t gen) {
+        GpuClearView c;
+        c.depth = depth;
+        c.extent = (kSide << 16) | kSide;
+        c.gen = gen;
+        if (depth) {
+            c.z_info = 3;
+            c.stencil_info = stencil ? 1 : 0;
+            c.z_read_base = static_cast<std::uint32_t>(kBase >> 8);
+            c.depth_size = (kSide / 8 - 1) | ((kSide / 8 - 1) << 11);
+            c.depth_view = first | (last << 13);
+        } else {
+            c.color[0] = static_cast<std::uint32_t>(kBase >> 8);
+            c.color[1] = kSide / 8 - 1;
+            c.color[2] = kTexels / 64 - 1;
+            c.color[3] = first | (last << 13);
+            c.color[4] = 10u << 2;  // 8_8_8_8 UNORM
+        }
+        return c;
+    };
+    struct Picture {
+        std::vector<std::uint32_t> texel = std::vector<std::uint32_t>(kTexels * kMostLayers);  // RGBA8, or the depth's bits
+        std::vector<std::uint8_t> stencil = std::vector<std::uint8_t>(kTexels * kMostLayers), reached = stencil;  // 1 the texel, 2 its stencil
+    };
+    const auto paint = [&](Picture& p, const std::vector<GpuClearView>& clears, int wrong) {
+        std::fill(p.texel.begin(), p.texel.end(), 0u);
+        std::fill(p.stencil.begin(), p.stencil.end(), std::uint8_t{0});
+        std::fill(p.reached.begin(), p.reached.end(), std::uint8_t{0});
+        const std::size_t n = clears.size() - (wrong == kWithoutLast);
+        for (std::size_t i = 0; i < n; ++i) {
+            const GpuClearView& c = clears[wrong == kOtherOrder ? n - 1 - i : i];
+            const std::uint32_t view = c.depth ? c.depth_view : c.color[3];
+            std::uint32_t first = view & 0x7ff, end = ((view >> 13) & 0x7ff) + 1, x0 = 0, y0 = 0, x1 = kSide, y1 = kSide;
+            if (c.rect[2]) {
+                first = 0, end = 1, x0 = c.rect[0], y0 = c.rect[1], x1 = x0 + c.rect[2], y1 = y0 + c.rect[3];
+                if (wrong == kWiderRects) x1 = std::min(x1 + 1, kSide);
+            }
+            if (wrong == kEveryLayer) first = 0, end = kMostLayers;
+            std::uint32_t texel = 0, stencil = c.htile && !c.tile_stencil_off ? c.om_stencil : c.stencil;
+            bool sets = !c.depth || c.htile || (c.flags & 1), sets_stencil = c.depth && ((c.htile && !c.tile_stencil_off) || (c.flags & 2));
+            if (c.depth) {
+                std::memcpy(&texel, c.htile ? &c.om_depth : &c.depth_value, 4);
+                if (wrong == kBothPlanes) sets = sets_stencil = true;
+            } else {
+                for (int k = 0; k < 4; ++k) texel |= static_cast<std::uint32_t>(std::lround(c.rgba[k] * 255.0f)) << (8 * k);
+            }
+            for (std::uint32_t layer = first; layer < end; ++layer) {
+                for (std::uint32_t y = y0; y < y1; ++y) {
+                    for (std::uint32_t x = x0; x < x1; ++x) {
+                        const std::size_t at = static_cast<std::size_t>(layer) * kTexels + y * kSide + x;
+                        if (sets) p.texel[at] = texel, p.reached[at] |= 1;
+                        if (sets_stencil) p.stencil[at] = static_cast<std::uint8_t>(stencil), p.reached[at] |= 2;
+                    }
+                }
+            }
+        }
+    };
+    // Every layer of an image: its texels, then its stencil's bytes. Clears still owed to it are made first.
+    const auto read_back = [&](RtImage& r, Picture& p) {
+        const std::uint32_t layers = std::min(r.layers, kMostLayers);
+        const bool has_stencil = r.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+        DevBuffer staging;
+        if (!create_dev_buffer(staging, kTexels * 5 * kMostLayers, true)) return false;
+        if (r.view_clear) view_clear_apply_locked(r, kVcwReadback);
+        begin_recording_locked();
+        render_end_pass_locked();
+        rt_set_layout_locked(r, VK_IMAGE_LAYOUT_GENERAL);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {static_cast<VkImageAspectFlags>(r.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 0, layers};
+        region.imageExtent = {kSide, kSide, 1};
+        vkCmdCopyImageToBuffer(g_cmd(), r.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &region);
+        region.bufferOffset = kTexels * 4 * kMostLayers;
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (has_stencil) vkCmdCopyImageToBuffer(g_cmd(), r.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &region);
+        flush_locked();
+        const auto* bytes = static_cast<const std::uint8_t*>(staging.map);
+        std::memcpy(p.texel.data(), bytes, kTexels * 4 * layers);
+        if (has_stencil) std::memcpy(p.stencil.data(), bytes + region.bufferOffset, kTexels * layers);
+        vkDestroyBuffer(g.device, staging.buffer, nullptr);
+        vkFreeMemory(g.device, staging.memory, nullptr);
+        return true;
+    };
+    // The texels and stencil bytes of `image` that are not `want`'s, of those `reached`; `held` those that are.
+    const auto differing = [&](const Picture& image, const Picture& want, const std::vector<std::uint8_t>& reached, bool depth, bool stencil,
+                               std::uint32_t layers, std::uint64_t* held) {
+        std::uint64_t n = 0;
+        for (std::size_t at = 0; at < static_cast<std::size_t>(layers) * kTexels; ++at) {
+            if (reached[at] & 1) {
+                bool same = image.texel[at] == want.texel[at];
+                for (int k = 0; !depth && !same && k < 4; ++k) {  // (a clear's rounding may differ by one)
+                    if (std::abs(static_cast<int>((image.texel[at] >> (8 * k)) & 0xff) - static_cast<int>((want.texel[at] >> (8 * k)) & 0xff)) > 1) break;
+                    same = k == 3;
+                }
+                ++(same ? *held : n);
+            }
+            if (stencil && (reached[at] & 2)) ++(image.stencil[at] == want.stencil[at] ? *held : n);
+        }
+        return n;
+    };
+    const auto drop = [&] {
+        if (auto it = g_rts.find(kBase); it != g_rts.end()) {
+            cache_rw::Write rts_cw(cache_rw::kTargets);
+            destroy_rt_image(it->second);
+            rt_unlink_locked(it);
+        }
+        if (g_pending_clears.erase(kBase)) ++g_pending_gen;
+        ++g_rt_gen;
+        bump_view_epoch();
+    };
+    const auto as_a_draw = [&](bool depth, bool stencil, std::uint32_t layers, std::uint32_t gen) {
+        const VkFormat f = depth ? db_format(3, stencil ? 1 : 0) : VK_FORMAT_R8G8B8A8_UNORM;
+        return target_image(depth ? 8 : 0, kBase, f, kSide, kSide, 0, 0, depth, layers, kBytes, (kSide << 16) | kSide, gen);
+    };
+    Picture want, wrong, image;
+    std::uint64_t held = 0, bad = 0, clears_run = 0, lost = 0, told[kWrongs] = {}, uses[3] = {}, at_once = 0, owed = 0, unused = 0;
+    int logs = 0;
+    drop();
+    for (std::uint32_t round = 0; round < kRounds; ++round) {
+        const bool depth = lot(3) != 0, stencil = depth && lot(4) != 0, many = depth && lot(10) == 0;
+        const std::uint32_t layers = lot(2) ? 1 : 1 + lot(kMostLayers);
+        const int use = static_cast<int>(lot(3));                         // a draw, a texture, a copy
+        const std::uint32_t gen = use == 1 ? 0 : 0x7fff0000u + round;     // (the T# below names no resource)
+        std::vector<GpuClearView> clears(many ? 70 + lot(40) : 1 + lot(10));
+        std::uint32_t named = 1;  // layers
+        for (GpuClearView& c : clears) {
+            const std::uint32_t last = lot(layers), first = lot(last + 1);
+            named = std::max(named, last + 1);
+            c = view_token(depth, stencil, first, last, gen);
+            for (float& v : c.rgba) v = static_cast<float>(lot(256)) / 255.0f;
+            c.flags = 1 + lot(3);
+            c.depth_value = static_cast<float>(lot(1025)) / 1024.0f;
+            c.om_depth = static_cast<float>(lot(1025)) / 1024.0f;
+            c.stencil = lot(256);
+            c.om_stencil = lot(256);
+            if (depth && (many || lot(3) == 0)) {
+                for (int k = 0; k < 2; ++k) c.rect[k] = static_cast<std::uint16_t>(lot(kSide));
+                for (int k = 2; k < 4; ++k) c.rect[k] = static_cast<std::uint16_t>(1 + lot(many ? std::min(4u, kSide - c.rect[k - 2]) : kSide - c.rect[k - 2]));
+            } else if (depth && lot(4) == 0) {
+                c.htile = true;
+                c.tile_stencil_off = lot(2) != 0;
+            }
+            clear_view_locked(c, true, nullptr);
+        }
+        clears_run += clears.size();
+        at_once += find_render_target(kBase) != nullptr;
+        const bool kept = g_kept.any(kBase) || find_render_target(kBase);
+        if (use == 0) {
+            const RtImage* r = as_a_draw(depth, stencil, layers, gen);
+            owed += r && r->view_clear;
+        } else if (use == 1) {
+            const std::uint32_t t[8] = {static_cast<std::uint32_t>(kBase >> 8), static_cast<std::uint32_t>(kBase >> 40) | (depth ? 4u << 20 | 7u << 26 : 10u << 20),
+                                        (kSide - 1) | ((kSide - 1) << 14), 0xfacu | (9u << 28), (kSide - 1) << 13, 0, 0, 0};
+            bool dims_ok = false, arrayed = false;
+            std::uint32_t dim = 0;
+            // (only where there is an image to be had: what is no target is read from memory, and there is none here)
+            if (kept) lost += texture_view(t, false, dims_ok, dim, arrayed) == VK_NULL_HANDLE;
+        } else {
+            kept_clears_before_copy_locked(kBase + (1u << 24), kBase, kBytes, 0, gen);
+        }
+        ++uses[use];
+        RtImage* r = find_render_target(kBase);
+        paint(want, clears, kRight);
+        if (!r && std::none_of(want.reached.begin(), want.reached.end(), [&](std::uint8_t v) { return (v & (stencil || !depth ? 3 : 1)) != 0; })) {
+            ++unused;  // of a plane the format does not have, all of them
+            continue;
+        }
+        if (!r || g_kept.count(kBase, gen) || r->layers < named || (use && (!r->initialised || r->view_clear)) || !read_back(*r, image)) {
+            ++lost;
+            if (logs++ < 6) {
+                host_log("kept clears test: round %u: %zu clears of a %s view (%u layers), then use %d: %s", round, clears.size(),
+                         depth ? "depth" : "colour", layers, use, !r ? "no image" : "an image with clears left or layers short");
+            }
+            drop();
+            g_kept.drop(kBase, 1, gen);
+            continue;
+        }
+        const std::uint64_t n = differing(image, want, want.reached, depth, stencil, r->layers, &held);
+        bad += n;
+        if (n && logs++ < 6) {
+            host_log("kept clears test: round %u: %zu clears of a %s view (%u layers), then use %d: %llu texels wrong", round, clears.size(),
+                     depth ? "depth" : "colour", layers, use, static_cast<unsigned long long>(n));
+        }
+        std::uint64_t other = 0;
+        for (int w = kRight + 1; w < kWrongs; ++w) {
+            paint(wrong, clears, w);
+            told[w] += differing(image, wrong, want.reached, depth, stencil, r->layers, &other) != 0;
+        }
+        drop();
+    }
+    const bool sees = std::all_of(told + 1, told + kWrongs, [](std::uint64_t n) { return n >= 10; });
+    host_log("kept clears test: %u rounds, %llu clears, first used by a draw %llu times (the clear still owed at %llu), a texture %llu, a copy %llu, "
+             "%llu with an image before (more clears than are kept), %llu with nothing to clear: %llu texels as painted, %llu not, %llu images "
+             "missing; painted wrong it is told apart in %llu rounds (the other order), %llu (wider rectangles), %llu (both planes), %llu (every "
+             "layer), %llu (without the last) - %s",
+             kRounds, static_cast<unsigned long long>(clears_run), static_cast<unsigned long long>(uses[0]), static_cast<unsigned long long>(owed),
+             static_cast<unsigned long long>(uses[1]), static_cast<unsigned long long>(uses[2]), static_cast<unsigned long long>(at_once),
+             static_cast<unsigned long long>(unused), static_cast<unsigned long long>(held), static_cast<unsigned long long>(bad),
+             static_cast<unsigned long long>(lost), static_cast<unsigned long long>(told[kOtherOrder]), static_cast<unsigned long long>(told[kWiderRects]),
+             static_cast<unsigned long long>(told[kBothPlanes]), static_cast<unsigned long long>(told[kEveryLayer]),
+             static_cast<unsigned long long>(told[kWithoutLast]), !bad && !lost && sees && at_once && owed && held > 1000000 ? "PASS" : "FAIL");
+
+    // One clear to red, then what is not a first use of its resource. `red`, `blue`: the texels of the image a draw then finds.
+    constexpr std::uint32_t kGen = 0x7ffe0001u, kOther = 0x7ffe0002u;
+    const auto red_kept = [&](std::uint32_t gen) {
+        GpuClearView c = view_token(false, false, 0, 0, gen);
+        c.rgba[0] = c.rgba[3] = 1.0f;
+        clear_view_locked(c, true, nullptr);
+        return g_kept.count(kBase, gen) == 1 && !find_render_target(kBase);
+    };
+    std::uint64_t red = 0, blue = 0;
+    const auto drawn = [&](std::uint32_t gen) {
+        red = blue = 0;
+        RtImage* r = as_a_draw(false, false, 1, gen);
+        if (!r || !read_back(*r, image)) return false;
+        for (std::size_t at = 0; at < kTexels; ++at) {
+            red += image.texel[at] == 0xff0000ffu;
+            blue += image.texel[at] == 0xffff0000u;
+        }
+        return true;
+    };
+    const auto told_as = [&](const char* what, bool pass) {
+        host_log("kept clears test: %s: %llu of %u texels red, %llu blue - %s", what, static_cast<unsigned long long>(red), kTexels,
+                 static_cast<unsigned long long>(blue), pass ? "PASS" : "FAIL");
+        for (const std::uint32_t gen : {0u, kGen, kOther}) g_kept.drop(kBase, 1, gen);  // (none left where it passed)
+        drop();
+    };
+    GpuClearView none = view_token(true, false, 0, 0, kGen);
+    none.flags = 2;
+    clear_view_locked(none, true, nullptr);
+    bool ok = !g_kept.any(kBase) && !find_render_target(kBase);
+    red = blue = 0;
+    told_as("the stencil of a view without one: nothing to keep", ok);
+    ok = red_kept(kGen) && drawn(kOther) && !red && g_kept.count(kBase, kGen) == 1;
+    render_retire_generation_locked(kBase, kBytes, kGen, 0, false);
+    told_as("another resource's first draw does not take it, and it goes with its own", ok && !g_kept.any(kBase) && find_render_target(kBase));
+    ok = red_kept(kGen);
+    kept_clears_before_copy_locked(kBase, kBase + (1u << 24), kBytes, kGen, 0);
+    ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && drawn(kGen);
+    told_as("a copy over the whole of it leaves none", ok && !red);
+    ok = red_kept(kGen);
+    kept_clears_before_copy_locked(kBase, kBase + (1u << 24), kBytes / 2, kGen, 0);
+    ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && drawn(kGen);
+    told_as("a copy over half of it: by address, for the next target", ok && red == kTexels);
+    ok = red_kept(kGen);
+    const float to_blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    render_handle_fill_locked(kBase, kBytes, to_blue, 0, 0);
+    ok = ok && !g_kept.any(kBase) && drawn(kGen);
+    told_as("a fill by address after it covers it", ok && blue == kTexels);
+    ok = red_kept(0);
+    kept_clears_written_locked(kBase, kKeptStore);
+    ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && drawn(0);
+    told_as("a shader's store: by address, for the next target", ok && red == kTexels);
+}
+}  // namespace
+
 // BBHOST_RT_REFILL_TEST=1 (video.cpp, once): the blood layers' lost clear on
 // the real device, at an address no guest resource uses. A 128x128 sRGB
 // target takes a fill of a 256x256 RGBA8 target's bytes, then a 256x256 UNORM
@@ -36436,6 +36918,7 @@ void host_gpu_refill_selftest() {
         ++g_rt_gen;
         bump_view_epoch();
     }
+    kept_clears_selftest_locked();
 }
 
 // BBHOST_DUMP_ALL=1 also writes every colour target as build/rt-<base>.ppm.

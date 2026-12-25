@@ -1812,6 +1812,10 @@ if(UNIX)
   add_executable(fill_pending_test tests/fill_pending_test.cpp)
   target_include_directories(fill_pending_test PRIVATE src)
   add_test(NAME fill_pending_test COMMAND fill_pending_test)
+  # The clears kept for a target that has no image yet, against a picture each is painted on (tests/kept_clears_test.cpp).
+  add_executable(kept_clears_test tests/kept_clears_test.cpp)
+  target_include_directories(kept_clears_test PRIVATE src)
+  add_test(NAME kept_clears_test COMMAND kept_clears_test)
   # The CPU's detile of the tiled textures against the per-element reference (tests/detile_test.cpp).
   add_executable(detile_test tests/detile_test.cpp)
   target_include_directories(detile_test PRIVATE src)

@@ -3647,6 +3647,15 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         }
         return render_target_view(*rt, w, rt->layers > 1 ? base_array : 0, 1, false);  // one slice (BASE_ARRAY)
     };
+    // Clears its resource had before any image of it was made (host/kept_clears.h): sampled, it is the target they make;
+    // a shader's stores go to the texture's own image, which such clears reach by address. (Not for a texture made ahead
+    // of the stream: it has data of its own.)
+    if (storage) {
+        kept_clears_written_locked(base, kKeptStore);
+    } else if (!t_force_async) {
+        kept_clears_make_locked(base, static_cast<std::uint32_t>(expect_gen), kKeptTexture);
+        if (vbase && vbase != base) kept_clears_make_locked(vbase, 0, kKeptTexture);
+    }
     if (VkImageView v = alias_rt(base)) return v;
     if (vbase && vbase != base) {
         if (VkImageView v = alias_rt(vbase)) return v;
@@ -5410,6 +5419,7 @@ std::atomic<std::uint64_t> g_region_uploads{0}, g_region_bytes{0}, g_region_crea
 bool textures_upload_region_locked(std::uint64_t base, const std::uint32_t* tsharp, std::uint64_t gen, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
                                    std::uint32_t y, std::uint32_t w, std::uint32_t h, const void* data, std::size_t bytes, std::uint32_t row_bytes) {
     const ResolveKind resolve_kind("upload token");
+    kept_clears_written_locked(base, kKeptUpload);  // the rows go to the texture's own image (host/kept_clears.h)
     // Rows into a texture a file replaces are the game's texture's, in its format and size: the game's texture is
     // made again and takes them (and the file is left out from now on), as a copy into it does.
     if (texture_mods::on()) unreplace_locked(base, "an update writes that texture");
@@ -5548,6 +5558,7 @@ struct CopySide {
 std::atomic<std::uint64_t> g_copy_side_by[5] = {};
 bool copy_side_locked(const std::uint32_t* w, CopySide& out, std::uint64_t gen = 0) {
     const std::uint64_t base = tsharp_base(w);
+    kept_clears_make_locked(base, static_cast<std::uint32_t>(gen), kKeptCopy);  // clears it had before any image (host/kept_clears.h)
     RtImage* rt = find_render_target(base);
     if (rt && rt->initialised && gen && copy_by_resource_on() && static_cast<std::uint32_t>(rt->gx_gen) != static_cast<std::uint32_t>(gen)) {
         if (target_taken_by(*rt, base, gen) > 0) {

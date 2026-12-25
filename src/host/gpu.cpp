@@ -12518,6 +12518,7 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
                      static_cast<unsigned long long>(dst), bytes, stride, find_render_target(src) ? " (render target)" : "");
         }
         hle_gnm_warn_if_command_buffer("copy dispatch", dst, bytes);
+        kept_clears_before_copy_locked(dst, src, bytes, 0, 0);
         const bool as_image = render_copy_target_locked(src, dst, bytes, "copy dispatch");
         const int on_surfaces = mark_surfaces_dirty_locked(dst, bytes, !as_image, "copy dispatch");  // an image copy writes no memory
         if (as_image) {
@@ -15144,6 +15145,7 @@ bool host_gpu_copy_guest(std::uint64_t dst, std::uint64_t src, std::size_t bytes
     if (!g.ok) return false;
     if (!bytes) return true;
     if (dst < src + bytes && src < dst + bytes) return false;
+    kept_clears_before_copy_locked(dst, src, bytes, static_cast<std::uint32_t>(dst_gen), static_cast<std::uint32_t>(src_gen));
     // BBHOST_GXVK_HOMES=compare (stage 4b.3c): a home this copy writes takes its bytes too (=1 finds the home by
     // locate below, and the copy lands there on the GPU).
     if (gxvk_homes::compare_on() && hle_kernel_va_mapped(src, bytes)) {

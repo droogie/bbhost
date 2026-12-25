@@ -69,7 +69,12 @@ not written at all (`BBHOST_CP_DEAD_PACKETS`). The constant engine's wait is:
 the game writes a NOP over it when a draw leaves the engine unused, so a
 writer whose packet its caller rewinds over or edits cannot write nothing. Clears and copies come as tokens from GX's own
 calls: a clear names its view, and is made as the next pass's load op, or as a
-transfer clear when something reads the image first. YEBIS's clears of its
+transfer clear when something reads the image first. A resource that has no
+image yet - nothing has drawn into it or read it - keeps its clears, and its
+first use makes the image by them; what is cleared and never used, as most of
+YEBIS's targets are, gets none, and its clears go with it
+(`BBHOST_KEPT_CLEARS=0`: such a clear goes by address, to whatever is made at
+that memory next). YEBIS's clears of its
 targets come the same way, the target's words and the colour in the token
 itself; the game fills those targets with a compute shader
 (it still runs where a token finds no room), whose stores went to a texture over the
@@ -622,8 +627,9 @@ ahead; the exit report counts those waits at loading screens and in play,
 with the longest of each, and the log names the first few. A write on the
 texture's pages alone - a neighbour's - is not waited for. A texture made without data is not uploaded from the memory under it,
 which holds nothing of its own - often an older target's pixels: its image is
-cleared to zero, takes the colour of the fill its resource was cleared with
-before it had an image, or takes a target drawn there at its size and format
+cleared to zero, takes the colour of a fill by address made there before it had
+an image (GX's own clears come as tokens and make it a target, above), or takes
+a target drawn there at its size and format
 (`BBHOST_TEX_NODATA=upload` reads the memory as before, `census` counts what
 not reading it would change). A copy of a texture whose fill is still owed so -
 none of it in its memory - clears its destination the same way instead, where
