@@ -34,8 +34,10 @@ inline constexpr std::size_t CHR_INS_ALWAYS_ENABLE_BACKREAD_FOR_EVENT_OFFSET = 0
 inline constexpr std::size_t CHR_INS_CHR_SYNC_OFFSET = 0x60;
 inline constexpr std::size_t CHR_INS_CHR_TYPE_OFFSET = 0x78;
 inline constexpr std::size_t CHR_INS_TEAM_TYPE_OFFSET = 0x88;
+inline constexpr std::size_t CHR_INS_UPDATE_STEP_OFFSET = 0xe0;
 // Native character update scheduling interval, not ChrSync packet cadence.
 inline constexpr std::size_t CHR_INS_UPDATE_INTERVAL_OFFSET = 0xe4;
+inline constexpr std::size_t CHR_INS_CLOTH_STATE_OFFSET = 0x160;
 inline constexpr std::size_t CHR_INS_EVENT_DRAW_FLAGS_OFFSET = 0x1e1;
 // ChrIns+0x1e2 bit 7, relative to the event_draw_flags byte array.
 // WorldChrMan_RemoveChrDelayed sets it after detachment and before enqueue; not
@@ -123,7 +125,10 @@ struct ChrCtrlMapCollisionBindingControl {
 
 // Prefix of the character control/collision object at ChrIns+0x58.
 struct ChrCtrl {
-    Unknown<0x38> _unk000;
+    Unknown<0x08> _unk000;
+    // The character it moves.
+    ChrIns* owner;
+    Unknown<0x28> _unk010;
     // Controller state consumed by RVA 0x18e5ef0 while choosing the live versus
     // cached map-collision binding route.
     ChrCtrlMapCollisionBindingControl* map_collision_binding_control;
@@ -175,14 +180,22 @@ struct ChrIns {
     Unknown<0x0c> _unk7c;
     // Combat relationship used by targeting and damage rules.
     std::uint32_t team_type;
-    Unknown<0x58> _unk8c;
+    Unknown<0x54> _unk8c;
+    // Seconds this frame lasts for this character: the step its first update
+    // phase (virtual +0xc8) was handed, after the hit-stop module has slowed,
+    // held or quickened it. The rest of its update runs by it.
+    float update_step;
     // Used by WorldChrMan_BuildCharacterUpdateLists (RVA 0x19173b0). Zero
     // selects every pass; positive n selects when this actor's ChrSet slot
     // index % n equals WorldChrMan.update_counter % n, with delta * n. Negative
     // excludes the full-update path. Other gates still apply; unselected actors
     // receive reduced callbacks.
     std::int32_t update_interval;
-    Unknown<0xf9> _unk0e8;
+    Unknown<0x78> _unk0e8;
+    // How its cloth is simulated this frame, set by RVA 0x18ccc50: 0 and 1
+    // move, -1 to -3 rest. See SprjCloth.
+    std::int32_t cloth_state;
+    Unknown<0x7d> _unk164;
     std::uint8_t event_draw_flags[5];
     Unknown<0x06> _unk1e6;
     // Priority override written by EMEVD SetNetworkUpdateAuthority. Feeds
@@ -332,7 +345,9 @@ BB_OFFSET(ChrIns, chr_ctrl, CHR_INS_CHR_CTRL_OFFSET);
 BB_OFFSET(ChrIns, chr_sync, CHR_INS_CHR_SYNC_OFFSET);
 BB_OFFSET(ChrIns, chr_type, CHR_INS_CHR_TYPE_OFFSET);
 BB_OFFSET(ChrIns, team_type, CHR_INS_TEAM_TYPE_OFFSET);
+BB_OFFSET(ChrIns, update_step, CHR_INS_UPDATE_STEP_OFFSET);
 BB_OFFSET(ChrIns, update_interval, CHR_INS_UPDATE_INTERVAL_OFFSET);
+BB_OFFSET(ChrIns, cloth_state, CHR_INS_CLOTH_STATE_OFFSET);
 BB_OFFSET(ChrIns, event_draw_flags, CHR_INS_EVENT_DRAW_FLAGS_OFFSET);
 BB_OFFSET(ChrIns, network_update_authority, CHR_INS_NETWORK_UPDATE_AUTHORITY_OFFSET);
 BB_OFFSET(ChrIns, map_collision_entry, CHR_INS_MAP_COLLISION_ENTRY_OFFSET);
@@ -341,6 +356,7 @@ BB_OFFSET(ChrIns, map_collision_transition_state, CHR_INS_MAP_COLLISION_TRANSITI
 BB_OFFSET(ChrIns, cached_map_collision_entry, CHR_INS_CACHED_MAP_COLLISION_ENTRY_OFFSET);
 BB_OFFSET(ChrIns, network_authority_score, CHR_INS_NETWORK_AUTHORITY_SCORE_OFFSET);
 BB_OFFSET(ChrIns, chr_module, CHR_INS_MODULE_PTR_OFFSET);
+BB_OFFSET(ChrCtrl, owner, 0x08);
 BB_OFFSET(ChrCtrl, map_collision_binding_control, CHR_CTRL_MAP_COLLISION_BINDING_CONTROL_OFFSET);
 BB_OFFSET(ChrCtrl, enable_logic, CHR_CTRL_ENABLE_LOGIC_OFFSET);
 BB_OFFSET(ChrCtrl, disable_move, CHR_CTRL_DISABLE_MOVE_OFFSET);

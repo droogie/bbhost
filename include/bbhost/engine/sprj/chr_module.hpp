@@ -86,6 +86,9 @@ inline constexpr std::size_t CHR_DATA_MODULE_UNCONFIRMED_HP_LIKE_12C_OFFSET = 0x
 inline constexpr std::size_t CHR_DATA_MODULE_NAME_OFFSET = 0x158;
 inline constexpr std::size_t CHR_DATA_MODULE_NAME_SIZE = 0x20;
 inline constexpr std::size_t CHR_DATA_MODULE_FLAGS_OFFSET = 0x200;
+// Set: WorldChrMan leaves the character out of the full update (its lists,
+// RVA 0x19173b0, and the choice of update intervals before them).
+inline constexpr std::uint16_t CHR_DATA_MODULE_NOT_UPDATED_BIT = 0x0400;
 inline constexpr std::size_t CHR_DATA_MODULE_MAP_CONTEXT_PREFIX_SIZE = 0x344;
 inline constexpr std::size_t CHR_DATA_MODULE_MAP_CONTEXT_INDEX_BASE_OFFSET = 0x29c;
 inline constexpr std::size_t CHR_DATA_MODULE_MAP_CONTEXT_BLOCK_ID_OFFSET = 0x340;
@@ -468,7 +471,13 @@ struct alignas(16) SprjChrPhysicsModule {
     // Second contact record; how it differs from the first is not established.
     CSHitFloorInfo secondary_floor_info;
     CSSlopeCtrl slope_ctrl;
-    std::uint8_t _unk1d0[0x200];
+    std::uint8_t _unk1d0[0x10];
+    // Where the character stands: x, y, z.
+    float position[4];
+    std::uint8_t _unk1f0[0x190];
+    // Bit 0: see WorldChrMan::standing_ground_check.
+    std::uint8_t standing_flags;
+    std::uint8_t _unk381[0x4f];
 
     static constexpr const RuntimeClassSymbol& RUNTIME_CLASS = SPRJ_CHR_PHYSICS_MODULE_RUNTIME_CLASS;
 };
@@ -791,6 +800,8 @@ BB_OFFSET(SprjChrPhysicsModule, slope_ctrl, 0x190);
 static_assert(offsetof(SprjChrPhysicsModule, slope_ctrl) + offsetof(CSSlopeCtrl, floor_info) == 0x1b0,
               "SprjChrPhysicsModule::slope_ctrl.floor_info");
 BB_OFFSET(SprjChrPhysicsModule, _unk1d0, 0x1d0);
+BB_OFFSET(SprjChrPhysicsModule, position, 0x1e0);
+BB_OFFSET(SprjChrPhysicsModule, standing_flags, 0x380);
 
 BB_SIZE(SprjChrModuleBase, CHR_MODULE_BASE_SIZE);
 BB_SIZE(ChrDataModule, CHR_DATA_MODULE_PREFIX_SIZE);

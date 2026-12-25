@@ -752,6 +752,7 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/sync/job_group.cpp
   src/decomp/tasks/runner.cpp
   src/decomp/physics/ragdoll_drive.cpp
+  src/decomp/chr/chr_frame.cpp
   src/decomp/chr/replay_manipulator.cpp
   src/decomp/chr/chr_sync.cpp
   src/decomp/input/pad_vibration.cpp
@@ -1713,6 +1714,7 @@ if(UNIX)
   bbhost_decomp_test(gnmx_cue_ccb SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(yebis_clear SOURCES src/host/host_lists.cpp src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(physics_ragdoll_drive SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
+  bbhost_decomp_test(chr_frame)
   bbhost_decomp_test(chr_replay_manipulator)
   bbhost_decomp_test(chr_sync)
   bbhost_decomp_test(pad_vibration)
