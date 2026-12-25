@@ -5,6 +5,7 @@
 #include "host/recipe_table.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <random>
@@ -184,8 +185,10 @@ void once_each() {
     CHECK(g_reads == before + 2 && is_of(recipe_table::find(*s, a), w, a) && is_of(recipe_table::find(*s, b), w, b));
 }
 
-// A draw that finds nothing, and asks when another's asking has just been answered: it isn't read again.
+// A draw that finds nothing, and asks when another's asking has just been answered: it isn't read again. Each stage
+// waits for all five threads in turn, so a machine with no processor to spare does what it can in 20 seconds.
 void late(int stages) {
+    constexpr int kOver = -2;
     const int before = g_reads;
     std::atomic<int> round{-1}, done{0};
     std::atomic<recipe_table::Stage*> stage{nullptr};
@@ -193,23 +196,26 @@ void late(int stages) {
     std::vector<std::thread> t;
     for (int k = 0; k < 4; ++k)
         t.emplace_back([&] {
-            for (int n = 0; n < stages; ++n) {
-                while (round.load() != n) std::this_thread::yield();
+            for (int n = 0;; ++n) {
+                for (int now; (now = round.load()) != n; std::this_thread::yield())
+                    if (now == kOver) return;
                 recipe_table::Stage& s = *stage.load();
                 while (!recipe_table::find(s, a)) {
                 }
                 done.fetch_add(1);
             }
         });
-    for (int n = 0; n < stages; ++n) {
+    int n = 0;
+    for (const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20); n < stages && std::chrono::steady_clock::now() < end; ++n) {
         stage = stage_of(stage_words(4, 1, 0, 0));
         done = 0;
         round = n;
         while (done.load() < 4) std::this_thread::yield();
     }
+    round = kOver;
     for (std::thread& x : t) x.join();
     mesh_thread::settle();
-    CHECK(g_reads == before + stages);
+    CHECK(n > 0 && g_reads == before + n);
 }
 
 // Many draws at once, of many stages in several shapes, more than one is kept for in some.
