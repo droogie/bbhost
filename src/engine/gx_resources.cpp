@@ -44,6 +44,8 @@
 #include "decomp/gx/upload_heap.h"
 #include "engine/addr.h"
 #include "engine/graphics_patch.h"
+#include "engine/live_table.h"
+#include "engine/loading.h"
 #include "engine/texture_origin.h"
 #include "guest_abi.h"
 #include "hle/hle.h"
@@ -399,81 +401,70 @@ std::atomic<std::uint64_t> g_peak_live{0};
 std::atomic<std::uint64_t> g_overlapped[5][5] = {};
 std::atomic<int> g_overlap_logged{0};
 
-// Object -> id for shader and input-layout objects. Written at
-// creation (rare: area loads) under g_obj_mu, read at every draw on the GX
-// threads without a lock: a slot's id is stored before its object, and a
-// re-created object's new id before the creator returns - before the game
-// can hand the object to a draw.
-constexpr std::uint32_t kObjSlots = 1u << 17, kObjProbes = 64;
-struct ObjSlot {
-    std::atomic<std::uint64_t> object{0};
-    std::atomic<std::uint32_t> id{0};
-    std::atomic<std::uint32_t> extent{0};  // views: gx_view_extent
-    std::atomic<std::uint64_t> words{0};   // shader-resource views and samplers: their T#/S# hashed at creation
-    std::atomic<std::uint64_t> gen{0};     // views: their resource's generation (gx_view_gen)
+// The generations (GxResourceInfo::gen) that count as alive: a resource's from
+// its making to 64 frames past its end - the command processor asks for a
+// draw's views by id, after the game's thread recorded it. Written under g_mu.
+Lifetimes g_gens{64};
+// GX's shaders, input layouts, views and samplers by their address: an id each,
+// a view's extent, words and generation. Written at creation (area loads,
+// streaming) under g_obj_mu, read at every draw on the GX threads without a
+// lock (engine/live_table.h); a re-created object's new id is there before
+// the creator returns - before the game can hand the object to a draw. A view
+// holds a reference on its resource, so one whose resource has ended has
+// ended too, and a sweep lets it go: an area's views leave with the area's
+// textures. (They all stayed once, in a table of 131,072 slots: some thirty
+// loading screens filled it, every look-up passed dozens of slots, and what
+// was made after had no id - its draws went by address.) Nothing tells of a
+// shader's end: those stay, some sixty a loading screen.
+struct ObjEntry {
+    std::uint32_t id = 0;
+    std::uint32_t extent = 0;  // views: gx_view_extent
+    std::uint64_t words = 0;   // shader-resource views and samplers: their T#/S# hashed at creation
+    std::uint64_t gen = 0;     // views: their resource's generation (gx_view_gen)
 };
-ObjSlot g_obj[kObjSlots];
-std::mutex g_obj_mu;
+constinit LiveTable<3> g_obj{1u << 18};
 // A view's resource generation by the view's id (gx_view_gen_by_id): what a
-// draw's records name a shader-resource view by. Direct-mapped, written at the
-// view's creation, read lock-free by the command processor.
-constexpr std::uint32_t kIdGenSlots = 1u << 17;
-struct IdGen {
-    std::atomic<std::uint32_t> id{0};
-    std::atomic<std::uint64_t> gen{0};
-};
-IdGen g_id_gen[kIdGenSlots];
+// draw's records name a shader-resource view by. Written at the view's
+// creation, read lock-free by the command processor.
+constinit LiveTable<1> g_id_gen{1u << 17};
+std::mutex g_obj_mu;  // both tables' writers; nothing else is taken with it held
 std::atomic<std::uint32_t> g_obj_next{1};
 // No counter on the lookup: six GX threads look up three objects a draw, and
 // a shared one would be a contended line; the renderer counts draws without ids.
-std::atomic<std::uint64_t> g_obj_created{0}, g_obj_recreated{0}, g_obj_full{0};
-std::uint32_t obj_slot(std::uint64_t object) {
-    return static_cast<std::uint32_t>(((object >> 3) * 0x9e3779b97f4a7c15ull) >> 47) & (kObjSlots - 1);
+std::atomic<std::uint64_t> g_obj_created{0}, g_obj_recreated{0};
+bool find_object(std::uint64_t object, ObjEntry* out) {
+    LiveTable<3>::Value v;
+    if (!g_obj.find(object, &v)) return false;
+    *out = {static_cast<std::uint32_t>(v[0]), static_cast<std::uint32_t>(v[0] >> 32), v[1], v[2]};
+    return true;
+}
+void set_id_gen_locked(std::uint32_t id, std::uint64_t gen) {
+    g_id_gen.put(id, {gen}, [](const LiveTable<1>::Value& v) { return g_gens.alive(v[0]); }, !loading_in_world());
+}
+// (Once the resource is registered: a sweep keeps what g_gens knows.)
+void set_id_gen(std::uint32_t id, std::uint64_t gen) {
+    std::lock_guard<std::mutex> lk(g_obj_mu);
+    set_id_gen_locked(id, gen);
 }
 void register_object(std::uint64_t object, std::uint32_t extent = 0, std::uint64_t words = 0, std::uint64_t gen = 0) {
     if (!object) return;
     const std::uint32_t id = g_obj_next.fetch_add(1, std::memory_order_relaxed);
     g_obj_created.fetch_add(1, std::memory_order_relaxed);
-    if (gen) {
-        IdGen& ig = g_id_gen[id & (kIdGenSlots - 1)];
-        ig.id.store(0, std::memory_order_relaxed);
-        ig.gen.store(gen, std::memory_order_relaxed);
-        ig.id.store(id, std::memory_order_release);
-    }
     std::lock_guard<std::mutex> lk(g_obj_mu);
-    const std::uint32_t h = obj_slot(object);
-    for (std::uint32_t probe = 0; probe < kObjProbes; ++probe) {
-        ObjSlot& s = g_obj[(h + probe) & (kObjSlots - 1)];
-        const std::uint64_t o = s.object.load(std::memory_order_relaxed);
-        if (o == object) {
-            g_obj_recreated.fetch_add(1, std::memory_order_relaxed);
-            s.extent.store(extent, std::memory_order_relaxed);
-            s.words.store(words, std::memory_order_relaxed);
-            s.gen.store(gen, std::memory_order_relaxed);
-            s.id.store(id, std::memory_order_release);
-            return;
-        }
-        if (!o) {
-            s.id.store(id, std::memory_order_relaxed);
-            s.extent.store(extent, std::memory_order_relaxed);
-            s.words.store(words, std::memory_order_relaxed);
-            s.gen.store(gen, std::memory_order_relaxed);
-            s.object.store(object, std::memory_order_release);
-            return;
-        }
-    }
-    g_obj_full.fetch_add(1, std::memory_order_relaxed);  // its draws find no id and take the address path
+    if (gen) set_id_gen_locked(id, gen);
+    const bool again = g_obj.put(object, {id | static_cast<std::uint64_t>(extent) << 32, words, gen},
+                                 [](const LiveTable<3>::Value& v) { return !v[2] || g_gens.alive(v[2]); }, !loading_in_world());
+    if (again) g_obj_recreated.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Stage 7 (host/mw_native.h): YEBIS's views by object, apart from GX's table
 // above. They come and go every frame - PPFX wraps the frame's colour and
 // depth anew each frame, a view of its own with each, and YEBIS's passes make
-// views over them - so in GX's table (never emptied: GX makes its views at
-// area loads) they filled it within minutes, and GX's own objects made after
-// went without ids. Here a view's slot is its address's, direct-mapped: the
-// newest view at a slot replaces the one before (a view found nowhere takes
-// the address path), and a lookup checks the slot still holds it after
-// reading it.
+// views over them - GX makes its views at area loads, and for these its table
+// would be swept every few minutes, in play. Here a view's slot is its
+// address's, direct-mapped: the newest view at a slot replaces the one before
+// (a view found nowhere takes the address path), and a lookup checks the slot
+// still holds it after reading it.
 //
 // A view's id is stable across those re-creations: the same kind of view of
 // the same resource (its generation) with the same T# (its words' hash) and
@@ -512,12 +503,7 @@ void register_yebis_view(std::uint32_t what, std::uint64_t view, std::uint32_t e
             id = g_obj_next.fetch_add(1, std::memory_order_relaxed);
             g_yebis_ids.emplace(key, id);
             g_yebis_ids_new.fetch_add(1, std::memory_order_relaxed);
-            if (gen) {
-                IdGen& ig = g_id_gen[id & (kIdGenSlots - 1)];
-                ig.id.store(0, std::memory_order_relaxed);
-                ig.gen.store(gen, std::memory_order_relaxed);
-                ig.id.store(id, std::memory_order_release);
-            }
+            if (gen) set_id_gen(id, gen);
         }
     }
     YebisViewSlot& s = g_yebis_view[yebis_view_slot(view)];
@@ -538,8 +524,6 @@ bool rd(std::uint64_t at, T* out) {
 }
 
 std::uint64_t bn(std::uint64_t host_va) { return host_va - g_slide + kPreferredGuestSlide; }
-
-bool old_holder_alive(std::uint64_t holder) { return g_by_holder.count(holder) != 0; }
 
 // `key` names the entry (the holder, or kMemoryKey | memory for a 1D
 // resource registered from its struct); `holder` is where the fields are
@@ -946,6 +930,7 @@ void register_entry(std::uint64_t key, Entry& e) {
         g_replaced_holder.fetch_add(1, std::memory_order_relaxed);
         if (auto m = g_by_memory.find(old->second.info.memory); m != g_by_memory.end() && m->second == key)
             run_lookups::erase_moved(g_by_memory, m, g_shape_gen);
+        g_gens.ended(old->second.info.gen, e.created_flip);
         run_lookups::erase_moved(g_by_holder, old, g_shape_gen);
     }
     if (e.info.memory && e.info.bytes) {
@@ -987,10 +972,14 @@ void register_entry(std::uint64_t key, Entry& e) {
                          static_cast<unsigned long long>(old != g_by_holder.end() ? old->second.created_flip : 0), static_cast<unsigned long long>(m->second));
             }
             if (const auto old = g_by_holder.find(m->second); old != g_by_holder.end() && old->second.info.type == 1) gxvk::buffer_replaced(m->second);
-            if (old_holder_alive(m->second)) run_lookups::erase_moved(g_by_holder, g_by_holder.find(m->second), g_shape_gen);
+            if (const auto old = g_by_holder.find(m->second); old != g_by_holder.end()) {
+                g_gens.ended(old->second.info.gen, e.created_flip);
+                run_lookups::erase_moved(g_by_holder, old, g_shape_gen);
+            }
         }
         run_lookups::set_moved(g_by_memory, e.info.memory, key, g_shape_gen);
     }
+    g_gens.born(e.info.gen, e.created_flip);
     run_lookups::emplace_moved(g_by_holder, key, e, g_shape_gen);
     const std::uint64_t live = g_by_memory.size();
     if (live > g_peak_live.load(std::memory_order_relaxed)) g_peak_live.store(live, std::memory_order_relaxed);
@@ -1123,6 +1112,7 @@ void unregister_holder(std::uint64_t holder) {
         }
         if (auto m = g_by_memory.find(it->second.info.memory); m != g_by_memory.end() && m->second == holder)
             run_lookups::erase_moved(g_by_memory, m, g_shape_gen);
+        g_gens.ended(it->second.info.gen, hle_video_flip_count());
         run_lookups::erase_moved(g_by_holder, it, g_shape_gen);
         g_last_copy.erase(holder);
     }
@@ -1759,13 +1749,10 @@ void register_scaleform_plane(std::uint64_t texture, unsigned plane, std::uint64
     if (tsharp) {
         e.info.view_words = gx_words_hash(reinterpret_cast<const std::uint8_t*>(tsharp));
         e.info.view_id = g_obj_next.fetch_add(1, std::memory_order_relaxed);
-        IdGen& ig = g_id_gen[e.info.view_id & (kIdGenSlots - 1)];
-        ig.id.store(0, std::memory_order_relaxed);
-        ig.gen.store(e.info.gen, std::memory_order_relaxed);
-        ig.id.store(e.info.view_id, std::memory_order_release);
     }
     g_sf_registered.fetch_add(1, std::memory_order_relaxed);
     register_entry(e.holder, e);
+    if (e.info.view_id) set_id_gen(e.info.view_id, e.info.gen);
 }
 
 // A Scaleform texture made its hardware planes: each one's memory and size.
@@ -2513,51 +2500,25 @@ void gx_objects_watch_creator(std::uint64_t* frame) {
 }
 
 std::uint32_t gx_view_extent(std::uint64_t view) {
-    if (!view) return 0;
-    const std::uint32_t h = obj_slot(view);
-    for (std::uint32_t probe = 0; probe < kObjProbes; ++probe) {
-        const ObjSlot& s = g_obj[(h + probe) & (kObjSlots - 1)];
-        const std::uint64_t o = s.object.load(std::memory_order_acquire);
-        if (o == view) return s.extent.load(std::memory_order_relaxed);
-        if (!o) break;
-    }
-    return 0;
+    ObjEntry e;
+    return find_object(view, &e) ? e.extent : 0;
 }
 
 std::uint32_t gx_view_extent_gen(std::uint64_t view, std::uint64_t* gen) {
-    *gen = 0;
-    if (!view) return 0;
-    const std::uint32_t h = obj_slot(view);
-    for (std::uint32_t probe = 0; probe < kObjProbes; ++probe) {
-        const ObjSlot& s = g_obj[(h + probe) & (kObjSlots - 1)];
-        const std::uint64_t o = s.object.load(std::memory_order_acquire);
-        if (o == view) {
-            *gen = s.gen.load(std::memory_order_relaxed);
-            return s.extent.load(std::memory_order_relaxed);
-        }
-        if (!o) break;
-    }
-    return 0;
+    ObjEntry e;
+    find_object(view, &e);
+    *gen = e.gen;
+    return e.extent;
 }
 
 std::uint64_t gx_view_gen_by_id(std::uint32_t id) {
-    if (!id) return 0;
-    const IdGen& ig = g_id_gen[id & (kIdGenSlots - 1)];
-    if (ig.id.load(std::memory_order_acquire) != id) return 0;
-    const std::uint64_t gen = ig.gen.load(std::memory_order_relaxed);
-    return ig.id.load(std::memory_order_acquire) == id ? gen : 0;
+    LiveTable<1>::Value gen;
+    return g_id_gen.find(id, &gen) ? gen[0] : 0;
 }
 
 std::uint64_t gx_view_gen(std::uint64_t view) {
-    if (!view) return 0;
-    const std::uint32_t h = obj_slot(view);
-    for (std::uint32_t probe = 0; probe < kObjProbes; ++probe) {
-        const ObjSlot& s = g_obj[(h + probe) & (kObjSlots - 1)];
-        const std::uint64_t o = s.object.load(std::memory_order_acquire);
-        if (o == view) return s.gen.load(std::memory_order_relaxed);
-        if (!o) break;
-    }
-    return 0;
+    ObjEntry e;
+    return find_object(view, &e) ? e.gen : 0;
 }
 
 std::uint64_t gx_words_hash(const std::uint8_t* w) {
@@ -2571,19 +2532,10 @@ std::uint64_t gx_words_hash(const std::uint8_t* w) {
 }
 
 std::uint32_t gx_object_lookup(std::uint64_t object, std::uint64_t* words) {
-    if (!object) return 0;
-    const std::uint32_t h = obj_slot(object);
-    for (std::uint32_t probe = 0; probe < kObjProbes; ++probe) {
-        const ObjSlot& s = g_obj[(h + probe) & (kObjSlots - 1)];
-        const std::uint64_t o = s.object.load(std::memory_order_acquire);
-        if (o == object) {
-            const std::uint32_t id = s.id.load(std::memory_order_acquire);
-            if (words) *words = s.words.load(std::memory_order_relaxed);
-            return id;
-        }
-        if (!o) break;
-    }
-    return 0;
+    ObjEntry e;
+    if (!find_object(object, &e)) return 0;
+    if (words) *words = e.words;
+    return e.id;
 }
 
 // (Called by a leaf too, decomp/yebis/clear.cpp: no lock, no thread-local, no stack protector.)
@@ -2602,15 +2554,8 @@ __attribute__((no_stack_protector)) bool gx_yebis_view(std::uint64_t view, std::
 }
 
 std::uint32_t gx_object_id(std::uint64_t object) {
-    if (!object) return 0;
-    const std::uint32_t h = obj_slot(object);
-    for (std::uint32_t probe = 0; probe < kObjProbes; ++probe) {
-        const ObjSlot& s = g_obj[(h + probe) & (kObjSlots - 1)];
-        const std::uint64_t o = s.object.load(std::memory_order_acquire);
-        if (o == object) return s.id.load(std::memory_order_acquire);
-        if (!o) break;
-    }
-    return 0;
+    ObjEntry e;
+    return find_object(object, &e) ? e.id : 0;
 }
 
 bool gx_resource_tsharp(std::uint64_t memory, std::uint32_t out[8]) {
@@ -2864,10 +2809,7 @@ std::uint32_t gx_scaleform_view_id_locked(std::uint64_t memory, std::uint64_t ha
             gv.words = hash;
             gv.gen = gen;
             gv.id = g_obj_next.fetch_add(1, std::memory_order_relaxed);
-            IdGen& ig = g_id_gen[gv.id & (kIdGenSlots - 1)];
-            ig.id.store(0, std::memory_order_relaxed);
-            ig.gen.store(gen, std::memory_order_relaxed);
-            ig.id.store(gv.id, std::memory_order_release);
+            set_id_gen(gv.id, gen);
             g_sfv_gx_made.fetch_add(1, std::memory_order_relaxed);
         }
         g_sfv_gx_id.fetch_add(1, std::memory_order_relaxed);
@@ -3340,9 +3282,12 @@ void gx_resources_report() {
                  static_cast<ull>(g_room_made.load()),
                  g_hold_written ? (g_heap_of ? "" : " (the heap lookup not found: off)") : " (BBHOST_GX_HOLD_WRITTEN=0)");
     }
-    host_log("gx-resources: shader and input-layout objects created %llu (%llu at an address an earlier one had), not registered (table "
-             "full) %llu",
-             static_cast<ull>(g_obj_created.load()), static_cast<ull>(g_obj_recreated.load()), static_cast<ull>(g_obj_full.load()));
+    host_log("gx-resources: objects made (shaders, input layouts, views, samplers) %llu, %llu of them at the address of one still known; "
+             "known now %u in a table of %u, swept %u times, %llu let go with their resources; views' generations by id: %u in %u, swept "
+             "%u times, %llu let go; %llu KiB in all",
+             static_cast<ull>(g_obj_created.load()), static_cast<ull>(g_obj_recreated.load()), g_obj.used(), g_obj.slots(), g_obj.sweeps(),
+             static_cast<ull>(g_obj.dropped()), g_id_gen.used(), g_id_gen.slots(), g_id_gen.sweeps(), static_cast<ull>(g_id_gen.dropped()),
+             static_cast<ull>((g_obj.bytes() + g_id_gen.bytes()) >> 10));
     host_log("gx-resources: views made: render target %llu (%llu of a 2D texture with its extent), depth-stencil %llu (%llu), shader "
              "resource %llu; samplers %llu",
              static_cast<ull>(g_views[0].load()), static_cast<ull>(g_views_extent[0].load()), static_cast<ull>(g_views[1].load()),

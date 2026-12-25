@@ -184,7 +184,7 @@ void gx_resources_report();
 // is the prologue hook's (r9 r8 rcx rdx rsi rdi, then the return address).
 void gx_objects_watch_creator(std::uint64_t* frame);
 // The id of the object at `object`; 0 for one the registry did not see
-// created (made before the hooks, or the table full).
+// created (made before the hooks).
 std::uint32_t gx_object_id(std::uint64_t object);
 // Render-target and depth-stencil views (0x25667a0 / 0x2566610,
 // (ctx, view** out, texture holder, D3D11-shaped description, ...)) are
@@ -199,7 +199,8 @@ std::uint32_t gx_view_extent(std::uint64_t view);
 // did not know its resource.
 std::uint64_t gx_view_gen(std::uint64_t view);
 // The same by the view's id (gx_object_id: what a draw's records carry), for
-// the command processor; 0 when not known.
+// the command processor; 0 when not known, or its resource ended a second ago
+// and more.
 std::uint64_t gx_view_gen_by_id(std::uint32_t id);
 // gx_view_extent and gx_view_gen in one lookup: a draw's targets take both.
 std::uint32_t gx_view_extent_gen(std::uint64_t view, std::uint64_t* gen);

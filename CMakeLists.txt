@@ -1295,6 +1295,11 @@ if(UNIX)
   add_executable(display_watch_test tests/display_watch_test.cpp)
   target_include_directories(display_watch_test PRIVATE src)
   add_test(NAME display_watch_test COMMAND display_watch_test)
+  # GX's objects by address and their generations: the tables the draws ask, swept while they do (engine/live_table.h).
+  add_executable(live_table_test tests/live_table_test.cpp)
+  target_include_directories(live_table_test PRIVATE src)
+  target_link_libraries(live_table_test PRIVATE Threads::Threads)
+  add_test(NAME live_table_test COMMAND live_table_test)
   # The presenting thread's turns, a picture's copy and its present apart, on an acted-out card and display (host/present_turns.h).
   add_executable(present_turns_test tests/present_turns_test.cpp)
   target_include_directories(present_turns_test PRIVATE src)
