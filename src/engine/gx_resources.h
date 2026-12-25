@@ -212,10 +212,10 @@ std::uint32_t gx_view_extent_gen(std::uint64_t view, std::uint64_t* gen);
 // objects; ids stable across re-creations of the same description). False:
 // not known (made before the hooks, or its slot taken by a newer view).
 bool gx_yebis_view(std::uint64_t view, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen);
-// The same for a view a draw has bound, where a lock may be taken: one whose
-// slot a newer view took is registered again, from the view itself as at its
-// creation, and found from then on. `what`: 1 a shader-resource view, 2 a
-// render-target view, 3 a depth-stencil view.
+// The same for a view a draw has bound or a clear names, where a lock may be
+// taken: one whose slot a newer view took is registered again, from the view
+// itself as at its creation, and found from then on. `what`: 1 a
+// shader-resource view, 2 a render-target view, 3 a depth-stencil view.
 bool gx_yebis_bound_view(std::uint64_t view, std::uint32_t what, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen);
 // Shader-resource views (0x25669a0) and samplers (0x2565b40)
 // are registered too, with their T# (at +0x10) or S# (at +0x0) hashed at

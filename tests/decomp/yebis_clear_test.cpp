@@ -9,7 +9,7 @@
 // targets (with and without the fast-clear mask, slice ranges, fragment
 // counts) and colours (1, NaN, values past 1 and past an int, negatives),
 // ours must make the game's calls with the game's arguments in the game's
-// order and leave the context and the arena as the game's leave them. Seven
+// order and leave the context and the arena as the game's leave them. Nine
 // deliberate mistakes must be caught, and the entries hold the instructions
 // written against. Skips without the 1.09 eboot.
 //
@@ -19,7 +19,9 @@
 // for the token - {0xc00d1000, kGxClearMagic, 0, 0, the target's five words,
 // the colour, the view's extent and generation} at the write pointer - the
 // flag of a run of dispatches off in the command buffer, the texture's flush
-// count and the compute mode, as the game's leaves them; and where the refill
+// count and the compute mode, as the game's leaves them. A view that lost its
+// place in the registry's table is put back, asked for once as a render-target
+// view, and only then; one that cannot be told goes without. And where the refill
 // refuses the token its room, where the target has no memory or format, and
 // with the token turned off (g_by_token, a case in four), the game's calls as ever.
 //
@@ -163,14 +165,30 @@ GUEST_ABI u64 rec_clear_color(u64 cb, u64 slot, u64 words_at) {
 
 }  // namespace
 
-// What the registry knows of the view (engine/gx_resources.h), generated.
-u64 g_known_view = 0, g_known_gen = 0;
-u32 g_known_extent = 0;
+// What the registry knows of the view (engine/gx_resources.h), generated: in
+// its table, or, a newer view in the view's place, once it is put back.
+u64 g_known_view = 0, g_known_gen = 0, g_again_gen = 0;
+u32 g_known_extent = 0, g_again_extent = 0;
+bool g_again_known = false;
+struct Asked {
+    u64 view;
+    u32 what;
+    bool operator==(const Asked&) const = default;
+};
+std::vector<Asked> g_again_asked;
 bool gx_yebis_view(std::uint64_t view, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen) {
     if (!view || view != g_known_view) return false;
     if (id) *id = 7;
     if (extent) *extent = g_known_extent;
     if (gen) *gen = g_known_gen;
+    return true;
+}
+bool gx_yebis_bound_view(std::uint64_t view, std::uint32_t what, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen) {
+    g_again_asked.push_back({view, what});
+    if (!g_again_known) return false;
+    if (id) *id = 9;
+    if (extent) *extent = g_again_extent;
+    if (gen) *gen = g_again_gen;
     return true;
 }
 
@@ -236,10 +254,15 @@ void generate() {
     store<u32>(A(g_rt) + 0x1c, g_rng.chance(0.5) ? 0 : g_rng.u32() | 1);
     if (g_rng.chance(0.04)) store<u32>(A(g_rt), 0);                                              // no memory
     if (g_rng.chance(0.04)) store<u32>(A(g_rt) + 0x10, load<u32>(A(g_rt) + 0x10) & ~0x7cu);      // no format
-    // The view's place in the registry (now and then none), and whether views clear by token.
-    g_known_view = g_rng.chance(0.1) ? 0 : A(g_view);
+    // The view's place in the registry (now and then a newer view's: put back, or not to be told), and whether views
+    // clear by token. Now and then nobody is there to put a view back (the list not installed).
+    g_known_view = g_rng.chance(0.3) ? 0 : A(g_view);
     g_known_extent = g_rng.u32();
     g_known_gen = g_rng.next();
+    g_again_known = g_rng.chance(0.8);
+    g_again_extent = g_rng.u32();
+    g_again_gen = g_rng.next();
+    g_view_put_back = g_rng.chance(0.05) ? nullptr : &view_put_back;
     g_by_token = !g_rng.chance(0.25);
     store<u16>(A(g_rt) + 0x18, static_cast<u16>(g_rng.range(0, 300)));
     store<u16>(A(g_rt) + 0x1a, static_cast<u16>(g_rng.range(0, 300)));
@@ -268,6 +291,7 @@ constexpr std::size_t kSnapCb = kCtxBytes + kArenaBytes, kSnapPkt = kSnapCb + 0x
 // that stopped early; views cleared fast, by token and by compute; compute
 // clears that wrote their token.
 long g_dispatched = 0, g_waited = 0, g_stopped = 0, g_fast = 0, g_slow = 0, g_by_token_n = 0, g_token_refused = 0, g_tokens = 0;
+long g_put_back = 0, g_untold = 0;  // views put back for their token, and those that could not be told
 
 // A token of `n` dwords (its NOP header with them) at the write pointer of the
 // command buffer in `before`, as ours must leave it: into `mem`, with the
@@ -339,6 +363,7 @@ long run(int cases) {
             std::memcpy(g_in, in_saved, sizeof in_saved);
             g_rec.clear();
             g_refills.clear();
+            g_again_asked.clear();
             g_arena_used = 0;
             void* ours_fn = f == 0 ? reinterpret_cast<void*>(&yebis_compute_clear)
                                    : f == 1 ? reinterpret_cast<void*>(&yebis_clear_target_compute)
@@ -366,12 +391,19 @@ long run(int cases) {
             // its room, the game's way after the refill was asked.
             std::vector<u8> expect = game;
             std::vector<RefillCall> refills;
+            std::vector<Asked> asked;
             bool by_token = false;
             if (f == 2 && !fast_view && g_by_token && load<u32>(A(g_rt)) && load<u32>(A(g_rt) + 0x10) & 0x7c) {
                 u32 token[15] = {0xc00d1000u, kGxClearMagic, 0, 0};
                 std::memcpy(token + 4, g_rt, 20);
                 std::memcpy(token + 9, g_colour, 16);
-                if (g_known_view == A(g_view)) token[13] = g_known_extent, token[14] = static_cast<u32>(g_known_gen);
+                if (g_known_view == A(g_view)) {
+                    token[13] = g_known_extent, token[14] = static_cast<u32>(g_known_gen);
+                } else if (g_view_put_back) {
+                    asked.push_back({A(g_view), 2});
+                    if (g_again_known) token[13] = g_again_extent, token[14] = static_cast<u32>(g_again_gen);
+                    if (!g_quiet) ++(g_again_known ? g_put_back : g_untold);
+                }
                 std::vector<u8> mem = before;
                 by_token = put_token(before, mem, token, 15, refills);
                 if (by_token) {
@@ -388,6 +420,8 @@ long run(int cases) {
                 if (!g_quiet) ++(by_token ? g_by_token_n : g_token_refused);
             }
             if (f == 2 && !fast_view && !by_token && !g_quiet) ++g_slow;
+            if (g_again_asked != asked)
+                fail(kNames[f], t, asked.empty() ? "a view put back that was known, or for no token" : "the view not put back as it must be");
             if (g_rec != want) fail(kNames[f], t, by_token ? "the calls (a clear by token makes none)" : "the calls");
             if (barriers) {
                 // The game zeroed its label (its embed's room in the arena); ours has none.
@@ -445,19 +479,23 @@ int main(int argc, char** argv) {
         if (!at || std::memcmp(at, entries[f], sizes[f]) != 0) fail(kNames[f], -1, "the entry's instructions");
     }
     const long total = run(cases);
-    for (const int mutant : {1, 2, 3, 4, 5, 6, 7}) {
+    for (const int mutant : {1, 2, 3, 4, 5, 6, 7, 8, 9}) {
         if (!caught(mutant)) {
             ++g_failed;
             std::printf("FAIL: mutant %d not caught\n", mutant);
         }
+    }
+    if (cases >= 1000 && (g_put_back < 100 || g_untold < 20)) {
+        ++g_failed;
+        std::printf("FAIL: %ld views put back and %ld that could not be told: too few to say anything\n", g_put_back, g_untold);
     }
     if (g_failed) {
         std::printf("yebis_clear_test: %d failures (%ld cases)\n", g_failed, total);
         return 1;
     }
     std::printf("yebis_clear_test: ok - %ld cases (compute clears: %ld dispatched, %ld ended with the wait, %ld of them a barrier token "
-                "written, %ld stopped early; views: %ld fast, %ld by a clear token, %ld by compute, %ld of them refused a token's room), 7 mutants "
-                "caught\n",
-                total, g_dispatched, g_waited, g_tokens, g_stopped, g_fast, g_by_token_n, g_slow, g_token_refused);
+                "written, %ld stopped early; views: %ld fast, %ld by a clear token, %ld by compute, %ld of them refused a token's room; %ld put back "
+                "in the registry for their token, %ld not to be told), 9 mutants caught\n",
+                total, g_dispatched, g_waited, g_tokens, g_stopped, g_fast, g_by_token_n, g_slow, g_token_refused, g_put_back, g_untold);
     return 0;
 }

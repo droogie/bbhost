@@ -1702,7 +1702,7 @@ GUEST_ABI std::int64_t yebis_tex2d_dtor_hook(std::uint64_t, const std::uint64_t*
 // Stage 7: YEBIS's view creators and its wrapper of a GX texture (above): the
 // object comes back through `out` (rcx; r8 for the wrapper).
 std::atomic<std::uint64_t> g_yebis_views[5] = {}, g_yebis_views_gen[5] = {}, g_yebis_views_extent[5] = {}, g_yebis_wrap_no_view{0};
-std::atomic<std::uint64_t> g_yebis_views_again[4] = {};  // put back at a draw that binds them, a newer view having taken their slot
+std::atomic<std::uint64_t> g_yebis_views_again[4] = {};  // put back at a draw or a clear, a newer view having taken their slot
 // One of YEBIS's views (1 shader resource, 2 render target, 3 depth-stencil) registered as GX's are, by its resource's
 // generation - a YEBIS 2D texture's own (the registry keeps them, BBHOST_RES_YEBIS), a wrapped GX texture's GX resource's -
 // found by the resource's memory (view +0x80, resource +0x98).
@@ -3257,7 +3257,7 @@ void gx_resources_report() {
                  static_cast<ull>(g_yebis_views_gen[3].load()), static_cast<ull>(g_yebis_views[4].load()),
                  static_cast<ull>(g_yebis_views_gen[4].load()), static_cast<ull>(g_yebis_wrap_no_view.load()));
         host_log("gx-resources:   their ids: %llu made, %llu the same description's again (%llu times the descriptions were let go); put back at "
-                 "a draw, a newer view in their slot: shader-resource %llu, render-target %llu, depth-stencil %llu",
+                 "a draw or a clear, a newer view in their slot: shader-resource %llu, render-target %llu, depth-stencil %llu",
                  static_cast<ull>(g_yebis_ids_new.load()), static_cast<ull>(g_yebis_ids_reused.load()), static_cast<ull>(g_yebis_ids_reset.load()),
                  static_cast<ull>(g_yebis_views_again[1].load()), static_cast<ull>(g_yebis_views_again[2].load()),
                  static_cast<ull>(g_yebis_views_again[3].load()));

@@ -3837,6 +3837,24 @@ std::atomic<std::uint64_t> g_why[kWhys] = {};
 std::atomic<std::uint64_t> g_tex_by_id{0}, g_tex_by_words{0}, g_buf_known{0}, g_buf_unknown{0}, g_vtx_known{0}, g_vtx_unknown{0};
 std::atomic<std::uint64_t> g_rt_by_gen{0}, g_rt_no_gen{0}, g_ctx_blocks{0}, g_taken{0}, g_tex_differs{0};
 
+// A texture binding without an id: a slot the shader names with no view bound
+// there and its T# empty, which reads zeros (counted apart), else one that goes
+// by its T#'s words (the first few logged).
+std::atomic<std::uint64_t> g_tex_none{0};
+void note_tex_no_id(int stage, int slot, std::uint64_t view, const std::uint8_t* rec) {
+    std::uint32_t w[8];
+    std::memcpy(w, rec, sizeof(w));
+    if (!view && !(w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7])) {
+        g_tex_none.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (const std::uint64_t n = g_tex_by_words.fetch_add(1, std::memory_order_relaxed); n < 8) {
+        host_log("yebis: texture slot %d of the %s stage goes by its T#'s words %08x %08x %08x %08x: %s (flip %llu)", slot,
+                 stage ? "pixel" : "vertex", w[0], w[1], w[2], w[3], view ? "its view is not known, or has another T#" : "no view is bound there",
+                 static_cast<ull>(hle_video_flip_count()));
+    }
+}
+
 // A YEBIS shader object's table in GX's dialect, converted once: YEBIS's
 // shader objects are made at its start and kept, so a thread's few dozen
 // entries hold them; an entry is checked against the table it was made from.
@@ -3978,7 +3996,8 @@ Why stage(std::uint64_t ctx, std::uint64_t state, int k, int gnm, int d3d, std::
         s.obj_tex_set |= 1ull << t;
         // The view's id where the view bound there still holds this T#: stage 2's entry by id (texture_view_by_id).
         std::uint32_t id = 0;
-        if (const std::uint64_t view = rd64(srvs + 8ull * t)) {
+        const std::uint64_t view = rd64(srvs + 8ull * t);
+        if (view) {
             if (std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(view + kViewTsharp)), rec, 32) == 0) {
                 gx_yebis_bound_view(view, 1, &id, nullptr, nullptr);
             } else {
@@ -3986,7 +4005,8 @@ Why stage(std::uint64_t ctx, std::uint64_t state, int k, int gnm, int d3d, std::
             }
         }
         s.obj_tex_id[t] = id;
-        (id ? g_tex_by_id : g_tex_by_words).fetch_add(1, std::memory_order_relaxed);
+        if (id) g_tex_by_id.fetch_add(1, std::memory_order_relaxed);
+        else note_tex_no_id(k, t, view, rec);
     }
     for (std::uint32_t m = smp; m; m &= m - 1) {
         const int t = __builtin_ctz(m);
@@ -4124,13 +4144,13 @@ void report() {
     host_log("yebis: by identity (stage 7): %llu of %llu draws built as GX records (%llu drawn from them); not drawn (no records):%s",
              static_cast<ull>(g_why[kBuilt].load()), static_cast<ull>(total), static_cast<ull>(g_taken.load()),
              why.empty() ? " none" : why.c_str());
-    host_log("yebis:   texture bindings by a view's id %llu, by their T#'s words %llu (a view's T# not its record's %llu); constant buffers "
-             "as known memory %llu, not %llu; vertex records known %llu, not %llu; targets by generation %llu, without one %llu; context "
-             "blocks %llu",
+    host_log("yebis:   texture bindings by a view's id %llu, by their T#'s words %llu (a view's T# not its record's %llu), of no view, an empty "
+             "T#, %llu; constant buffers as known memory %llu, not %llu; vertex records known %llu, not %llu; targets by generation %llu, "
+             "without one %llu; context blocks %llu",
              static_cast<ull>(g_tex_by_id.load()), static_cast<ull>(g_tex_by_words.load()), static_cast<ull>(g_tex_differs.load()),
-             static_cast<ull>(g_buf_known.load()), static_cast<ull>(g_buf_unknown.load()), static_cast<ull>(g_vtx_known.load()),
-             static_cast<ull>(g_vtx_unknown.load()), static_cast<ull>(g_rt_by_gen.load()), static_cast<ull>(g_rt_no_gen.load()),
-             static_cast<ull>(g_ctx_blocks.load()));
+             static_cast<ull>(g_tex_none.load()), static_cast<ull>(g_buf_known.load()), static_cast<ull>(g_buf_unknown.load()),
+             static_cast<ull>(g_vtx_known.load()), static_cast<ull>(g_vtx_unknown.load()), static_cast<ull>(g_rt_by_gen.load()),
+             static_cast<ull>(g_rt_no_gen.load()), static_cast<ull>(g_ctx_blocks.load()));
 }
 }  // namespace yebis_obj
 
