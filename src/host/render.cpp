@@ -2487,26 +2487,45 @@ const bool g_rt_draw_gen = [] {
     return !(e && e[0] == '0');
 }();
 // Under g.mu: targets found already that generation's; taken from no
-// generation, a dead resource's, another live resource's; images made for a
-// generation, of them ones the registry would have given another; target
-// lookups with no generation, by what asked: [0] a native draw whose view
-// was not seen made, [1] YEBIS's draws, [2] Scaleform's, [3] packet draws,
-// [4] a clear token whose view was not seen made.
-std::uint64_t g_draw_gen_same = 0, g_draw_gen_taken[3] = {}, g_draw_gen_made = 0, g_draw_gen_made_other = 0, g_draw_gen_none[5] = {};
+// generation, a dead resource's, one's whose end is still on its way here (the
+// registry has the new resource at the memory already; the renderer walks the
+// old one's end with the submission that carries it), another live resource's;
+// images made for a generation, of them ones the registry would have given
+// another; target lookups with no generation, by what asked: [0] a native draw
+// whose view was not seen made, [1] YEBIS's draws, [2] Scaleform's and the
+// wrapper's own, [3] packet draws, [4] a clear token whose view was not seen
+// made; and the display's own buffers, which are no resource of the game's and
+// have none.
+std::uint64_t g_draw_gen_same = 0, g_draw_gen_taken[4] = {}, g_draw_gen_made = 0, g_draw_gen_made_other = 0, g_draw_gen_none[5] = {};
+std::uint64_t g_draw_gen_display = 0;
+void count_no_generation(int asker, std::uint64_t base) {
+    if (hle_video_is_display_buffer(base)) {
+        ++g_draw_gen_display;
+        return;
+    }
+    ++g_draw_gen_none[asker];
+    static const char* const kAsker[kAskers] = {"a native draw", "a draw of YEBIS's", "a draw of Scaleform's or the wrapper's", "a packet draw", "a clear"};
+    static int logs = 0;  // under g.mu
+    if (logs++ < 12) {
+        host_log("render: %s names no resource for its target 0x%llx: found by its address (flip %llu)", kAsker[asker],
+                 static_cast<unsigned long long>(base), static_cast<unsigned long long>(hle_video_flip_count()));
+    }
+}
 void rt_take_generation(RtImage& r, std::uint32_t gen) {
     if (!gen) return;
     if (static_cast<std::uint32_t>(r.gx_gen) == gen) {
         ++g_draw_gen_same;
         return;
     }
-    const int why = !r.gx_gen ? 0 : r.dead_ms ? 1 : 2;
+    const int why = !r.gx_gen ? 0 : r.dead_ms ? 1 : static_cast<std::uint32_t>(rt_resource_gen(r.base, 1)) == gen ? 2 : 3;
     ++g_draw_gen_taken[why];
-    static int logs = 0;
-    if (logs++ < 12) {
-        host_log("render: %s target 0x%llx %ux%u format %d drawn as generation %u's, %s%llu", r.depth ? "depth" : "colour",
-                 static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format), gen,
-                 why == 0 ? "no resource's before" : why == 1 ? "a dead resource's before: generation " : "another live resource's before: generation ",
-                 static_cast<unsigned long long>(why ? r.gx_gen : 0));
+    static int logs[4] = {};
+    static const char* const kBefore[4] = {"no resource's before", "a dead resource's before", "before one's whose end is on its way",
+                                           "another live resource's before"};
+    if (logs[why]++ < 8) {
+        host_log("render: %s target 0x%llx %ux%u format %d drawn as generation %u's, %s: generation %llu (flip %llu)", r.depth ? "depth" : "colour",
+                 static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format), gen, kBefore[why],
+                 static_cast<unsigned long long>(r.gx_gen), static_cast<unsigned long long>(hle_video_flip_count()));
     }
     if (!g_rt_draw_gen) return;
     r.gx_gen = gen;
@@ -18932,17 +18951,18 @@ void image_reuse_sweep_locked() {
 
 std::string draw_gen_report_locked() {
     using ull = unsigned long long;
-    char buf[640];
+    char buf[768];
     std::snprintf(buf, sizeof(buf),
                   "targets by the generation of the resource their view was made of%s: found that resource's %llu, taken from no resource "
-                  "%llu, from a dead resource %llu, from another live resource %llu; made for it %llu (the registry's guess another %llu); "
-                  "lookups with no generation: native draws whose view was not seen made %llu, YEBIS's %llu, Scaleform's %llu, packet "
-                  "draws %llu, clears whose view was not seen made %llu",
+                  "%llu, from a dead resource %llu, from one whose end was on its way %llu, from another live resource %llu; made for it %llu "
+                  "(the registry's guess another %llu); "
+                  "lookups with no generation: native draws whose view was not seen made %llu, YEBIS's %llu, Scaleform's and the wrapper's "
+                  "%llu, packet draws %llu, clears whose view was not seen made %llu; the display's own buffers, no resource's, %llu",
                   g_rt_draw_gen ? "" : " (BBHOST_RT_DRAW_GEN=0: counted only)", static_cast<ull>(g_draw_gen_same),
                   static_cast<ull>(g_draw_gen_taken[0]), static_cast<ull>(g_draw_gen_taken[1]), static_cast<ull>(g_draw_gen_taken[2]),
-                  static_cast<ull>(g_draw_gen_made), static_cast<ull>(g_draw_gen_made_other), static_cast<ull>(g_draw_gen_none[0]),
+                  static_cast<ull>(g_draw_gen_taken[3]), static_cast<ull>(g_draw_gen_made), static_cast<ull>(g_draw_gen_made_other), static_cast<ull>(g_draw_gen_none[0]),
                   static_cast<ull>(g_draw_gen_none[1]), static_cast<ull>(g_draw_gen_none[2]), static_cast<ull>(g_draw_gen_none[3]),
-                  static_cast<ull>(g_draw_gen_none[4]));
+                  static_cast<ull>(g_draw_gen_none[4]), static_cast<ull>(g_draw_gen_display));
     return buf;
 }
 
@@ -22353,7 +22373,7 @@ namespace {
 // The clear's view's resource generation for its target lookup, counted when
 // not known (rt_take_generation).
 std::uint32_t clear_gen(const GpuClearView& c) {
-    if (!c.gen) ++g_draw_gen_none[4];
+    if (!c.gen) count_no_generation(kAskClear, c.depth ? static_cast<std::uint64_t>(c.z_read_base) << 8 : static_cast<std::uint64_t>(c.color[0]) << 8);
     return c.gen;
 }
 // What a clear token resolves to: the image a draw binding the view would
@@ -25490,12 +25510,11 @@ bool host_gpu_draw(const GpuDraw& d) {
     return tess_draw_one(d, t);
 }
 
-// A draw target's resource generation for its lookup (rt_take_generation),
-// counted by what the draw is when not known.
-std::uint32_t target_gen(const GpuDraw& d, std::uint32_t gen) {
-    if (gen) return gen;
-    ++g_draw_gen_none[target_asker(d)];
-    return 0;
+// The resource generation of a draw's target at `base` for its lookup
+// (rt_take_generation), counted by what the draw is when not known.
+std::uint32_t target_gen(const GpuDraw& d, std::uint32_t gen, std::uint64_t base) {
+    if (!gen) count_no_generation(target_asker(d), base);
+    return gen;
 }
 
 namespace {
@@ -25620,7 +25639,7 @@ void draw_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, DrawT
         const std::uint32_t slice_start = linear_general ? 0 : std::min(c[3] & 0x7ff, layers - 1);
         s.color[t] = target_image(t, base, fmt, pitch, padded_h, scissor_right, scissor_bottom, false, layers,
                                   static_cast<std::uint64_t>(pitch) * padded_h * format_bytes_per_pixel(fmt), in.color_extent[t],
-                                  target_gen(d, in.color_gen[t]), kAskGx, &d);
+                                  target_gen(d, in.color_gen[t], base), kAskGx, &d);
         out.looked[t] = s.color[t];
         out.reached |= 1u << t;
         textures_census_target(0, in.color_gen[t] != 0, g_target_memo_hit);
@@ -25700,7 +25719,7 @@ void draw_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, DrawT
                 const std::uint32_t layers = ((in.depth_view >> 13) & 0x7ff) + 1;
                 const std::size_t bpp = df == VK_FORMAT_D16_UNORM ? 2 : 4;
                 s.depth = target_image(8, dbase, df, w, h, scissor_right, scissor_bottom, true, layers,
-                                       static_cast<std::uint64_t>(w) * h * bpp, in.depth_extent, target_gen(d, in.depth_gen), kAskGx, &d);
+                                       static_cast<std::uint64_t>(w) * h * bpp, in.depth_extent, target_gen(d, in.depth_gen, dbase), kAskGx, &d);
                 out.looked[8] = s.depth;
                 out.reached |= 1u << 8;
                 textures_census_target(1, in.depth_gen != 0, g_target_memo_hit);
@@ -26204,8 +26223,9 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
     if (why == kBatchTargetsShared && !batch_compare()) {
         for (int t = 0; t < 9; ++t) {
             if (!((m.out.reached >> t) & 1)) continue;
-            const std::uint32_t gen = target_gen(d, t < 8 ? in.color_gen[t] : in.depth_gen);
-            if (RtImage* rt = m.out.looked[t]) target_hit(*rt, gen);
+            RtImage* const rt = m.out.looked[t];
+            const std::uint32_t gen = target_gen(d, t < 8 ? in.color_gen[t] : in.depth_gen, rt ? rt->base : 0);
+            if (rt) target_hit(*rt, gen);
             textures_census_target(t < 8 ? 0 : 1, (t < 8 ? in.color_gen[t] : in.depth_gen) != 0, m.out.looked[t] != nullptr);
             if (t < 8) {
                 s.blend[t] = in.blend[t];

@@ -657,7 +657,11 @@ again until GX writes it back or frees it, and a creation with data marks the
 memory it fills. Only memory no call tells of - the engine's own rings outside
 GX, YEBIS's buffers - is still noticed by write-protecting its pages.
 A draw names its targets' resource generations, so the image at a target's
-base is the drawing resource's from its first draw; copies and texture binds
+base is the drawing resource's from its first draw. The frame's last two, the
+gamma pass and the present, have no view to name one by and take what the
+registry has at their targets' memory at the call; the display's own buffers,
+which the present draws into, are no resource of the game's and the only
+targets found by their address. Copies and texture binds
 take a target there only if it is their resource's - drawn since the
 resource was made, or the resource made over it without data. A whole
 texture copied from one a shader or a copy wrote is copied image to image,

@@ -460,11 +460,13 @@ void register_object(std::uint64_t object, std::uint32_t extent = 0, std::uint64
 // Stage 7 (host/mw_native.h): YEBIS's views by object, apart from GX's table
 // above. They come and go every frame - PPFX wraps the frame's colour and
 // depth anew each frame, a view of its own with each, and YEBIS's passes make
-// views over them - GX makes its views at area loads, and for these its table
-// would be swept every few minutes, in play. Here a view's slot is its
-// address's, direct-mapped: the newest view at a slot replaces the one before
-// (a view found nowhere takes the address path), and a lookup checks the slot
-// still holds it after reading it.
+// views over them - so in GX's table (never emptied: GX makes its views at
+// area loads) they filled it within minutes, and GX's own objects made after
+// went without ids. Here a view's slot is its address's, direct-mapped: the
+// newest view at a slot replaces the one before, and a lookup checks the slot
+// still holds it after reading it. A view replaced while it is still in use is
+// put back by the next draw that binds it (gx_yebis_bound_view): before, its
+// draws went by address from there on until YEBIS made it again.
 //
 // A view's id is stable across those re-creations: the same kind of view of
 // the same resource (its generation) with the same T# (its words' hash) and
@@ -490,20 +492,23 @@ void register_yebis_view(std::uint32_t what, std::uint64_t view, std::uint32_t e
     for (const std::uint64_t v : {static_cast<std::uint64_t>(what), gen, words, static_cast<std::uint64_t>(extent)}) key = (key ^ v) * 1099511628211ull;
     key |= 1;
     std::uint32_t id = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_yebis_ids_mu);
-        if (const auto it = g_yebis_ids.find(key); it != g_yebis_ids.end()) {
-            id = it->second;
-            g_yebis_ids_reused.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            if (g_yebis_ids.size() >= 32768) {  // (descriptions that never come back: let go, their views get new ids)
-                g_yebis_ids.clear();
-                g_yebis_ids_reset.fetch_add(1, std::memory_order_relaxed);
-            }
-            id = g_obj_next.fetch_add(1, std::memory_order_relaxed);
-            g_yebis_ids.emplace(key, id);
-            g_yebis_ids_new.fetch_add(1, std::memory_order_relaxed);
-            if (gen) set_id_gen(id, gen);
+    std::lock_guard<std::mutex> lk(g_yebis_ids_mu);  // (the slot's writers too: two threads' views may share one)
+    if (const auto it = g_yebis_ids.find(key); it != g_yebis_ids.end()) {
+        id = it->second;
+        g_yebis_ids_reused.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        if (g_yebis_ids.size() >= 32768) {  // (descriptions that never come back: let go, their views get new ids)
+            g_yebis_ids.clear();
+            g_yebis_ids_reset.fetch_add(1, std::memory_order_relaxed);
+        }
+        id = g_obj_next.fetch_add(1, std::memory_order_relaxed);
+        g_yebis_ids.emplace(key, id);
+        g_yebis_ids_new.fetch_add(1, std::memory_order_relaxed);
+        if (gen) {
+            IdGen& ig = g_id_gen[id & (kIdGenSlots - 1)];
+            ig.id.store(0, std::memory_order_relaxed);
+            ig.gen.store(gen, std::memory_order_relaxed);
+            ig.id.store(id, std::memory_order_release);
         }
     }
     YebisViewSlot& s = g_yebis_view[yebis_view_slot(view)];
@@ -1702,6 +1707,33 @@ GUEST_ABI std::int64_t yebis_tex2d_dtor_hook(std::uint64_t, const std::uint64_t*
 // Stage 7: YEBIS's view creators and its wrapper of a GX texture (above): the
 // object comes back through `out` (rcx; r8 for the wrapper).
 std::atomic<std::uint64_t> g_yebis_views[5] = {}, g_yebis_views_gen[5] = {}, g_yebis_views_extent[5] = {}, g_yebis_wrap_no_view{0};
+std::atomic<std::uint64_t> g_yebis_views_again[4] = {};  // put back at a draw that binds them, a newer view having taken their slot
+// One of YEBIS's views (1 shader resource, 2 render target, 3 depth-stencil) registered as GX's are, by its resource's
+// generation - a YEBIS 2D texture's own (the registry keeps them, BBHOST_RES_YEBIS), a wrapped GX texture's GX resource's -
+// found by the resource's memory (view +0x80, resource +0x98).
+struct YebisViewFacts {
+    std::uint64_t gen = 0;
+    std::uint32_t extent = 0;
+};
+YebisViewFacts note_yebis_view(std::uint32_t what, std::uint64_t view) {
+    YebisViewFacts f;
+    std::uint64_t resource = 0, memory = 0, words = 0;
+    if (rd(view + 0x80, &resource) && resource) rd(resource + 0x98, &memory);
+    GxResourceInfo info;
+    if (memory && gx_resource_at(memory, 1, &info) && info.memory == memory) f.gen = info.gen;
+    if (what == 1) {  // its T#, as the binds copy it
+        std::uint8_t w[32];
+        if (host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(view + 0x94)), w, sizeof(w))) words = gx_words_hash(w);
+    } else {  // a target's size at its mip, as gx_view_extent gives GX's
+        GxTextureExtent t;
+        std::uint32_t mip = 0;
+        if (memory && gx_texture_extent(memory, &t) && t.width && t.height && (what == 3 || rd(view + 0x9c, &mip)) && mip < 16) {
+            f.extent = std::max<std::uint32_t>(1, t.width >> mip) << 16 | std::max<std::uint32_t>(1, t.height >> mip);
+        }
+    }
+    register_yebis_view(what, view, f.extent, words, f.gen);
+    return f;
+}
 template <std::uint64_t What>  // 1 shader-resource view, 2 render-target view, 3 depth-stencil view, 4 a GX texture's wrapper
 GUEST_ABI std::int64_t yebis_view_hook(std::uint64_t, const std::uint64_t* saved) {
     Pending p{saved[6], kYebisView, What == 4 ? saved[1] : saved[2], What == 4 ? 0 : saved[4], 0};
@@ -2182,12 +2214,9 @@ extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result, std::uint6
             gxvk::arena_handout(p.holder, result, p.extra != 0);
         }
     } else if (p.kind == kYebisView) {
-        // A YEBIS view made (or a GX texture wrapped): registered as GX's views
-        // are, by its resource's generation - a YEBIS 2D texture's own (the
-        // registry keeps them, BBHOST_RES_YEBIS), a wrapped GX texture's GX
-        // resource's - found by the resource's memory (+0x98).
+        // A YEBIS view made (or a GX texture wrapped, whose own view is a shader-resource view).
         const std::uint32_t what = static_cast<std::uint32_t>(p.extra);
-        std::uint64_t object = 0, view = 0, resource = 0, memory = 0;
+        std::uint64_t object = 0, view = 0;
         if (static_cast<std::uint32_t>(result) == 0 && p.out && rd(p.out, &object) && object && what >= 1 && what <= 4) {
             if (g_late_release && (what == 1 || what == 4)) (what == 4 ? wrapper_made : wrapper_view_made)(object);
             view = object;
@@ -2196,27 +2225,11 @@ extern "C" GUEST_ABI std::uint64_t gx_res_after(std::uint64_t result, std::uint6
                 view = 0;
             }
         }
-        if (view && rd(view + 0x80, &resource) && resource) rd(resource + 0x98, &memory);
         if (view) {
-            GxResourceInfo info;
-            const std::uint64_t gen = memory && gx_resource_at(memory, 1, &info) && info.memory == memory ? info.gen : 0;
-            std::uint64_t words = 0;
-            if (what == 1 || what == 4) {  // its T#, as the binds copy it (a wrapper's own view is one too)
-                std::uint8_t w[32];
-                if (host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(view + 0x94)), w, sizeof(w))) words = gx_words_hash(w);
-            }
-            std::uint32_t extent = 0;
-            if (what == 2 || what == 3) {  // a target's size at its mip, as gx_view_extent gives GX's
-                GxTextureExtent t;
-                std::uint32_t mip = 0;
-                if (memory && gx_texture_extent(memory, &t) && t.width && t.height && (what == 3 || rd(view + 0x9c, &mip)) && mip < 16) {
-                    extent = std::max<std::uint32_t>(1, t.width >> mip) << 16 | std::max<std::uint32_t>(1, t.height >> mip);
-                }
-            }
-            register_yebis_view(what == 4 ? 1 : what, view, extent, words, gen);  // (a wrapper's own view is a shader-resource view)
+            const YebisViewFacts f = note_yebis_view(what == 4 ? 1 : what, view);
             g_yebis_views[what].fetch_add(1, std::memory_order_relaxed);
-            if (gen) g_yebis_views_gen[what].fetch_add(1, std::memory_order_relaxed);
-            if (extent) g_yebis_views_extent[what].fetch_add(1, std::memory_order_relaxed);
+            if (f.gen) g_yebis_views_gen[what].fetch_add(1, std::memory_order_relaxed);
+            if (f.extent) g_yebis_views_extent[what].fetch_add(1, std::memory_order_relaxed);
         }
     } else if (p.kind == kObject) {
         std::uint64_t object = 0;
@@ -2551,6 +2564,14 @@ __attribute__((no_stack_protector)) bool gx_yebis_view(std::uint64_t view, std::
     if (extent) *extent = e;
     if (gen) *gen = g;
     return true;
+}
+
+bool gx_yebis_bound_view(std::uint64_t view, std::uint32_t what, std::uint32_t* id, std::uint32_t* extent, std::uint64_t* gen) {
+    if (gx_yebis_view(view, id, extent, gen)) return true;
+    if (!view || what < 1 || what > 3) return false;
+    note_yebis_view(what, view);
+    g_yebis_views_again[what].fetch_add(1, std::memory_order_relaxed);
+    return gx_yebis_view(view, id, extent, gen);
 }
 
 std::uint32_t gx_object_id(std::uint64_t object) {
@@ -3240,8 +3261,11 @@ void gx_resources_report() {
                  static_cast<ull>(g_yebis_views_extent[2].load()), static_cast<ull>(g_yebis_views[3].load()),
                  static_cast<ull>(g_yebis_views_gen[3].load()), static_cast<ull>(g_yebis_views[4].load()),
                  static_cast<ull>(g_yebis_views_gen[4].load()), static_cast<ull>(g_yebis_wrap_no_view.load()));
-        host_log("gx-resources:   their ids: %llu made, %llu the same description's again (%llu times the descriptions were let go)",
-                 static_cast<ull>(g_yebis_ids_new.load()), static_cast<ull>(g_yebis_ids_reused.load()), static_cast<ull>(g_yebis_ids_reset.load()));
+        host_log("gx-resources:   their ids: %llu made, %llu the same description's again (%llu times the descriptions were let go); put back at "
+                 "a draw, a newer view in their slot: shader-resource %llu, render-target %llu, depth-stencil %llu",
+                 static_cast<ull>(g_yebis_ids_new.load()), static_cast<ull>(g_yebis_ids_reused.load()), static_cast<ull>(g_yebis_ids_reset.load()),
+                 static_cast<ull>(g_yebis_views_again[1].load()), static_cast<ull>(g_yebis_views_again[2].load()),
+                 static_cast<ull>(g_yebis_views_again[3].load()));
         if (g_late_release && g_wrap_made.load()) {
             const std::uint64_t made = g_wrap_made.load(), gone = g_wrap_gone.load(), late = g_wrap_late.load();
             host_log("gx-resources:   the wrappers' release: %llu made, %llu destroyed by YEBIS's own release, %llu late, with their views, once the GPU "

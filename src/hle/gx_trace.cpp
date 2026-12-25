@@ -3980,7 +3980,7 @@ Why stage(std::uint64_t ctx, std::uint64_t state, int k, int gnm, int d3d, std::
         std::uint32_t id = 0;
         if (const std::uint64_t view = rd64(srvs + 8ull * t)) {
             if (std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(view + kViewTsharp)), rec, 32) == 0) {
-                gx_yebis_view(view, &id, nullptr, nullptr);
+                gx_yebis_bound_view(view, 1, &id, nullptr, nullptr);
             } else {
                 g_tex_differs.fetch_add(1, std::memory_order_relaxed);
             }
@@ -4084,7 +4084,7 @@ Why build(std::uint64_t gnm_ctx, std::uint64_t state, std::uint32_t index_count,
         if (!rtv || !(in.color[t][0] || in.color[t][4])) continue;
         std::uint64_t gen = 0;
         std::uint32_t extent = 0;
-        gx_yebis_view(rtv, nullptr, &extent, &gen);
+        gx_yebis_bound_view(rtv, 2, nullptr, &extent, &gen);
         if (gen) {
             in.color_gen[t] = static_cast<std::uint32_t>(gen);
             if (extent) in.color_extent[t] = extent;
@@ -4096,7 +4096,7 @@ Why build(std::uint64_t gnm_ctx, std::uint64_t state, std::uint32_t index_count,
     if (const std::uint64_t dsv = rd64(ctx + kDsv)) {
         std::uint64_t gen = 0;
         std::uint32_t extent = 0;
-        gx_yebis_view(dsv, nullptr, &extent, &gen);
+        gx_yebis_bound_view(dsv, 3, nullptr, &extent, &gen);
         if (gen) {
             in.depth_gen = static_cast<std::uint32_t>(gen);
             if (extent) in.depth_extent = extent;
@@ -5589,6 +5589,23 @@ bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t*
     return true;
 }
 
+// The targets of a draw of the wrapper's own named by their resources, as GX's
+// and YEBIS's draws name theirs at the call: the wrapper has no view, but the
+// registry knows what lies at the memory its words name. The present draws into
+// the display's own buffers, which are no resource of GX's.
+std::atomic<std::uint64_t> g_wd_targets_named{0}, g_wd_targets_display{0}, g_wd_targets_unnamed{0};
+void wrapper_name_targets(GpuDrawInputs& in) {
+    const auto name = [](std::uint64_t base, std::uint32_t& gen) {
+        GxResourceInfo r;
+        if (gx_resource_at(base, 1, &r) && r.type >= 2) gen = static_cast<std::uint32_t>(r.gen);
+        (gen ? g_wd_targets_named : hle_video_is_display_buffer(base) ? g_wd_targets_display : g_wd_targets_unnamed)
+            .fetch_add(1, std::memory_order_relaxed);
+    };
+    for (int t = 0; t < 8; ++t)
+        if (in.color[t][0]) name(static_cast<std::uint64_t>(in.color[t][0]) << 8, in.color_gen[t]);
+    if (in.z_read_base) name(static_cast<std::uint64_t>(in.z_read_base) << 8, in.depth_gen);
+}
+
 // An emitter hook for a draw from a caller that is not a GX draw method (the
 // gamma pass, the present draw, whatever else emits through the wrapper): 0
 // not taken, 2 the token replaces the packet.
@@ -5641,6 +5658,7 @@ int wrapper_draw(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
     d.stage[0].named = w->set[2];
     d.stage[1].named = w->set[1];
     wrapper_fill_state(*w, in);
+    wrapper_name_targets(in);
     in.complete = true;
     d.obj = GxDrawObjects{};
     d.obj.geometry = true;
@@ -6325,6 +6343,8 @@ void report_wrapper_draws() {
              static_cast<ull>(g_sf_unwritten.load()), static_cast<ull>(g_wd_skipped_depth.load()), static_cast<ull>(g_wd_skipped_colour.load()),
              static_cast<ull>(g_wd_clear_tokens.load()), static_cast<ull>(g_wd_clear_no_htile.load()), static_cast<ull>(g_wd_clear_nothing.load()),
              static_cast<ull>(g_wd_clear_refused.load()), others.empty() ? " none" : others.c_str());
+    host_log("gx-wrapper: the targets of those draws: named by their resource %llu, the display's own buffers %llu, neither %llu",
+             static_cast<ull>(g_wd_targets_named.load()), static_cast<ull>(g_wd_targets_display.load()), static_cast<ull>(g_wd_targets_unnamed.load()));
 }
 
 // Per-shader compiles: the GX shader creators
