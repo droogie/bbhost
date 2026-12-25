@@ -1,6 +1,7 @@
 // The callbacks plugins register by name (host/task_hooks.cpp: the main
-// loop's points; host/script_hooks.cpp: the scripts' own instructions), and
-// the rules both kinds follow (host/draw_hooks.cpp's have lists of their own):
+// loop's points; host/script_hooks.cpp: the scripts' own instructions;
+// host/chr_hooks.cpp: a character's own time), and the rules all of them
+// follow (host/draw_hooks.cpp's have lists of their own):
 //   - one of a plugin that is off is not called; a plugin that goes takes
 //     its own along;
 //   - what remove() has taken away is not running once it returns and is not

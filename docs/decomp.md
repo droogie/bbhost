@@ -550,7 +550,7 @@ On the list at every converted frame rate (`BBHOST_RAGDOLL_STEP=0` takes it off)
 
 | Function | Address | What it does | Checked |
 |---|---|---|---|
-| the characters' frame (`sub_1d173b0`) | `0x1d173b0` | once a frame, from `WorldChrMan`'s update: every character of the world onto one of three lists - its turn, waiting for it, away -, the moving cloth shared out among those whose turn it is, and the lists through the frame's steps (below). Ours is the whole function, with a clock; without one of the game's objects, or with more than 4,096 places for characters in the world, it hands the frame to the game's | 40,000 generated worlds against the game's own code - sets with empty places, characters of every interval, loaded or not, alone or in a session, the steps on the character threads or not, characters whose own functions change what is read after them - the same calls in the same order with the same arguments and every byte the same after them; seven deliberate mistakes caught (`decomp_chr_frame`). A compare run keeps the game's and checks its lists against ours |
+| the characters' frame (`sub_1d173b0`) | `0x1d173b0` | once a frame, from `WorldChrMan`'s update: every character of the world onto one of three lists - its turn, waiting for it, away -, the moving cloth shared out among those whose turn it is, and the lists through the frame's steps (below). Ours is the whole function, with a clock and a point for plugins (below); without one of the game's objects, or with more than 4,096 places for characters in the world, it hands the frame to the game's | 40,000 generated worlds against the game's own code - sets with empty places, characters of every interval, loaded or not, alone or in a session, the steps on the character threads or not, characters whose own functions change what is read after them - the same calls in the same order with the same arguments and every byte the same after them; 20,000 more in which a plugin's point changes the steps, against the game's code with the same steps in its lists; seven deliberate mistakes caught (`decomp_chr_frame`). A compare run keeps the game's and checks its lists against ours |
 | the lists' end (`sub_1d190a0`) | `0x1d190a0` | after the physics: a last step for those whose turn it was, and the lists' memory given back. The game's own, timed | with the frame above |
 
 A character's update interval says when its turn comes: 0 every frame, *n*
@@ -573,9 +573,17 @@ is go through every step, the others through one small one:
 
 Act, the others, move and tidy are jobs on the game's six character threads.
 The main thread waits for them where a result is needed: for tidy at the next
-frame's beginning, for the others after the animation. At exit the log says what
-each step took on the main thread, those waits apart, and how many characters
-were on each list ("decomp: the characters' frame, ms on the main thread ...").
+frame's beginning, for the others after the animation.
+
+After that first wait, before any character begins, plugins may change how long
+the frame is for each of them
+([a character's own time](plugins.md#a-characters-own-time-v33)). The step they
+leave is the one the character begins its frame with.
+
+At exit the log says what each step took on the main thread, the waits and the
+plugins apart, how many characters were on each list, and how many frames were
+left to the game's version ("decomp: the characters' frame, ms on the main
+thread ...").
 
 The next two are on the list by default at a converted frame rate, and at every rate with the frame clock on (the Native frame clock setting, or `BBHOST_FRAME_CLOCK=1`); at
 the game's own 30 with the clock off the game's functions stay. Both run the game's own function around a countdown the

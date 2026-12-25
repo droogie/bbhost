@@ -209,6 +209,18 @@ public:
         return api->talk_command(plugin, id, &Plugin::talk_thunk, &talks_.back()) == 0;
     }
 
+    // --- a character's own time (v33) ----------------------------------------
+    // fn(update) with every character whose turn it is in a frame, before any
+    // of them begins it: update.step is how long the frame is for that one, in
+    // seconds, and fn may change it (docs/plugins.md, "A character's own
+    // time"). For a plugin that says it changes the game (BB_PLUGIN_GAMEPLAY).
+    // False on an older host, or refused (the log says why).
+    bool on_chr_update(const char* plugin, std::function<void(BbChrUpdate&)> fn) {
+        if (api->version < 33 || api->size < offsetof(BbHostApi, on_chr_update) + sizeof(api->on_chr_update)) return false;
+        updates_.push_back(std::move(fn));
+        return api->on_chr_update(plugin, &Plugin::update_thunk, &updates_.back()) == 0;
+    }
+
     // --- the world -----------------------------------------------------------
     std::vector<BbChr> characters() const {
         std::size_t n = 0;
@@ -314,6 +326,7 @@ private:
         return (*static_cast<std::function<bool(const BbEventCall&)>*>(fn))(*call) ? 1 : 0;
     }
     static void talk_thunk(BbTalkCall* call, void* fn) { (*static_cast<std::function<void(BbTalkCall&)>*>(fn))(*call); }
+    static void update_thunk(BbChrUpdate* update, void* fn) { (*static_cast<std::function<void(BbChrUpdate&)>*>(fn))(*update); }
     static void camera_thunk(BbCamera* cam, void* self) {
         for (auto& f : static_cast<Plugin*>(self)->cameras_) f(*cam);
     }
@@ -326,6 +339,7 @@ private:
     std::deque<std::function<void(BbEventCall&)>> instructions_;
     std::deque<std::function<bool(const BbEventCall&)>> conditions_;
     std::deque<std::function<void(BbTalkCall&)>> talks_;
+    std::deque<std::function<void(BbChrUpdate&)>> updates_;
 };
 
 // The packed map block (player_block) as its parts: m24_01_00_00 = {24, 1, 0, 0}.

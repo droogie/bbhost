@@ -109,6 +109,7 @@ add_executable(bbhost
   src/host/draw_hooks.cpp
   src/host/task_hooks.cpp
   src/host/script_hooks.cpp
+  src/host/chr_hooks.cpp
   src/host/render_hooks.cpp
   src/host/shader_overrides.cpp
   src/host/scene_look.cpp
@@ -314,6 +315,13 @@ target_include_directories(bb_plugin_script_lines PRIVATE include)
 set_target_properties(bb_plugin_script_lines PROPERTIES OUTPUT_NAME script_lines PREFIX "" CXX_STANDARD 17)
 if(WIN32)
   target_link_options(bb_plugin_script_lines PRIVATE -static)
+endif()
+# A character's own time (plugin API 33), the same way.
+add_library(bb_plugin_own_time MODULE examples/plugins/own_time/own_time.cpp)
+target_include_directories(bb_plugin_own_time PRIVATE include)
+set_target_properties(bb_plugin_own_time PROPERTIES OUTPUT_NAME own_time PREFIX "" CXX_STANDARD 17)
+if(WIN32)
+  target_link_options(bb_plugin_own_time PRIVATE -static)
 endif()
 # The in-game menu example (plugin API 29, docs/plugins.md's In-game menus,
 # which holds it whole - plugin_menu_docs_test checks they are the same).
@@ -1792,6 +1800,11 @@ if(UNIX)
   target_include_directories(script_hooks_test PRIVATE src include)
   target_link_libraries(script_hooks_test PRIVATE Threads::Threads)
   add_test(NAME script_hooks_test COMMAND script_hooks_test)
+  # Plugin API 33's callbacks on a character's own time on their own (tests/chr_hooks_test.cpp).
+  add_executable(chr_hooks_test tests/chr_hooks_test.cpp src/host/chr_hooks.cpp src/core/portable.cpp)
+  target_include_directories(chr_hooks_test PRIVATE src include)
+  target_link_libraries(chr_hooks_test PRIVATE Threads::Threads)
+  add_test(NAME chr_hooks_test COMMAND chr_hooks_test)
   # What a plugin changed in the image before its start gave up, put back (tests/image_changes_test.cpp).
   add_executable(image_changes_test tests/image_changes_test.cpp src/engine/image_changes.cpp src/engine/image_text.cpp src/core/memory.cpp)
   target_include_directories(image_changes_test PRIVATE src include)

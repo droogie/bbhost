@@ -35,13 +35,16 @@
 // Ours is the first function, with a clock: what each step took on the main
 // thread, its waits for the character threads apart, and how many characters
 // were on each list. Of the second it only takes the time; the work is the
-// game's. One thing is different: the list of those whose cloth may move grew
-// in memory from the game's temporary heap, and is a buffer of ours - with
-// more places in the world than it holds, or without one of the game's
-// objects, the game's version runs.
+// game's. Two things are different. Before the first of those whose turn it is
+// begins, plugins may change how long the frame is for each of them
+// (chr_frame.h). And the list of those whose cloth may move grew in memory
+// from the game's temporary heap, and is a buffer of ours: with more places in
+// the world than it holds, or without one of the game's objects, the game's
+// version runs.
 //
 // Leaves, on the main thread. The counts have one writer, and the report
 // reads them.
+#include "decomp/chr/chr_frame.h"
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
 
@@ -178,14 +181,26 @@ inline T* object_at(u64 bn) {
 
 FrameFn g_original = nullptr, g_original_finish = nullptr;
 
+// ---- The plugins' point (chr_frame.h) -------------------------------------------
+
+std::atomic<ChrTurnsFn> g_turns_fn{nullptr};
+std::atomic<bool> g_turns_asked{false};
+
+// From the leaf, through a thunk.
+GUEST_ABI void turns(World* w) {
+    if (const ChrTurnsFn fn = g_turns_fn.load(std::memory_order_acquire)) fn(w);
+}
+using TurnsFn = GUEST_ABI void (*)(World*);
+TurnsFn g_turns = nullptr;
+
 // ---- The clock ----------------------------------------------------------------
 
 // What a step whose work is done on the character threads takes here is the
 // queueing alone.
-enum Lap : int { kListsLap, kClothLap, kBeginLap, kKnockBackLap, kOthersLap, kAnimateLap, kPoseLap, kEndLap, kWaitLap, kFinishLap, kLaps };
-constexpr const char* kLapNames[kLaps] = {"the lists", "cloth",         "begin and act", "knock-back", "the others",
-                                          "animate",   "pose and move", "end",           "waiting for the character threads", "after the physics"};
-enum Count : int { kFrames, kEveryFrame, kItsTurn, kWaiting, kAway, kCounts };
+enum Lap : int { kListsLap, kClothLap, kAskedLap, kBeginLap, kKnockBackLap, kOthersLap, kAnimateLap, kPoseLap, kEndLap, kWaitLap, kFinishLap, kLaps };
+constexpr const char* kLapNames[kLaps] = {"the lists", "cloth", "the plugins", "begin and act", "knock-back", "the others", "animate",
+                                          "pose and move", "end", "waiting for the character threads", "after the physics"};
+enum Count : int { kFrames, kEveryFrame, kItsTurn, kWaiting, kAway, kHandedOver, kCounts };
 
 std::atomic<u64> g_ticks[kLaps];
 std::atomic<u64> g_counts[kCounts];
@@ -435,7 +450,10 @@ inline bool ready(const World* w) {
 
 // sub_1d173b0.
 DECOMP_LEAF void chr_frame(World* w, float step) {
-    if (!ready(w)) return g_original(w, step);
+    if (!ready(w)) {
+        add(g_counts[kHandedOver], 1);
+        return g_original(w, step);
+    }
     Laps laps;
     w->standing_ground_check = 0;
     bb::SprjClothCandidates cloth{};
@@ -451,6 +469,10 @@ DECOMP_LEAF void chr_frame(World* w, float step) {
     laps.end(kClothLap);
 
     if (on_threads()) wait(w, laps);  // tidy, of the frame before
+    if (g_turns_asked.load(std::memory_order_relaxed)) {
+        g_turns(w);
+        laps.end(kAskedLap);
+    }
     each(w->full_update_list.head, [w](Chr* c, float own) {
         method<StepFn>(c, kBegin)(c, own);
         if (on_threads()) game_function<QueueFn>(kQueueAct)(w->chr_thread, c);
@@ -568,17 +590,28 @@ void report() {
     if (decomp_placed("sub_1d173b0") != 1 || frames == 0) return;
     std::string steps;
     for (int i = 0; i < kLaps; ++i) {
+        const u64 ticks = g_ticks[i].load(std::memory_order_relaxed);
+        if (i == kAskedLap && !ticks) continue;  // no plugin asked
         char b[64];
-        const double ms = static_cast<double>(g_ticks[i].load(std::memory_order_relaxed)) / task_loop_ticks_per_ms() / frames;
+        const double ms = static_cast<double>(ticks) / task_loop_ticks_per_ms() / frames;
         std::snprintf(b, sizeof b, "%s%s %.3f", i ? ", " : "", kLapNames[i], ms);
         steps += b;
     }
     host_log("decomp: the characters' frame, ms on the main thread over %.0f frames: %s; characters a frame: %.1f updated every frame, "
-             "%.1f in their turn, %.1f waiting for it, %.1f away",
-             frames, steps.c_str(), count(kEveryFrame) / frames, count(kItsTurn) / frames, count(kWaiting) / frames, count(kAway) / frames);
+             "%.1f in their turn, %.1f waiting for it, %.1f away; frames left to the game's version: %.0f",
+             frames, steps.c_str(), count(kEveryFrame) / frames, count(kItsTurn) / frames, count(kWaiting) / frames, count(kAway) / frames,
+             count(kHandedOver));
 }
 
 }  // namespace
+
+void chr_frame_turns(ChrTurnsFn fn) { g_turns_fn.store(fn, std::memory_order_release); }
+
+bool chr_frame_ask(bool on) {
+    if (decomp_placed("sub_1d173b0") != 1) return false;
+    g_turns_asked.store(on, std::memory_order_release);
+    return true;
+}
 
 // The body is the one ours was written against, but for two reads of the
 // thread's memory, which the loader may have rewritten (core/tls_rewrite.h).
@@ -595,6 +628,7 @@ bool chr_frame_body_ok(const std::uint8_t* entry) {
 }
 
 void decomp_chr_frame_add() {
+    g_turns = reinterpret_cast<TurnsFn>(thunk_wrap(reinterpret_cast<void*>(&turns)));
     DecompFunction frame{"sub_1d173b0", "chr", kFrame, kFrameEntry, sizeof(kFrameEntry), reinterpret_cast<void*>(&chr_frame),
                          DecompKind::Leaf, reinterpret_cast<void**>(&g_original), reinterpret_cast<void*>(&compare_frame), &g_compare};
     frame.report = &report;

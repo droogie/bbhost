@@ -15,6 +15,10 @@
 //     disagrees with a list that is changed.
 //   - Without one of the game's objects, or with more places than the cloth's
 //     list holds, the game's version is handed the frame.
+//   - The plugins' point (decomp/chr/chr_frame.h): asked for, it is called once
+//     in each frame of ours, after the last frame's jobs are waited for and
+//     right before the first character begins. The steps it writes do what they
+//     do in the game's version when its lists hold them.
 //   - The clock's steps add up to the frame, and the counts to its characters.
 //
 // Seven deliberate mistakes must be caught, and the entries and the body are
@@ -33,7 +37,9 @@ int g_chr_frame_mutant = 0;
 
 // What the host gives the file under test: here a call into the game is a call.
 double task_loop_ticks_per_ms() { return 1e6; }
-int decomp_placed(const char*) { return 1; }
+int g_placed = 1;
+int decomp_placed(const char* name) { return std::strcmp(name, "sub_1d173b0") == 0 ? g_placed : 0; }
+void* thunk_wrap(void* fn) { return fn; }
 extern "C" GUEST_ABI std::int64_t hle_call_guest6(void* fn, std::int64_t a0, std::int64_t a1, std::int64_t a2, std::int64_t a3, std::int64_t a4,
                                                   std::int64_t a5) {
     return reinterpret_cast<GUEST_ABI std::int64_t (*)(std::int64_t, std::int64_t, std::int64_t, std::int64_t, std::int64_t, std::int64_t)>(fn)(
@@ -151,7 +157,7 @@ void deed(Chr* c, int at) {
 
 enum Kind : int {
     kPanicked, kMemory, kPushed, kWaited, kLetGo, kGroupGone, kWoken, kQueued, kQueuedAll, kClothSet, kClothShared, kNear, kShortFrameRun,
-    kAnimated, kJobsDone, kPoolDone, kAfter, kFreed, kCall = 0x1000
+    kAnimated, kJobsDone, kPoolDone, kAfter, kFreed, kPoint, kCall = 0x1000
 };
 
 GUEST_ABI void panicked(u64, s32 line, u64 text) { g_events.push_back({kPanicked, static_cast<u64>(line), text, 0}); }
@@ -190,12 +196,25 @@ GUEST_ABI void set_cloth_state(Chr* c, s32 state) {
     g_events.push_back({kClothSet, of(c), static_cast<u64>(static_cast<s64>(state)), 0});
     c->cloth_state = person(c)->cloth_other ? person(c)->cloth_given : state;
 }
+// What plugins do to the steps: at their point in ours, and here, where the
+// lists are made as well and nobody has begun, in the game's version.
+bool g_steps_change = false;
+void change_steps(World* w) {
+    constexpr float kTimes[] = {1, 0.25f, 0, 2, 0.5f};
+    for (Entry* e = w->full_update_list.head; e; e = e->next)
+        e->delta_time *= kTimes[(of(e->actor) - of(g_s.people)) / sizeof(Person) % std::size(kTimes)];
+}
+void point(World* w) {
+    g_events.push_back({kPoint, of(w), 0, 0});
+    change_steps(w);
+}
 GUEST_ABI void share_cloth(bb::SprjClothCandidates* all) {
     u64 at[2];
     std::memcpy(at, all->from, sizeof at);
     g_events.push_back({kClothShared, at[0], at[1], static_cast<u64>(all->end - all->begin) | (of(all) % 16) << 32});
     for (Chr** c = all->begin; c != all->end; ++c) g_events.push_back({kNear, of(*c), 0, 0});
     std::reverse(all->begin, all->end);  // the game's sorts them in place
+    if (g_steps_change) change_steps(&g_s.world);
 }
 // The game's own list of them grows here instead of in its temporary heap.
 GUEST_ABI void push_back(u64 vector, Chr* const* c) {
@@ -412,7 +431,11 @@ int listed(const List& l) {
     return n;
 }
 
-int differential(int scenes, std::uint64_t seed, Counts* counts = nullptr) {
+bool is_point(const Event& e) { return e.kind == kPoint; }
+bool is_begin(const Event& e) { return e.kind == kCall + 0xc8; }
+
+// `plugins`: with the point asked for, against the game's version with the same steps.
+int differential(int scenes, std::uint64_t seed, Counts* counts = nullptr, bool plugins = false) {
     const int before = g_failed;
     eboot_kit::Rng rng(seed);
     static Scene start, after, lists;
@@ -427,7 +450,8 @@ int differential(int scenes, std::uint64_t seed, Counts* counts = nullptr) {
         g_original_finish = eboot_kit::fn<FrameFn>(kFinish);
         begin_run(threads, allocator);
         const u64 differ = g_compare.differ.load();
-        if (wild) {
+        g_steps_change = plugins;
+        if (wild || plugins) {
             g_original(&g_s.world, step);
         } else {
             // Its questions come before the frame's calls: only those are the frame's own.
@@ -437,6 +461,7 @@ int differential(int scenes, std::uint64_t seed, Counts* counts = nullptr) {
             while (asked < g_events.size() && g_events[asked].kind == kCall + 0x1b8) ++asked;
             g_events.erase(g_events.begin(), g_events.begin() + static_cast<std::ptrdiff_t>(asked));
         }
+        g_steps_change = false;
         std::memcpy(&lists, &g_s, sizeof g_s);
         const u8 threads_after = load<u8>(game_address(kOnThreads));
         const std::vector<Event> frame = g_events;
@@ -448,6 +473,12 @@ int differential(int scenes, std::uint64_t seed, Counts* counts = nullptr) {
         std::memcpy(&g_s, &start, sizeof g_s);
         begin_run(threads, allocator);
         chr_frame(&g_s.world, step);
+        CHECK(std::count_if(g_events.begin(), g_events.end(), is_point) == (plugins ? 1 : 0));
+        if (const auto at = std::find_if(g_events.begin(), g_events.end(), is_point); at != g_events.end()) {
+            const auto begin = std::find_if(g_events.begin(), g_events.end(), is_begin);
+            CHECK(at->a == of(&g_s.world) && (begin == g_events.end() || begin == at + 1));
+            g_events.erase(at);
+        }
         CHECK(g_events == frame);
         CHECK(std::memcmp(&lists, &g_s, sizeof g_s) == 0);
         CHECK(load<u8>(game_address(kOnThreads)) == threads_after);
@@ -526,7 +557,8 @@ void handed_over() {
     while (g_s.world.active_chr_set_count < 1);
     g_original = &handed;
     begin_run(1, 0);
-    const u64 frames = g_counts[kFrames].load();
+    CHECK(chr_frame_ask(true));  // (no frame of ours, no point)
+    const u64 frames = g_counts[kFrames].load(), left = g_counts[kHandedOver].load();
     int expected = 0;
     for (const u64 slot : {kDebug, kSession, kCloth, kBehavior, kHavokBehavior}) {
         const u64 had = load<u64>(game_address(slot));
@@ -545,6 +577,8 @@ void handed_over() {
     large.capacity = kMostNear + 1;
     chr_frame(&g_s.world, step);
     CHECK(g_handed == ++expected && g_events.empty() && g_counts[kFrames].load() == frames);
+    CHECK(g_counts[kHandedOver].load() - left == static_cast<u64>(expected));
+    CHECK(chr_frame_ask(false));
     // As many as it holds, all taken.
     static Person one;
     one = g_s.people[0];
@@ -565,6 +599,49 @@ void handed_over() {
     g_s.world.full_update_list = {};
     chr_frame(&g_s.world, step);
     CHECK(g_handed == expected && g_counts[kFrames].load() == frames + 1 && listed(g_s.world.full_update_list) == kMostNear);
+    CHECK(g_counts[kHandedOver].load() - left == static_cast<u64>(expected));
+}
+
+// (A line is held until the log is decided on.)
+std::string reported() {
+    const std::size_t held = host_log_detail::g_hold_n;
+    report();
+    return std::string(host_log_detail::g_hold + held, host_log_detail::g_hold_n - held);
+}
+
+// The point is there while it is asked for, and with our version in place.
+void the_point() {
+    eboot_kit::Rng rng(33);
+    g_original = &handed;
+    const auto called = [&] {
+        float step;
+        make_scene(rng, &step);
+        begin_run(1, 0);
+        const int before = g_handed;
+        chr_frame(&g_s.world, step);
+        CHECK(g_handed == before && !g_events.empty());
+        return std::count_if(g_events.begin(), g_events.end(), is_point);
+    };
+    CHECK(called() == 0);
+    for (const int other : {0, 2}) {  // the game's version, or both in a compare run
+        g_placed = other;
+        CHECK(!chr_frame_ask(true) && called() == 0 && reported().empty());
+    }
+    g_placed = 1;
+    CHECK(called() == 0 && reported().find("the plugins") == std::string::npos);
+    CHECK(chr_frame_ask(true) && called() == 1 && called() == 1);
+    chr_frame_turns(nullptr);
+    CHECK(called() == 0);
+    chr_frame_turns(&point);
+    CHECK(called() == 1 && chr_frame_ask(false) && called() == 0);
+    CHECK(reported().find(", the plugins 0.") != std::string::npos);
+    CHECK(chr_frame_ask(true));
+    Counts n;
+    const int bad = differential(20000, 3, &n, true);
+    CHECK(chr_frame_ask(false));
+    std::printf("%s: %llu frames with the plugins' point and the game's with the same steps, %llu characters in their turn: %d differences\n",
+                kTest, static_cast<ull>(n.scenes), static_cast<ull>(n.turns), bad);
+    CHECK(n.turns > 50000);
 }
 
 // Each step's time is its own, and together they are the frame's.
@@ -592,11 +669,9 @@ void the_clock() {
     CHECK(g_counts[kFrames].load() - counts[kFrames] == 300);
     CHECK(g_counts[kEveryFrame].load() + g_counts[kItsTurn].load() - counts[kEveryFrame] - counts[kItsTurn] == turns);
     CHECK(g_counts[kWaiting].load() - counts[kWaiting] == waiting && g_counts[kAway].load() - counts[kAway] == away);
-    // (A line is held until the log is decided on.)
-    const std::size_t held = host_log_detail::g_hold_n;
-    report();
-    const std::string line(host_log_detail::g_hold + held, host_log_detail::g_hold_n - held);
-    CHECK(line.starts_with("[bbhost] decomp: the characters' frame, ms on the main thread over ") && line.ends_with(" away\n"));
+    const std::string line = reported();
+    CHECK(line.starts_with("[bbhost] decomp: the characters' frame, ms on the main thread over "));
+    CHECK(line.ends_with(" away; frames left to the game's version: " + std::to_string(g_counts[kHandedOver].load()) + "\n"));
     std::printf("%s", line.c_str());
 }
 
@@ -617,6 +692,8 @@ int main() {
         body[at] ^= 1;
     }
     make_stubs();
+    decomp_chr_frame_add();
+    chr_frame_turns(&point);
     Counts n;
     const int bad = differential(40000, 1, &n);
     std::printf("%s: %llu frames of the game's and ours, %llu characters in their turn, %llu waiting, %llu away, %llu calls: %d differences; "
@@ -627,6 +704,7 @@ int main() {
     the_compare();
     handed_over();
     the_clock();
+    the_point();
     int caught = 0;
     const int real = g_failed;
     g_quiet = true;
