@@ -53,10 +53,11 @@ namespace gxvk {
 // other vertex records (host/gxvk_lists.h): with it a Steam Deck's slow
 // frames are about a fifth shorter, and a Radeon 680M under Windows acted out
 // as a smaller one (BBHOST_TIGHT_MEMORY=1) runs 2-3% faster, its slowest frames
-// 11-16% shorter. Today's path (0) with tight memory, where the draws read GX's
-// buffers where they are (the buffer shadow in place there, or no shadow). 0
-// today's path; 1 by handle on any GPU; 2 both, compared; "census" the census
-// alone (as BBHOST_GXVK_CENSUS=1, which can join the others).
+// 11-16% shorter. Today's path (0) on a graphics card taken as one with tight
+// memory (BBHOST_TIGHT_MEMORY=1), where the draws read GX's buffers where they
+// are, across the bus. 0 today's path; 1 by handle on any GPU; 2 both,
+// compared; "census" the census alone (as BBHOST_GXVK_CENSUS=1, which can join
+// the others).
 // Read once, as the GX hooks are installed: the device's kind is asked before
 // the device is made (host_gpu_integrated, host_gpu_memory_tight,
 // host_gpu_small_vram).

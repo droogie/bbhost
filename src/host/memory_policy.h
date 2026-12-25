@@ -21,7 +21,7 @@
 //   the device                                  GX's buffers         imports          upload staging   idle windows
 //   a discrete GPU with room (7.5 GiB+ free)    by handle            by window        kept             let go (***)
 //   one with small video memory                 by handle, budgeted  by window        given back (**)  let go (***)
-//   one with tight memory (heaps under 12 GiB)  today's path         whole            kept             (no windows)
+//   one taken as tight (BBHOST_TIGHT_MEMORY=1)  today's path         whole            kept             (no windows)
 //   an integrated GPU with 8 GiB or more        by handle            by platform (*)  by platform (*)  let go
 //   a smaller integrated GPU (a Steam Deck)     by handle (****)     by platform (*)  by platform (*)  let go
 //   (*) by window and given back under Windows; whole and kept under Linux,
@@ -71,8 +71,19 @@
 // nothing by reading copies in the same RAM: it reads them where they lie.
 // By handle all the same, for the drawing pool, which commits only draws whose
 // vertices are bound so and made a Steam Deck's slow frames about a fifth
-// shorter (docs/rendering.md). A discrete GPU with tight memory holds nothing
-// more than it must.
+// shorter (docs/rendering.md).
+//
+// A graphics card's class goes by its video memory alone (tight, small_vram
+// below). Until v0.2.42 one with under 12 GiB in all its heaps was taken as
+// tight - under Windows every 4 GB card in a PC with 16 GB of memory, half of
+// which the GPU may share: 12,016 MiB in all on a player's Radeon RX 570.
+// Tight, it held neither copies nor mirrors, and read every mesh the game draws
+// across the bus, every frame, with more than 1 GiB of its video memory unused.
+// Held to that card's 3,245 MiB free (BBHOST_TEST_VRAM_MB), 1080p, an RTX 4070
+// took 39.9, 44.6, 17.1 and 73.5 ms of GPU time a frame that way at Old
+// Yharnam, Central Yharnam, Vicar Amelia's room and the Nightmare of Mensis,
+// and 8.8, 10.1, 7.7 and 8.7 as the small card it is. BBHOST_TIGHT_MEMORY=1
+// takes any GPU as tight.
 //
 // Kept apart from Vulkan so a test can drive it.
 #include <cstdint>
@@ -92,7 +103,7 @@ using Device = gxvk::BuffersDevice;
 
 // From the device's kind: integrated first (with 8 GiB of video memory or
 // more, and not tight, a roomy one), then tight memory, then small video
-// memory (gpu.cpp small_vram: a discrete GPU under 7.5 GiB free at the start).
+// memory (small_vram below: a discrete GPU under 7.5 GiB free at the start).
 inline Device device_of(bool integrated, bool integrated_room, bool tight, bool small_vram) {
     if (integrated) return integrated_room && !tight ? Device::kIntegratedRoomy : Device::kIntegrated;
     if (tight) return Device::kTight;
@@ -115,6 +126,44 @@ struct Switches {
     const char* retire_at = nullptr;    // BBHOST_IMPORT_RETIRE_AT
 };
 inline bool given(const char* s) { return s && *s; }
+
+// ---- The device's kind from its heaps (gpu.cpp choose_device reads them) ----
+
+struct Heaps {
+    bool discrete = false;    // a graphics card of its own
+    bool integrated = false;  // (neither: a virtual device or one in software)
+    std::uint64_t all = 0;    // every heap, device-local or not, in bytes
+    std::uint64_t local = 0;  // the device-local ones
+    std::uint64_t free = 0;   // video memory free for us at the start (BBHOST_TEST_VRAM_MB's limit when a smaller card is acted out)
+};
+constexpr std::uint64_t kTightHeaps = 12ull << 30;
+constexpr std::uint64_t kSmallVramFree = 7680ull << 20;
+constexpr std::uint64_t kShortShared = 6ull << 30;
+
+// Whether the device has little memory for everything it holds: under 12 GiB in all its heaps together, where every
+// buffer the host makes has to fit in them at once (RADV keeps every allocation resident, for device addresses) beside
+// ~4.7 GiB of the game's memory: a Steam Deck (1 GiB of VRAM, 8 GiB of GTT) failed its submissions in the world. Not a
+// graphics card, whose class is its video memory's (the note above). `env`: BBHOST_TIGHT_MEMORY, 1 or 0 for any device.
+inline bool tight(const char* env, const Heaps& h) {
+    if (given(env)) return env[0] != '0';
+    return !h.discrete && h.all < kTightHeaps;
+}
+// Whether it is a graphics card with little video memory free for us: under 7.5 GiB at the start. Then the settings that
+// hold memory ahead are cut - spare image heap blocks, display buffers for sizes the run may never use - on top of the
+// reserve and the live mirror share. `env`: BBHOST_SMALL_VRAM; `tight_env`: BBHOST_TIGHT_MEMORY.
+inline bool small_vram(const char* env, const char* tight_env, const Heaps& h) {
+    if (given(env)) return env[0] != '0';
+    if (h.integrated || tight(tight_env, h)) return false;
+    return h.free < kSmallVramFree;
+}
+// Whether the PC has little memory to share with its graphics card: the heaps that are not the card's own under 6 GiB
+// (half of the memory of a PC with 12 GB or less), and under 12 GiB with them. The card keeps its own class; what a
+// smaller GPU leaves out of the system's memory it leaves out too (gpu.cpp start_memory_reserve, engine/live_resolution.cpp).
+// BBHOST_TIGHT_MEMORY=0 says otherwise, =1 is tight.
+inline bool short_shared(const char* tight_env, const Heaps& h) {
+    if (given(tight_env) || !h.discrete || h.all >= kTightHeaps) return false;
+    return h.all - (h.local < h.all ? h.local : h.all) < kShortShared;
+}
 
 struct Policy {
     Device device = Device::kRoomy;
@@ -180,7 +229,7 @@ inline std::string describe(const Policy& p, const Switches& s) {
             std::snprintf(b, sizeof b, "an integrated GPU");
             break;
         case Device::kTight:
-            std::snprintf(b, sizeof b, "a graphics card with tight memory (under 12 GiB in all its heaps)");
+            std::snprintf(b, sizeof b, "a GPU taken as one with tight memory (a graphics card by BBHOST_TIGHT_MEMORY=1 alone)");
             break;
     }
     out = b;

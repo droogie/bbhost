@@ -329,6 +329,10 @@ bool host_gpu_device_lost();
 // memory_tight; a Steam Deck does). Callable before host_gpu_init: the guest
 // patches size the render targets' heap by it.
 bool host_gpu_memory_tight();
+// That, or whether the PC has little memory to share with the graphics card run
+// on (gpu.cpp, short_shared; one with 12 GB or less). As early as
+// host_gpu_memory_tight.
+bool host_gpu_memory_short();
 // Whether the GPU run on is a discrete one with little video memory free -
 // under 7.5 GiB at the start (BBHOST_SMALL_VRAM=0/1 says otherwise) - so the
 // small-video-memory settings apply. Before the device exists, as

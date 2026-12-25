@@ -564,10 +564,9 @@ the background and 50 ms apart, or sooner while more than twenty wait
 there, but until it is done the import counts against what the driver can map.
 Window imports are on by default on a graphics card and on an
 integrated GPU under Windows, where whole spans kept about 1.5 GB more of the
-game's memory resident for the GPU. The memory is imported whole on a card
-with under 12 GB in all its memory heaps, which reads the game's buffers where
-they lie, and on an integrated GPU under Linux, where window imports have not
-been measured as a default yet (AMD's imports go through udmabuf there).
+game's memory resident for the GPU. The memory is imported whole on an
+integrated GPU under Linux, where window imports have not been measured as a
+default yet (AMD's imports go through udmabuf there).
 `gpu.import_windows`, true or false, decides it either way. The log's `gpu:
 memory:` line gives the decision with the others made for the device
 (host/memory_policy.h). The Steam Deck kit turns it on: there the
@@ -1461,8 +1460,8 @@ Until v0.2.42 a thread that stood still for more than a few flips in the
 middle of a copy could lose its segment to another, and the splice asked
 before it marked.)
 Unset, the switch follows the constant buffers' homes: segments where the
-homes bind by handle, off elsewhere (a discrete card with tight memory) with
-the reason in the log;
+homes bind by handle, off elsewhere (a graphics card with
+`BBHOST_TIGHT_MEMORY=1`) with the reason in the log;
 the pool needs 6 hardware threads or more.
 `BBHOST_GXVK_LISTS=segments-compare` draws everything in order and compares
 each draw of a segment that would have been spliced with its commit. On an RTX
@@ -1525,8 +1524,8 @@ level, the GPU's time 2.6% longer), no image pushed to host memory.
 
 **The setups the rule left on the old path: one switch each
 (`BBHOST_GXVK_HOMES_RATE`, `_APU`, `_SMALL`).** Linux at 60 fps and below
-(until v0.2.40), a card under 5,000 MiB free (until v0.2.40), a card with
-tight memory (to this day) and an integrated GPU (a smaller one until v0.2.40
+(until v0.2.40), a card under 5,000 MiB free (until v0.2.40), a card taken as
+one with tight memory (none since v0.2.42, below) and an integrated GPU (a smaller one until v0.2.40
 under Linux and v0.2.42 under Windows, one with room until v0.2.42) kept the path before the homes by
 default: each of their constant buffers was resolved through copy versions,
 twins and pending GPU writes on the command processor (and under Windows the
@@ -1573,11 +1572,11 @@ laptop's RTX 3070 Ti and Radeon 680M (Windows):
   turns them off, `=1` on.
 - `BBHOST_GXVK_HOMES_SMALL=1`, a discrete card under 5,000 MiB free or with
   tight memory, its homes in host memory - unset, the same since v0.2.40 under
-  5,000 MiB free (`=0` the switch back), while a card with tight memory (all
-  its heaps under 12 GiB) keeps the path before the homes until it is
-  measured: there GX's buffers stay on today's path, and the pool's segments
-  with them, so under Windows the run commit would give way to the homes
-  alone. With a 4 GB card acted out (`BBHOST_TEST_VRAM_MB=2950`,
+  5,000 MiB free (`=0` the switch back). (Up to v0.2.41 a card with under 12
+  GiB in all its heaps - a 4 GB one in a PC with 16 GB of memory - was taken as
+  one with tight memory and kept the path before the homes, GX's buffers on
+  today's path and the pool's segments off with them; `BBHOST_TIGHT_MEMORY=1`
+  still takes a card so.) With a 4 GB card acted out (`BBHOST_TEST_VRAM_MB=2950`,
   1080p) the RTX 4070 under Linux ran Old Yharnam, Central Yharnam and the
   Nightmare of Mensis 1.9-2.7% faster than the old path uncapped and the same
   at 60 (59.9, the slowest frames the same), and the laptop's RTX 3070 Ti
@@ -2101,10 +2100,24 @@ start) their copies have a budget - an eighth of what is free, 256-512 MiB
 first and the pool gives room back before the buffer shadow's mirrors are
 refused: without the copies the mirrors carried the meshes, and at a 4 GB
 card's budget they were refused room and the draws read their vertices
-across the bus. A discrete GPU with tight memory (under 12 GiB in all its
-heaps) keeps today's path, where the draws read GX's buffers where they are,
-with no buffer shadow - a copy would hold memory the system needs - unless
-`BBHOST_GXVK_BUFFERS=1`.
+across the bus.
+
+A graphics card's class goes by its video memory alone. Up to v0.2.41 one with
+under 12 GiB in all its heaps together was taken as one with tight memory, as a
+Steam Deck is - under Windows every 4 GB card in a PC with 16 GB of memory, half
+of which the GPU may share (a player's Radeon RX 570: 12,016 MiB in all). Such a
+card kept today's path with neither copies nor the buffer shadow:
+every draw read its vertices and indices across the bus, in every frame, while
+more than 1 GiB of the card's memory stayed unused. An RTX 4070 held to that
+card's 3,245 MiB free (`BBHOST_TEST_VRAM_MB`; 1080p, no frame cap) took 39.9,
+44.6, 17.1 and 73.5 ms of GPU time a frame so at Old Yharnam, Central Yharnam,
+Vicar Amelia's room and the Nightmare of Mensis, and takes 8.8, 10.1, 7.7 and
+8.7 as the card with small video memory it is, with 2.9 GB of it in use instead
+of 2.1. `BBHOST_TIGHT_MEMORY=1` still takes a card as one with tight memory. In
+a PC with 12 GB of memory or less a card with under 12 GiB in all its heaps
+keeps two of that class's limits, which spare the PC's memory rather than the
+card's: 256 MiB of upload staging made ready during loads instead of 768, and
+the render-target heap grown for live changes up to 1080p's pixels only.
 
 On a smaller integrated GPU a handle names no copy but the game's own memory
 (`BBHOST_GXVK_IN_PLACE`, 1 there and 0 elsewhere unless given): at its first

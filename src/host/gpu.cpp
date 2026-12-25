@@ -2678,7 +2678,7 @@ std::atomic<bool> g_policy_known{false};  // host_gpu_memory_policy decided
 // The memory policy's (host/memory_policy.h): BBHOST_IMPORT_WINDOWS (1
 // windows, 0 whole spans), else gpu.import_windows (true, false), else by the
 // device and the platform - windows on an integrated GPU under Windows and on
-// a graphics card (but one with tight memory), whole spans elsewhere. Asked
+// a graphics card, whole spans elsewhere. Asked
 // before the policy is decided, the switches alone answer; with neither set,
 // whole spans without deciding (nothing is imported before the device is
 // made, whose choice decides the policy at the latest).
@@ -5115,10 +5115,10 @@ struct Candidate {
     bool address_report = false;  // VK_EXT_device_address_binding_report (BBHOST_VA_TRACE=2)
     int type_rank = 0;
     VkDeviceSize local = 0;
-    VkDeviceSize heaps = 0;  // every heap, device-local or not (memory_tight)
+    VkDeviceSize heaps = 0;  // every heap, device-local or not (heaps_of)
     // What the heap of its first device-local type has free for this process
     // now: the driver's budget less its usage (VK_EXT_memory_budget), else the
-    // heap's size (small_vram).
+    // heap's size (start_vram_free).
     VkDeviceSize local_free = 0;
     std::uint32_t vendor = 0;  // its PCI vendor (the memory policy: NVIDIA's driver stalls a frame at a staging chunk's free)
 };
@@ -5255,39 +5255,31 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
     return chosen;
 }
 
-// Whether the device has little memory for everything it holds: under 12 GiB
-// in all its heaps together. Every buffer the host makes has to fit in them
-// at once (RADV keeps every allocation resident, for device addresses), and
-// direct memory's imports alone are ~4.7 GiB: a Steam Deck (1 GiB of VRAM,
-// 8 GiB of GTT) failed its submissions in the world. BBHOST_TIGHT_MEMORY=0/1
-// says instead.
-bool memory_tight(const Candidate& c) {
-    const char* e = std::getenv("BBHOST_TIGHT_MEMORY");
-    if (e && *e) return e[0] != '0';
-    return c.heaps < (12ull << 30);
-}
-std::atomic<int> g_tight{-1};  // memory_tight of the device run on, -1 until known
-
-// Whether the device is a discrete GPU with little video memory free for us:
-// under 7.5 GiB at the start (BBHOST_TEST_VRAM_MB's limit when a smaller card
-// is acted out). Then the settings that hold memory ahead are cut - spare
-// image heap blocks, display buffers for sizes the run
-// may never use - on top of the reserve and the live mirror share (the
-// tessellation ring grows as it is needed on every card). Not on an
-// integrated GPU or with tight memory, which have settings of their own (a
-// Steam Deck). BBHOST_SMALL_VRAM=0/1 says instead.
+// The device's kind by its memory (host/memory_policy.h: Heaps): little of it
+// in all (tight: a Steam Deck), a graphics card with little video memory, and
+// one in a PC with little memory to share.
 std::uint64_t start_vram_free(const Candidate& c) {
     std::uint64_t free = c.local_free;
     if (const char* t = std::getenv("BBHOST_TEST_VRAM_MB"); t && std::strtoull(t, nullptr, 10))
         free = std::min<std::uint64_t>(free, std::strtoull(t, nullptr, 10) << 20);
     return free;
 }
-bool small_vram(const Candidate& c) {
-    const char* e = std::getenv("BBHOST_SMALL_VRAM");
-    if (e && *e) return e[0] != '0';
-    if (c.type_rank == 3 || memory_tight(c)) return false;
-    return start_vram_free(c) < (7680ull << 20);
+memory_policy::Heaps heaps_of(const Candidate& c) {
+    memory_policy::Heaps h;
+    h.discrete = c.type_rank == 4;
+    h.integrated = c.type_rank == 3;
+    h.all = c.heaps;
+    h.local = c.local;
+    h.free = start_vram_free(c);
+    return h;
 }
+bool memory_tight(const Candidate& c) { return memory_policy::tight(std::getenv("BBHOST_TIGHT_MEMORY"), heaps_of(c)); }
+bool small_vram(const Candidate& c) {
+    return memory_policy::small_vram(std::getenv("BBHOST_SMALL_VRAM"), std::getenv("BBHOST_TIGHT_MEMORY"), heaps_of(c));
+}
+bool short_shared(const Candidate& c) { return memory_policy::short_shared(std::getenv("BBHOST_TIGHT_MEMORY"), heaps_of(c)); }
+std::atomic<int> g_tight{-1};  // memory_tight of the device run on, -1 until known
+std::atomic<int> g_short{-1};  // short_shared of the device run on, -1 until known (the first answer holds)
 std::atomic<int> g_small{-1};  // small_vram of the device run on, -1 until known (the first answer holds)
 std::atomic<std::int64_t> g_start_free{-1};  // ... and its start_vram_free (the memory policy's budget base), -1 until known
 std::atomic<std::int64_t> g_vendor{-1};      // ... and its PCI vendor, -1 until known
@@ -5595,6 +5587,8 @@ bool init_locked() {
             int unknown = -1;
             g_small.compare_exchange_strong(unknown, small_vram(c) ? 1 : 0);
             g.small_vram = g_small.load() == 1;
+            unknown = -1;
+            g_short.compare_exchange_strong(unknown, short_shared(c) ? 1 : 0);
             std::int64_t none = -1;
             g_start_free.compare_exchange_strong(none, static_cast<std::int64_t>(start_vram_free(c)));
             none = -1;
@@ -5607,6 +5601,10 @@ bool init_locked() {
             host_log("gpu: the device chosen has %s memory than the one the guest patches were sized for", g.tight ? "less" : "more");
         if (g.tight) host_log("gpu: %llu MiB in all heaps: tight memory (BBHOST_TIGHT_MEMORY=0 says otherwise) - no buffer shadow, fewer spares during loads, live resolution up to 1080p's pixels",
                               static_cast<unsigned long long>(c.heaps >> 20));
+        else if (g_short.load() == 1)
+            host_log("gpu: %llu MiB of the PC's memory for the graphics card to share: little of it (BBHOST_TIGHT_MEMORY=0 says otherwise) - less upload "
+                     "staging made ready during loads, live resolution up to 1080p's pixels",
+                     static_cast<unsigned long long>((c.heaps - std::min(c.local, c.heaps)) >> 20));
         if (g_integrated.exchange(g.integrated ? 1 : 0) == (g.integrated ? 0 : 1) && decided)
             host_log("gpu: the device chosen is %s, unlike the one the memory policy was decided for (host/memory_policy.h)",
                      g.integrated ? "an integrated GPU" : "not an integrated GPU");
@@ -10975,8 +10973,9 @@ void start_memory_reserve() {
     constexpr bool kWindowsHost = false;
 #endif
     // With tight memory (memory_tight) only what is needed: the spares are
-    // what a Steam Deck's world ran out of.
-    const std::uint64_t reserve = env("BBHOST_STAGING_RESERVE_MB", g.tight ? 256 : 768) << 20;
+    // what a Steam Deck's world ran out of. And a graphics card's in a PC with
+    // little memory to share.
+    const std::uint64_t reserve = env("BBHOST_STAGING_RESERVE_MB", host_gpu_memory_short() ? 256 : 768) << 20;
     const std::uint64_t floor =
         std::min(apu_memory::staging_floor_mib(std::getenv("BBHOST_STAGING_FLOOR_MB"), g.integrated ? 1 : 0, kWindowsHost) << 20, reserve);
     // Small video memory (small_vram) too: a spare block is 256 MiB of it
@@ -11822,7 +11821,7 @@ namespace {
 void probe_before_device() {
     static std::once_flag once;
     std::call_once(once, [] {
-        bool tight = false, small = false, integrated = false, room = false;
+        bool tight = false, small = false, few = false, integrated = false, room = false;
         std::int64_t free = 0, vendor = 0;
         if (g_enabled) {
             obs_capture_policy();  // before the first instance, this one
@@ -11839,6 +11838,7 @@ void probe_before_device() {
                     const Candidate& c = usable[static_cast<std::size_t>(chosen)];
                     tight = memory_tight(c);
                     small = small_vram(c);
+                    few = short_shared(c);
                     integrated = c.type_rank == 3;
                     room = integrated_room(c);
                     free = static_cast<std::int64_t>(start_vram_free(c));
@@ -11851,6 +11851,8 @@ void probe_before_device() {
         g_tight.compare_exchange_strong(unknown, tight ? 1 : 0);
         unknown = -1;
         g_small.compare_exchange_strong(unknown, small ? 1 : 0);
+        unknown = -1;
+        g_short.compare_exchange_strong(unknown, few ? 1 : 0);
         unknown = -1;
         g_integrated.compare_exchange_strong(unknown, integrated ? 1 : 0);
         unknown = -1;
@@ -11867,6 +11869,11 @@ bool host_gpu_memory_tight() {
     if (const int t = g_tight.load(); t >= 0) return t == 1;
     probe_before_device();
     return g_tight.load() == 1;
+}
+
+bool host_gpu_memory_short() {
+    if (g_short.load() < 0) probe_before_device();
+    return g_short.load() == 1 || host_gpu_memory_tight();
 }
 
 bool host_gpu_small_vram() {

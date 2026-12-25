@@ -371,7 +371,6 @@ the start, says which of these the GPU is and what decided each part:
 |---|---|---|---|---|
 | A graphics card with 7.5 GB or more of video memory free | copies in video memory | imported a 16 MB window at a time | kept | let go (kept on NVIDIA's driver under Windows) |
 | One with less free | copies in video memory, within a budget | imported a 16 MB window at a time | given back in play (kept on NVIDIA's driver, whose free of each chunk stalls a frame) | let go (kept on NVIDIA's driver under Windows) |
-| One with under 12 GB in all its memory heaps | read where they are | imported whole | kept | (no windows) |
 | An integrated GPU with 8 GB of video memory or more | copies in video memory | a window at a time under Windows, whole under Linux | given back under Windows | let go |
 | A smaller integrated GPU (a Steam Deck too) | read where they are | a window at a time under Windows, whole under Linux | given back under Windows | let go (under Linux at loads) |
 
@@ -379,8 +378,11 @@ the start, says which of these the GPU is and what decided each part:
 `BBHOST_IMPORT_WINDOWS` (or `import_windows` under `[gpu]`),
 `BBHOST_STAGING_RETURN` (or `staging_return`) and `BBHOST_IMPORT_RETIRE`
 each change one part, on any GPU. `BBHOST_TIGHT_MEMORY=1` has any GPU treated
-as one with under 12 GB in all its heaps (an integrated one as the smaller
-kind), `=0` as one with more. The Steam Deck kit's toml turns window
+as one with little memory in all (`=0` none): an integrated one as the smaller
+kind, and a graphics card then reads the game's buffers where they are, across
+the bus, with the game's memory imported whole - as every card with under 12 GB
+in all its memory heaps did up to v0.2.41, a 4 GB card in a PC with 16 GB of
+memory among them. The Steam Deck kit's toml turns window
 imports on. A window import none of whose windows the GPU has used for a
 minute is let go (its memory unpinned once the work that used it has run)
 and imported again if it is wanted again. On NVIDIA's driver under Windows
@@ -489,14 +491,15 @@ block back within seconds of an arrival, and the compaction takes what it
 leaves. The exit line `made in play` counts the image heap blocks that had to
 be made while the game played.
 
-On other GPUs, unless memory is tight, and on an integrated GPU with 8 GB of
+On a graphics card, and on an integrated GPU with 8 GB of
 video memory or more, the game's own immutable vertex and index buffers are
 bound from copies of their own, made in video memory as they are first
 drawn, so the command processor does not look each draw's bytes up; one
 that finds no room keeps the mirrors until a later draw finds room for it
 (`BBHOST_GXVK_ROOM_RETRY=0` leaves it on the mirrors for good, as before;
 `BBHOST_GXVK_BUFFERS=0` goes back to
-the mirrors for all of them; `=1` makes the copies with tight memory too). On
+the mirrors for all of them; `=1` makes the copies with
+`BBHOST_TIGHT_MEMORY=1` too). On
 a smaller integrated GPU (a Steam Deck) each buffer's place in the
 game's memory is looked up once and kept, with no copy
 (`BBHOST_GXVK_IN_PLACE=0` makes copies there, `=1` keeps the place on any

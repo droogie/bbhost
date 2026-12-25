@@ -19,9 +19,10 @@ enum class Mode { kWhole, kWindows, kUndecided };
 // what the GPU writes in twins, vertex data GX rewrites copied as recorded):
 // little is left that it reads where the game has it, and whole spans pinned
 // 5 GiB of system memory for it, 1.5 s of the start; whole spans on a card
-// with tight memory, which reads GX's buffers where they lie, and on a Linux
-// integrated GPU, which imports through udmabuf dma-bufs with tight memory -
-// not measured with window imports yet (the Steam Deck kit sets them itself).
+// taken as one with tight memory (BBHOST_TIGHT_MEMORY=1), which reads GX's
+// buffers where they lie, and on a Linux integrated GPU, which imports through
+// udmabuf dma-bufs with tight memory - not measured with window imports yet
+// (the Steam Deck kit sets them itself).
 // `integrated` is -1 until the device is chosen: undecided then.
 inline Mode decide(const char* env, const char* config, int integrated, bool windows_host, int own_copies = 0) {
     if (env && *env) return env[0] == '1' ? Mode::kWindows : Mode::kWhole;

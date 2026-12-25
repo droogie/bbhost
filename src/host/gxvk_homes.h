@@ -98,9 +98,10 @@
 // kSmallHomesFreeMiB free or with tight memory, by default; 2 the same in
 // compare mode; 0 the rule before (off there, Windows' run commit on). Unset
 // since v0.2.40 it is 1 under kSmallHomesFreeMiB free and 0 with tight memory
-// (RuleSwitches::tight): there GX's buffers stay on today's path and the pool's
-// segments with them, so under Windows the run commit would give way to the
-// homes alone - not measured yet. BBHOST_GXVK_HOMES_RATE (0 / 1 / 2): the default at 60
+// (RuleSwitches::tight; a graphics card's by BBHOST_TIGHT_MEMORY=1 alone since
+// v0.2.42): there GX's buffers stay on today's path and the pool's segments
+// with them, so under Windows the run commit would give way to the homes
+// alone. BBHOST_GXVK_HOMES_RATE (0 / 1 / 2): the default at 60
 // fps and below where the run commit is not on by the platform's default
 // (Linux) - 1, on, unset since v0.2.40; 0 the rule before (above 60 only); 2
 // compare there. _APU unset is 1 on an integrated GPU (unset_for: a smaller
@@ -167,7 +168,7 @@ Mode env_mode();
 // The reasons it is off, as bits (none: on).
 enum DefaultOff : unsigned {
     kDefaultOffIntegrated = 1u << 0,  // an integrated GPU (its video memory is the system's)
-    kDefaultOffTight = 1u << 1,       // tight memory (all heaps under 12 GiB)
+    kDefaultOffTight = 1u << 1,       // tight memory (host/memory_policy.h tight)
     kDefaultOffSmall = 1u << 2,       // small video memory under kSmallHomesFreeMiB free, no BBHOST_GXVK_HOMES_BUDGET_MB (small_refused)
     kDefaultOffRate = 1u << 4,        // a frame rate of kDefaultAboveFps or less (frame_rate_game_fps), the run commit not on by default
     kDefaultOffRunCommit = 1u << 5,   // the run commit turned on by BBHOST_RUN_COMMIT (list_resolve::commit_by_setting)
@@ -218,13 +219,12 @@ constexpr bool run_commit_gives_way(bool bound, bool run_commit_by_default) {
 // Where a home's memory lies (kNone: no homes made).
 enum class Memory : int { kNone = 0, kDevice = 1, kHost = 2 };
 
-// The device as the homes see it: the memory policy's classes (host/memory_policy.h device_of; gpu.cpp
-// memory_tight, small_vram) and the video memory free at the start (BBHOST_TEST_VRAM_MB's limit when a smaller card
-// is acted out).
+// The device as the homes see it: the memory policy's classes (host/memory_policy.h device_of, tight, small_vram) and
+// the video memory free at the start (BBHOST_TEST_VRAM_MB's limit when a smaller card is acted out).
 struct DeviceInfo {
     bool integrated = false;       // an integrated GPU
     bool integrated_room = false;  // ... with 8 GiB of video memory or more, and not tight (kIntegratedRoomy)
-    bool tight = false;            // all heaps under 12 GiB
+    bool tight = false;            // little memory in all its heaps (a graphics card's by BBHOST_TIGHT_MEMORY=1 alone)
     bool small_vram = false;       // a discrete GPU under 7,680 MiB free at the start
     unsigned long long free_mib = 0;
 };

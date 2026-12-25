@@ -1,6 +1,7 @@
-// The memory policy (host/memory_policy.h): the device's class from its kind,
-// each part's default on every class and platform, every switch winning on
-// any device, and the log line naming what decided each part.
+// The memory policy (host/memory_policy.h): the device's kind from its heaps -
+// real devices' - and its class from that, each part's default on every class
+// and platform, every switch winning on any device, and the log line naming
+// what decided each part.
 #include "host/memory_policy.h"
 
 #include <cstdio>
@@ -27,6 +28,84 @@ constexpr std::uint64_t kMiB = 1ull << 20;
 constexpr std::uint64_t kSmallFree = 2950 * kMiB;  // a 4 GB card's budget less the driver's own (BBHOST_TEST_VRAM_MB=2950)
 
 bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
+
+// A device's heaps, in MiB: every heap, the device-local ones of them, the video memory free at the start.
+enum class Kind { kDiscrete, kIntegrated, kOther };
+memory_policy::Heaps heaps(Kind k, std::uint64_t all, std::uint64_t local, std::uint64_t free) {
+    memory_policy::Heaps h;
+    h.discrete = k == Kind::kDiscrete;
+    h.integrated = k == Kind::kIntegrated;
+    h.all = all * kMiB;
+    h.local = local * kMiB;
+    h.free = free * kMiB;
+    return h;
+}
+// Its class as gpu.cpp has it (host_gpu_memory_policy), and whether the PC has little memory to share with it.
+struct Is {
+    Device device;
+    bool short_shared;
+};
+Is is(const memory_policy::Heaps& h, const char* tight_env = nullptr, const char* small_env = nullptr) {
+    const bool room = h.integrated && h.local >= 8192 * kMiB;  // gpu.cpp integrated_room
+    return {device_of(h.integrated, room, memory_policy::tight(tight_env, h), memory_policy::small_vram(small_env, tight_env, h)),
+            memory_policy::short_shared(tight_env, h)};
+}
+bool operator==(const Is& a, const Is& b) { return a.device == b.device && a.short_shared == b.short_shared; }
+
+void test_heaps() {
+    // A graphics card by its video memory, whatever the PC's: a Radeon RX 570 in a PC with 16 GB of memory (a player's
+    // log: 12,016 MiB in all its heaps, under the 12 GiB that made it a tight one until v0.2.42), the same card in one
+    // with 32, a 6 GB card in one with 16, 8 GB ones.
+    const auto rx570 = heaps(Kind::kDiscrete, 12016, 4096, 3245);
+    CHECK((is(rx570) == Is{Device::kSmallVram, false}));
+    CHECK((is(heaps(Kind::kDiscrete, 20200, 4096, 3245)) == Is{Device::kSmallVram, false}));
+    CHECK((is(heaps(Kind::kDiscrete, 14300, 6168, 5200)) == Is{Device::kSmallVram, false}));
+    CHECK((is(heaps(Kind::kDiscrete, 16200, 8017, 7249)) == Is{Device::kSmallVram, false}));
+    CHECK((is(heaps(Kind::kDiscrete, 16300, 8192, 7900)) == Is{Device::kRoomy, false}));
+    CHECK((is(heaps(Kind::kDiscrete, 205677, 12528, 10800)) == Is{Device::kRoomy, false}));
+    // In a PC with 8 GB of memory (or 12: 6 GiB to share, less a little) the card is the same, and spares the PC's
+    // memory - but not one whose heaps come to 12 GiB with it, as before.
+    CHECK((is(heaps(Kind::kDiscrete, 4096 + 3980, 4096, 3245)) == Is{Device::kSmallVram, true}));
+    CHECK((is(heaps(Kind::kDiscrete, 6168 + 3980, 6168, 5200)) == Is{Device::kSmallVram, true}));
+    CHECK((is(heaps(Kind::kDiscrete, 4096 + 6040, 4096, 3245)) == Is{Device::kSmallVram, true}));
+    CHECK((is(heaps(Kind::kDiscrete, 8192 + 3980, 8192, 7900)) == Is{Device::kRoomy, true}));
+    CHECK((is(heaps(Kind::kDiscrete, 12282 + 3980, 12282, 10800)) == Is{Device::kRoomy, false}));
+    // The borders: 6 GiB to share, 12 GiB in all, 7,680 MiB free.
+    CHECK(memory_policy::short_shared(nullptr, heaps(Kind::kDiscrete, 4096 + 6143, 4096, 3245)));
+    CHECK(!memory_policy::short_shared(nullptr, heaps(Kind::kDiscrete, 4096 + 6144, 4096, 3245)));
+    CHECK(memory_policy::short_shared(nullptr, heaps(Kind::kDiscrete, 12287, 8000, 7000)));
+    CHECK(!memory_policy::short_shared(nullptr, heaps(Kind::kDiscrete, 12288, 8000, 7000)));
+    CHECK(memory_policy::small_vram(nullptr, nullptr, heaps(Kind::kDiscrete, 30000, 8192, 7679)));
+    CHECK(!memory_policy::small_vram(nullptr, nullptr, heaps(Kind::kDiscrete, 30000, 8192, 7680)));
+    // Nothing but the card's own heaps (a driver that shares none): nothing to share is little, and no wrap below zero.
+    CHECK(memory_policy::short_shared(nullptr, heaps(Kind::kDiscrete, 4096, 4096, 3245)));
+    CHECK(memory_policy::short_shared(nullptr, heaps(Kind::kDiscrete, 4096, 8192, 3245)));
+    // An integrated GPU by all its heaps: a Steam Deck and a small APU's are tight, a Radeon 680M's with 32 GB of memory
+    // and a Strix Halo's aren't; never small, and never short beside it.
+    const auto deck = heaps(Kind::kIntegrated, 9216, 1024, 900);
+    CHECK(memory_policy::tight(nullptr, deck) && (is(deck) == Is{Device::kIntegrated, false}));
+    CHECK(memory_policy::tight(nullptr, heaps(Kind::kIntegrated, 12287, 2048, 1900)));
+    CHECK(!memory_policy::tight(nullptr, heaps(Kind::kIntegrated, 12288, 2048, 1900)));
+    CHECK((is(heaps(Kind::kIntegrated, 16100, 10700, 9900)) == Is{Device::kIntegratedRoomy, false}));
+    CHECK((is(heaps(Kind::kIntegrated, 11000, 8192, 7000)) == Is{Device::kIntegrated, false}));  // room, but tight
+    CHECK(!memory_policy::small_vram(nullptr, nullptr, heaps(Kind::kIntegrated, 16100, 4096, 3900)));
+    // A device in software goes by all its heaps too.
+    CHECK((is(heaps(Kind::kOther, 7900, 7900, 7900)) == Is{Device::kTight, false}));
+    CHECK((is(heaps(Kind::kOther, 257000, 257000, 257000)) == Is{Device::kRoomy, false}));
+    // The switches: BBHOST_TIGHT_MEMORY=1 takes any device as tight, =0 none, and a PC short of memory neither way;
+    // BBHOST_SMALL_VRAM says for a card's own class, not over a tight one.
+    CHECK((is(rx570, "1") == Is{Device::kTight, false}));
+    CHECK((is(heaps(Kind::kDiscrete, 205677, 12528, 10800), "1") == Is{Device::kTight, false}));
+    CHECK((is(heaps(Kind::kDiscrete, 8076, 4096, 3245), "1") == Is{Device::kTight, false}));
+    CHECK((is(heaps(Kind::kDiscrete, 8076, 4096, 3245), "0") == Is{Device::kSmallVram, false}));
+    CHECK((is(heaps(Kind::kDiscrete, 8076, 4096, 3245), "") == Is{Device::kSmallVram, true}));  // empty: unset
+    CHECK(!memory_policy::tight("0", deck) && memory_policy::tight("1", heaps(Kind::kIntegrated, 16100, 10700, 9900)));
+    CHECK((is(rx570, nullptr, "0") == Is{Device::kRoomy, false}) && (is(rx570, nullptr, "") == Is{Device::kSmallVram, false}));
+    CHECK((is(heaps(Kind::kDiscrete, 205677, 12528, 10800), nullptr, "1") == Is{Device::kSmallVram, false}));
+    CHECK((is(heaps(Kind::kDiscrete, 205677, 12528, 10800), nullptr, "") == Is{Device::kRoomy, false}));
+    CHECK((is(rx570, "1", "1") == Is{Device::kTight, false}));
+    CHECK(!memory_policy::small_vram(nullptr, "1", rx570) && memory_policy::small_vram("1", "1", rx570));
+}
 
 void test_device_of() {
     // Integrated first: with room and not tight a roomy one; tight or small, a smaller one, whatever else is said.
@@ -233,6 +312,7 @@ void test_retire() {
     CHECK(has(d, "a window import a minute without a use let go") && !has(d, "(BBHOST_IMPORT_RETIRE)"));
     d = memory_policy::describe(decide(Device::kTight, true, kSmallFree, false, none), none);
     CHECK(!has(d, "let go") && !has(d, "window import kept"));  // whole imports: no part said
+    CHECK(has(d, "taken as one with tight memory (a graphics card by BBHOST_TIGHT_MEMORY=1 alone)"));
     d = memory_policy::describe(decide(Device::kRoomy, true, 10800 * kMiB, false, none), none);
     CHECK(has(d, "a window import a minute without a use let go"));
     d = memory_policy::describe(decide(Device::kIntegrated, true, 2048 * kMiB, false, none), none);
@@ -330,6 +410,7 @@ void test_describe() {
 }  // namespace
 
 int main() {
+    test_heaps();
     test_device_of();
     test_defaults();
     test_switches();
