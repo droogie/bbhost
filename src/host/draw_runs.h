@@ -19,6 +19,17 @@ struct BufferEntry;
 
 namespace draw_runs {
 
+// How a run draws the world's meshes: 0 whole, as the game does; 1 cut; 2 cut and checked (draw_runs_check.cpp).
+//
+// BBHOST_MESH_RUNS (`env`) says it for any device. Unset, a smaller integrated GPU under Linux cuts them, if its driver takes
+// what is left of a mesh in one call (`one_call`: VK_EXT_multi_draw): on a Steam Deck, uncapped, that made 1.8 to 5.1% more
+// frames at 1280x800 and 1.6 to 2.4% at 960x600 with Model detail Low, more at each of the places measured. The other devices
+// draw them whole until they have been measured.
+constexpr int mode_for(const char* env, bool small_integrated, bool windows_host, bool one_call) {
+    if (env && *env) return *env == '1' ? 1 : *env == '2' ? 2 : 0;
+    return small_integrated && !windows_host && one_call ? 1 : 0;
+}
+
 // Where the bytes of a constant buffer are for the CPU.
 struct Source {
     enum Kind : std::uint8_t {

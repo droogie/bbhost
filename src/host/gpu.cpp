@@ -5816,7 +5816,7 @@ bool init_locked() {
                      stages, subp.supportedOperations);
         }
     }
-    bool multi_draw = false;  // VK_EXT_multi_draw, asked for with BBHOST_MESH_RUNS
+    bool multi_draw = false;  // VK_EXT_multi_draw, asked for where the world's meshes are cut (g.mesh_runs)
     {
         // Shader-level compile paths: D3D11 titles compile
         // each stage once when it is created and keep state separate; these are
@@ -5873,10 +5873,10 @@ bool init_locked() {
             g.vrs_depth_writes = pr.fragmentShadingRateWithShaderDepthStencilWrites == VK_TRUE;
             g.vrs_sample_mask = pr.fragmentShadingRateWithShaderSampleMask == VK_TRUE;
         }
-        // The world's meshes drawn without what of them is off the screen (host/draw_runs.h; BBHOST_MESH_RUNS=1, =2 checked):
-        // what is left of a mesh is several ranges of its indices, drawn in one call where the device can.
-        if (const char* e = std::getenv("BBHOST_MESH_RUNS")) g.mesh_runs = e[0] == '1' ? 1 : e[0] == '2' ? 2 : 0;
-        if (g.mesh_runs && has("VK_EXT_multi_draw")) {
+        // The world's meshes drawn without what of them is off the screen (host/draw_runs.h mode_for; BBHOST_MESH_RUNS=0|1, =2
+        // checked): what is left of a mesh is several ranges of its indices, drawn in one call where the device can.
+        bool one_call = false;
+        if (has("VK_EXT_multi_draw")) {
             VkPhysicalDeviceMultiDrawFeaturesEXT qm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT};
             VkPhysicalDeviceFeatures2 qf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             qf.pNext = &qm;
@@ -5886,8 +5886,11 @@ bool init_locked() {
             qp.pNext = &pm;
             vkGetPhysicalDeviceProperties2(g.phys, &qp);
             const char* e = std::getenv("BBHOST_MULTI_DRAW");
-            multi_draw = qm.multiDraw && pm.maxMultiDrawCount >= draw_runs::kMostRanges && !(e && e[0] == '0');
+            one_call = qm.multiDraw && pm.maxMultiDrawCount >= draw_runs::kMostRanges && !(e && e[0] == '0');
         }
+        const memory_policy::Policy& mp = host_gpu_memory_policy();
+        g.mesh_runs = draw_runs::mode_for(std::getenv("BBHOST_MESH_RUNS"), mp.device == memory_policy::Device::kIntegrated, mp.windows_host, one_call);
+        multi_draw = g.mesh_runs && one_call;
         // GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear: z clipped at
         // -w, not 0 - the point lights' cube shadows' casters): VK_EXT_depth_clip_control's
         // [-1, 1]. Without it those draws lost everything in the near part of
@@ -6564,10 +6567,14 @@ bool init_locked() {
              g.vrs ? (g.vrs_sample_mask ? ", and with the sample mask" : ", never with the sample mask") : "");
     if (g.device && multi_draw)
         g.cmd_draw_multi_indexed = reinterpret_cast<PFN_vkCmdDrawMultiIndexedEXT>(vkGetDeviceProcAddr(g.device, "vkCmdDrawMultiIndexedEXT"));
-    if (g.mesh_runs)
-        host_log("gpu: the world's meshes drawn without what of them is off the screen (BBHOST_MESH_RUNS=%d%s), the rest of one %s", g.mesh_runs,
-                 g.mesh_runs == 2 ? ": and checked" : "",
+    if (g.mesh_runs) {
+        const char* const e = std::getenv("BBHOST_MESH_RUNS");
+        host_log("gpu: the world's meshes drawn without what of them is off the screen (%s), the rest of one %s",
+                 !(e && *e)         ? "the default on this GPU; BBHOST_MESH_RUNS=0 draws them whole"
+                 : g.mesh_runs == 2 ? "BBHOST_MESH_RUNS=2: and checked"
+                                    : "BBHOST_MESH_RUNS=1",
                  g.cmd_draw_multi_indexed ? "in one call (VK_EXT_multi_draw)" : "in a call a range (no VK_EXT_multi_draw, or BBHOST_MULTI_DRAW=0)");
+    }
     if (g.device == VK_NULL_HANDLE) {
         host_log("gpu: device creation failed (needs Vulkan 1.3 dynamic rendering, bufferDeviceAddress, shaderInt64, geometry shaders, host memory import)");
         return false;
