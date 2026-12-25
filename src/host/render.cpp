@@ -36670,10 +36670,8 @@ void kept_clears_selftest_locked() {
         const int use = static_cast<int>(lot(3));                         // a draw, a texture, a copy
         const std::uint32_t gen = use == 1 ? 0 : 0x7fff0000u + round;     // (the T# below names no resource)
         std::vector<GpuClearView> clears(many ? 70 + lot(40) : 1 + lot(10));
-        std::uint32_t named = 1;  // layers
         for (GpuClearView& c : clears) {
             const std::uint32_t last = lot(layers), first = lot(last + 1);
-            named = std::max(named, last + 1);
             c = view_token(depth, stencil, first, last, gen);
             for (float& v : c.rgba) v = static_cast<float>(lot(256)) / 255.0f;
             c.flags = 1 + lot(3);
@@ -36709,11 +36707,16 @@ void kept_clears_selftest_locked() {
         ++uses[use];
         RtImage* r = find_render_target(kBase);
         paint(want, clears, kRight);
-        if (!r && std::none_of(want.reached.begin(), want.reached.end(), [&](std::uint8_t v) { return (v & (stencil || !depth ? 3 : 1)) != 0; })) {
+        // The layers any of them reaches: what the image has to hold. (Their views may name more: a clear by rectangle is of layer
+        // 0 alone, one of a plane the format does not have of nothing, and one a later clear covers is not kept.)
+        std::uint32_t reached = 0;
+        for (std::size_t at = 0; at < want.reached.size(); ++at)
+            if (want.reached[at] & (stencil || !depth ? 3 : 1)) reached = static_cast<std::uint32_t>(at / kTexels) + 1;
+        if (!r && !reached) {
             ++unused;  // of a plane the format does not have, all of them
             continue;
         }
-        if (!r || g_kept.count(kBase, gen) || r->layers < named || (use && (!r->initialised || r->view_clear)) || !read_back(*r, image)) {
+        if (!r || g_kept.count(kBase, gen) || r->layers < reached || (use && (!r->initialised || r->view_clear)) || !read_back(*r, image)) {
             ++lost;
             if (logs++ < 6) {
                 host_log("kept clears test: round %u: %zu clears of a %s view (%u layers), then use %d: %s", round, clears.size(),
@@ -36750,13 +36753,14 @@ void kept_clears_selftest_locked() {
 
     // One clear to red, then what is not a first use of its resource. `red`, `blue`: the texels of the image a draw then finds.
     constexpr std::uint32_t kGen = 0x7ffe0001u, kOther = 0x7ffe0002u;
+    std::uint64_t red = 0, blue = 0;
     const auto red_kept = [&](std::uint32_t gen) {
+        red = blue = 0;
         GpuClearView c = view_token(false, false, 0, 0, gen);
         c.rgba[0] = c.rgba[3] = 1.0f;
         clear_view_locked(c, true, nullptr);
         return g_kept.count(kBase, gen) == 1 && !find_render_target(kBase);
     };
-    std::uint64_t red = 0, blue = 0;
     const auto drawn = [&](std::uint32_t gen) {
         red = blue = 0;
         RtImage* r = as_a_draw(false, false, 1, gen);
@@ -36777,7 +36781,6 @@ void kept_clears_selftest_locked() {
     none.flags = 2;
     clear_view_locked(none, true, nullptr);
     bool ok = !g_kept.any(kBase) && !find_render_target(kBase);
-    red = blue = 0;
     told_as("the stencil of a view without one: nothing to keep", ok);
     ok = red_kept(kGen) && drawn(kOther) && !red && g_kept.count(kBase, kGen) == 1;
     render_retire_generation_locked(kBase, kBytes, kGen, 0, false);
@@ -36790,10 +36793,11 @@ void kept_clears_selftest_locked() {
     kept_clears_before_copy_locked(kBase, kBase + (1u << 24), kBytes / 2, kGen, 0);
     ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && drawn(kGen);
     told_as("a copy over half of it: by address, for the next target", ok && red == kTexels);
-    ok = red_kept(kGen);
+    // (What goes by address asks the registry whose the memory is: it knows no resource here, so these two clears are none's.)
+    ok = red_kept(0);
     const float to_blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
     render_handle_fill_locked(kBase, kBytes, to_blue, 0, 0);
-    ok = ok && !g_kept.any(kBase) && drawn(kGen);
+    ok = ok && !g_kept.any(kBase) && drawn(0);
     told_as("a fill by address after it covers it", ok && blue == kTexels);
     ok = red_kept(0);
     kept_clears_written_locked(kBase, kKeptStore);
