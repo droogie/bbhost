@@ -5,11 +5,14 @@
 #include "engine/addr.h"
 #include "log.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace {
 
 constexpr std::uint64_t kGameDataMan = 0x593b130;  // GameDataMan*; the local record at +0x08
+constexpr std::uint64_t kWorldChrMan = 0x593e878;  // WorldChrMan*; the player's ChrIns at +0x60
 
 struct Stat {
     const char* name;
@@ -30,21 +33,50 @@ constexpr Stat kStats[] = {
     {"true_deaths", true, 0x84, false}, {"deaths", true, 0x88, false},     {"play_time_ms", true, 0x94, false},
 };
 
+// Hit points and stamina are the character's. Its data module counts them, each
+// with its maximum behind it and behind that the base the maximum is made from,
+// every frame, with what the runes and effects do to it (sub_1e572e0). The record
+// has the same three, and gets a copy of the first two every frame (sub_1cf7880).
+// Behind the hit points' three is what the effects that give hit points too made
+// of the base: what that rose by since the last frame is added to the count.
+struct Gauge {
+    const char *name, *most;
+    std::uint32_t module, record;
+    std::int32_t least;
+};
+constexpr Gauge kGauges[] = {{"hp", "max_hp", 0xf8, 0x14, 0}, {"stamina", "max_stamina", 0x134, 0x30, -50}};
+
+// No maximum above: the game makes them in floats, and one that no longer fits its
+// 32 bits comes out as 1.
+constexpr float kHighest = 1e9f;
+
 std::uint64_t g_slide = 0;
 bool g_ok = false, g_said = false;
+GaugeRates (*g_rates)(std::uint64_t chr) = nullptr;
 
-std::uint64_t manager() {
-    std::uint64_t man = 0;
-    const auto at = g_slide + (kGameDataMan - kPreferredGuestSlide);
-    if (!g_ok || !host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), &man, 8)) return 0;
-    return man;
+void* host(std::uint64_t at) { return reinterpret_cast<void*>(static_cast<std::uintptr_t>(at)); }
+// The pointer that lies at `at`; 0 where there is none.
+std::uint64_t follow(std::uint64_t at) {
+    std::uint64_t p = 0;
+    return host_read_safe(host(at), &p, 8) ? p : 0;
 }
+
+std::uint64_t manager() { return g_ok ? follow(g_slide + (kGameDataMan - kPreferredGuestSlide)) : 0; }
 
 std::uint64_t record() {
     const std::uint64_t man = manager();
-    std::uint64_t rec = 0;
-    if (!man || !host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(man + 8)), &rec, 8)) return 0;
-    return rec;
+    return man ? follow(man + 8) : 0;
+}
+
+// The player in the world, and its data module; 0 where nobody is in one.
+std::uint64_t player() {
+    const std::uint64_t man = follow(g_slide + (kWorldChrMan - kPreferredGuestSlide));
+    return man ? follow(man + 0x60) : 0;
+}
+std::uint64_t data_module() {
+    std::uint64_t p = player();
+    for (const std::uint32_t next : {0x3b0u, 0x20u}) p = p ? follow(p + next) : 0;
+    return p;
 }
 
 // Where a stat lives, or 0 when no character is loaded (the manager's
@@ -62,10 +94,68 @@ const Stat* find(const char* name) {
     return nullptr;
 }
 
+// The float at `at`, kept from 0 to `room`.
+float fit(std::uint64_t at, float room) {
+    float v = 0;
+    std::memcpy(&v, host(at), sizeof(v));
+    v = v > 0 ? std::min(v, room) : 0;
+    std::memcpy(host(at), &v, sizeof(v));
+    return v;
+}
+
+// What the game makes of a base (sub_1e0d7d0, sub_1e572e0).
+std::int32_t made_of(std::int32_t base, float rate) { return static_cast<std::int32_t>(std::min(static_cast<float>(base) * rate, kHighest)); }
+
+// The least base the game makes `most` of - or the next it can, where a point of the
+// base is more than one of the maximum.
+std::int32_t base_for(std::int32_t most, float rate) {
+    const auto b = static_cast<std::int32_t>(std::min<double>(std::ceil(static_cast<double>(most) / rate), kHighest));
+    return made_of(b - 1, rate) >= most ? b - 1 : b;  // (its product is rounded to a float)
+}
+
+// As the game's own setters keep them (sub_1e0d470, sub_1cd5b80, sub_1cd5c90,
+// sub_1cd5d20): nothing over its maximum, no maximum of 0, and no more to win back
+// by hitting than is missing. The base goes along with the maximum, or the next
+// frame makes the old one again; the record's does not, which the save keeps. What
+// the game would do about the new base in its next frame is done here, so that a
+// count set after the maximum stays as it was set.
+bool set_gauge(const Gauge& g, bool most, std::int64_t value, std::uint64_t module, std::uint64_t rec) {
+    const bool hp = &g == &kGauges[0];
+    std::int32_t v[4];  // the count, its maximum, the base; behind the hit points' what the base came to
+    const std::size_t words = hp ? sizeof(v) : 3 * sizeof(v[0]);
+    if (!host_read_safe(host(module + g.module), v, words)) return false;
+    if (most) {
+        GaugeRates r = g_rates(player());
+        for (float* rate : {&r.hp, &r.hp_given, &r.stamina}) {
+            if (!(*rate > 0 && std::isfinite(*rate))) *rate = 1;
+        }
+        const float rate = hp ? r.hp : r.stamina;
+        v[2] = base_for(static_cast<std::int32_t>(std::clamp<std::int64_t>(value, 1, static_cast<std::int64_t>(kHighest))), rate);
+        v[1] = made_of(v[2], rate);
+        if (hp) {
+            const std::int32_t was = v[3];
+            v[3] = made_of(v[2], r.hp_given);
+            if (v[0] > 0 && v[3] > was) v[0] += v[3] - was;
+        }
+        v[0] = std::min(v[0], v[1]);
+    } else {
+        v[0] = static_cast<std::int32_t>(std::min<std::int64_t>(std::max<std::int64_t>(value, g.least), v[1]));
+    }
+    std::memcpy(host(module + g.module), v, words);
+    std::memcpy(host(rec + g.record), v, 2 * sizeof(v[0]));  // (as the next frame will: who asks before it gets what was set)
+    if (hp) {
+        const float all = fit(module + 0x108, static_cast<float>(v[1] - v[0]));
+        fit(module + 0x10c, all);
+        fit(module + 0x120, all);
+    }
+    return true;
+}
+
 }  // namespace
 
-void player_data_install(ElfImage* image) {
+void player_data_install(ElfImage* image, GaugeRates (*rates)(std::uint64_t chr)) {
     g_slide = image->mem.slide;
+    g_rates = rates;
     g_ok = image->sha256 == kEboot109Sha256;
 }
 
@@ -82,8 +172,14 @@ bool player_stat_set(const char* name, std::int64_t value) {
     const Stat* s = find(name);
     const std::uint64_t base = s ? base_of(*s) : 0;
     if (!base) return false;
+    const std::uint64_t module = data_module();
+    for (const Gauge& g : kGauges) {
+        const bool most = std::strcmp(name, g.most) == 0;
+        if (most && !module) return false;  // (a character that comes into the world makes its own)
+        if (module && (most || std::strcmp(name, g.name) == 0)) return set_gauge(g, most, value, module, base);
+    }
     const std::uint32_t v = static_cast<std::uint32_t>(value);
-    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(base + s->offset)), &v, 4);
+    std::memcpy(host(base + s->offset), &v, sizeof(v));
     return true;
 }
 

@@ -7,6 +7,7 @@
 #include "log.h"
 
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -17,6 +18,8 @@ namespace {
 
 constexpr std::uint64_t kWorldChrMan = 0x593e878;  // WorldChrMan*
 constexpr std::uint64_t kCameraRoot = 0x593e860;   // the camera owner's root object
+constexpr std::uint64_t kMaxHpRate = 0x1be46e0;    // (a character's effects, bool: only those that give hit points too)
+constexpr std::uint64_t kMaxStaminaRate = 0x1be4a20;
 
 std::uint64_t g_slide = 0;      // written before g_ok, read behind it
 std::atomic<bool> g_ok{false};  // the 1.09 game's image is in: the performance meter's thread asks from the start on
@@ -71,6 +74,20 @@ bool world_player_position(float xyz[3], float* yaw) {
     }
     if (yaw) *yaw = y;
     return true;
+}
+
+GaugeRates world_gauge_rates(std::uint64_t chr) {
+    const std::uint64_t effects = chr ? ptr(chr + 0x1c8) : 0;
+    const auto ask = [&](std::uint64_t bn, bool given) {
+        GuestCallRegs r{};
+        r.fn = reinterpret_cast<void*>(static_cast<std::uintptr_t>(slot(bn)));
+        r.ints[0] = effects;
+        r.ints[1] = given ? 1 : 0;
+        hle_call_guest_regs(&r);
+        return std::bit_cast<float>(static_cast<std::uint32_t>(r.ret_xmm0));
+    };
+    if (!effects) return {};
+    return {ask(kMaxHpRate, false), ask(kMaxHpRate, true), ask(kMaxStaminaRate, false)};
 }
 
 std::uint64_t world_camera_owner() {

@@ -15,6 +15,8 @@
 // samples, through a reload to another place.
 #pragma once
 
+#include "engine/player_data.h"
+
 #include <cstdint>
 
 struct ElfImage;
@@ -26,6 +28,10 @@ bool world_camera(float pos[3], float focus[3]);
 // The camera manager the follow camera belongs to (ChrCamOwner: its own camera
 // at +0x10, the follow camera at +0x60); 0 when there is none.
 std::uint64_t world_camera_owner();
+// What the effects on a character, its runes among them, multiply its maximums by, from
+// the game's own two functions (0x1be46e0, 0x1be4a20) as its every frame asks them. On
+// the main thread.
+GaugeRates world_gauge_rates(std::uint64_t chr);
 // The map block the main player is in, packed as the game keeps it at ChrIns
 // +0x3f8 (m24_01_00_00 = 0x18010000). False before the world has a player.
 bool world_player_block(std::uint32_t* block);

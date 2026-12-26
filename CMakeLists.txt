@@ -1342,6 +1342,11 @@ if(UNIX)
   add_executable(chr_rate_test tests/chr_rate_test.cpp)
   target_include_directories(chr_rate_test PRIVATE src)
   add_test(NAME chr_rate_test COMMAND chr_rate_test)
+  # The local player's numbers by name, on a small world with the game's own arithmetic for the frames after a set (engine/player_data.h).
+  add_executable(player_data_test tests/player_data_test.cpp src/engine/player_data.cpp src/core/portable.cpp)
+  target_include_directories(player_data_test PRIVATE src)
+  target_link_libraries(player_data_test PRIVATE Threads::Threads)
+  add_test(NAME player_data_test COMMAND player_data_test)
   # The presenting thread's turns, a picture's copy and its present apart, on an acted-out card and display (host/present_turns.h).
   add_executable(present_turns_test tests/present_turns_test.cpp)
   target_include_directories(present_turns_test PRIVATE src)

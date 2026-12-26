@@ -813,7 +813,15 @@ typedef struct BbHostApi {
      * "ng_cycle", "deaths", "true_deaths", "coop_helps", "invader_kills",
      * "play_time_ms" (these load with the world: at the title they read
      * 0). 0 on success; 1 for an unknown name or when no character is
-     * loaded. Write from on_frame. */
+     * loaded. Write from on_frame.
+     * "hp" and "stamina" are set on the character in the world and kept
+     * within their maximum; 0 hit points kill the hunter. "max_hp" and
+     * "max_stamina" can only be set there (1 at the title). They are what the
+     * maximum comes to with the runes and effects that are on now, and go up
+     * and down with those; a higher "max_hp" gives as many hit points as it
+     * adds, as a rune does, so set "hp" after it. They last until the next
+     * loading screen or level-up, when the game takes the hunter's own again.
+     * (Before host v0.3.1 none of the four had an effect in play.) */
     int (*player_stat_get)(const char* name, int64_t* value);
     int (*player_stat_set)(const char* name, int64_t value);
 

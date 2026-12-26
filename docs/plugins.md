@@ -170,7 +170,12 @@ gives the Binary Ninja address.
   state as numbered flags (bosses killed, doors opened, NPC progress), and a
   callback for every flag a setter changes.
 - `player_stat_get`, `player_stat_set` (v3): level, echoes, insight, the six
-  attributes, HP and stamina, and the save's counters, by name.
+  attributes, HP and stamina, and the save's counters, by name. HP and stamina are
+  set on the character in the world and kept within their maximum; 0 HP kills the
+  hunter. A maximum is set as it comes out with the runes and effects that are on,
+  and lasts until the next loading screen or level-up; `on_world_load` is the place
+  to set it again. Raising the maximum HP gives as much HP as it adds, as a rune
+  does: set `hp` after `max_hp`.
 - `player_position`, `camera_get` (v5), `player_block` (v6): where the player
   and the camera are, and the map block.
 - `player_warp` (v6) and `lamp_warp` (v7): move the player within a block or

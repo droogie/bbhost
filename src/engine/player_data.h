@@ -14,7 +14,14 @@
 
 struct ElfImage;
 
-void player_data_install(ElfImage* image);
+// What a character's active effects, runes among them, multiply its maximums by:
+// of the hit points, of the hit points as far as it gives them too (some effects
+// raise the maximum alone), of the stamina.
+struct GaugeRates {
+    float hp = 1, hp_given = 1, stamina = 1;
+};
+// `rates` answers for a ChrIns, on the game's main thread (world_gauge_rates).
+void player_data_install(ElfImage* image, GaugeRates (*rates)(std::uint64_t chr));
 // "level", "echoes", "insight", "vitality", "endurance", "strength", "skill",
 // "bloodtinge", "arcane", "hp", "max_hp", "stamina", "max_stamina"; and the
 // manager's own counters: "ng_cycle", "deaths", "true_deaths", "coop_helps",
@@ -23,6 +30,12 @@ void player_data_install(ElfImage* image);
 // seed's in the world: 3 deaths, 2,567 s played). False when the name is
 // unknown or no character is loaded.
 bool player_stat_get(const char* name, std::int64_t* value);
+// Hit points and stamina are set on the character in the world, whose own count
+// the record is a copy of, from 0 (stamina from -50, as after a swing too many) to
+// their maximum. A maximum is what it comes to with the effects that are on now, and
+// changes with them; more hit points at the top are as many more there are. It holds
+// until the next loading screen or level-up, when the game takes the hunter's own
+// again; false where nobody is in a world. On the game's main thread.
 bool player_stat_set(const char* name, std::int64_t value);
 // The origin chosen at character creation (the record's byte at +0xce):
 // CharaInitParam row 3000 + origin holds its starting level and attributes,
