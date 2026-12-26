@@ -1338,6 +1338,11 @@ if(UNIX)
   target_include_directories(live_table_test PRIVATE src)
   target_link_libraries(live_table_test PRIVATE Threads::Threads)
   add_test(NAME live_table_test COMMAND live_table_test)
+  # GX's buffers by where their memory starts, for the threads that record a frame: the word, and the table beside the registry's index (engine/buffers_at.h).
+  add_executable(buffers_at_test tests/buffers_at_test.cpp)
+  target_include_directories(buffers_at_test PRIVATE src)
+  target_link_libraries(buffers_at_test PRIVATE Threads::Threads)
+  add_test(NAME buffers_at_test COMMAND buffers_at_test)
   # How many characters move every frame: the game's count, the setting's, and the game's again beside another player (engine/chr_rate.h).
   add_executable(chr_rate_test tests/chr_rate_test.cpp)
   target_include_directories(chr_rate_test PRIVATE src)
