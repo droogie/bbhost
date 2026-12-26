@@ -46,10 +46,13 @@ std::uint32_t g_next = 0;
 // coverage canary's, or a pass's drawn our way against the same as the game
 // draws it: the shadow blur's by tiles (BBHOST_POST_TILES=compare), the glow's
 // by regions (BBHOST_GLOW_REGIONS=compare), the depth of field's pairs of draws
-// as one each (BBHOST_MERGE_DRAWS=compare), the colour grading with its small
-// table (BBHOST_GRADING_TABLE=compare: once for any difference, once for one of
-// more than a step of 255).
-enum : int { kCompareCopy, kCompareCanary, kCompareTiles, kCompareGlow, kCompareMerge, kCompareMix, kCompareGrading, kCompareGradingFar };
+// as one each (BBHOST_MERGE_DRAWS=compare), the motion blur's by tiles
+// (BBHOST_MOTION_TILES=compare), the colour grading with its small table
+// (BBHOST_GRADING_TABLE=compare: once for any difference, once for one of more
+// than a step of 255).
+enum : int {
+    kCompareCopy, kCompareCanary, kCompareTiles, kCompareGlow, kCompareMerge, kCompareMix, kCompareMotion, kCompareGrading, kCompareGradingFar
+};
 struct Pending {
     std::uint32_t slot;
     std::uint64_t serial;  // g.flushes of the recording the compare is in
@@ -73,6 +76,7 @@ PartTally g_tiles{{}, "the sun shadow's blur by tiles", "the same drawn whole"};
 PartTally g_glow{{}, "a pass of the glow by regions", "the same drawn whole"};
 PartTally g_merge{{}, "the depth of field's picture by one draw", "the same by the game's two"};
 PartTally g_mix{{}, "the depth of field's mix with the scene by one draw", "the same by the game's two"};
+PartTally g_motion{{}, "a pass of the motion blur by tiles", "the same drawn whole"};
 PartTally g_grading{{}, "the colour grading with its small table", "the same with the game's"};
 PartTally g_grading_far{{}, "the colour grading with its small table (by more than a step of 255)", "the same with the game's"};
 PartTally& part_of(int kind) {
@@ -81,6 +85,7 @@ PartTally& part_of(int kind) {
         case kCompareGlow: return g_glow;
         case kCompareMerge: return g_merge;
         case kCompareMix: return g_mix;
+        case kCompareMotion: return g_motion;
         case kCompareGrading: return g_grading;
         default: return g_grading_far;
     }
@@ -364,6 +369,9 @@ void glow_regions_compare_locked(RtImage& regions, RtImage& whole) {
 void merge_draws_compare_locked(RtImage& merged, RtImage& apart, bool mix) {
     if (!record_compare_locked(merged, apart, "depth of field", mix ? kCompareMix : kCompareMerge)) ++(mix ? g_mix : g_merge).skipped;
 }
+void motion_tiles_compare_locked(RtImage& tiles, RtImage& whole) {
+    if (!record_compare_locked(tiles, whole, "motion blur", kCompareMotion)) ++g_motion.skipped;
+}
 void grading_table_compare_locked(RtImage& with_small, RtImage& with_game) {
     if (!record_compare_locked(with_small, with_game, "colour grading", kCompareGrading)) ++g_grading.skipped;
     if (!record_compare_locked(with_small, with_game, "colour grading", kCompareGradingFar)) ++g_grading_far.skipped;
@@ -383,6 +391,7 @@ std::string compared_locked(const PartTally& t, int kind, const char* unit) {
 }  // namespace
 std::string post_tiles_compared_locked() { return compared_locked(g_tiles, kCompareTiles, "blurs"); }
 std::string glow_regions_compared_locked() { return compared_locked(g_glow, kCompareGlow, "passes"); }
+std::string motion_tiles_compared_locked() { return compared_locked(g_motion, kCompareMotion, "passes"); }
 std::string grading_table_compared_locked() {
     const std::string any = compared_locked(g_grading, kCompareGrading, "pictures");
     return any + "; by more than a step of 255: " + std::to_string(g_grading_far.differing) + " of " + std::to_string(g_grading_far.compares) + " (" +

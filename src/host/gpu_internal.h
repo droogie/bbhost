@@ -105,6 +105,12 @@ void bb_cmd_pipeline_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPi
 #include "host/glow_regions.h"   // the glow drawn only where something glows
 #include "host/heap_drain.h"    // the targets' drain and the keeper while the vertex copies are refused room
 
+namespace motion_tiles {  // host/motion_tiles.h: the motion blur drawn only where something moves
+struct Blur;
+struct Grid;
+struct Shares;
+}  // namespace motion_tiles
+
 namespace gpu {
 
 // BBHOST_RUN_COMMIT (render.cpp run_commit): a run worker's counters, kept
@@ -2623,6 +2629,25 @@ bool grading_table_pass_locked(StageImages& stage, const char* keep);
 void grading_table_compare_locked(RtImage& with_small, RtImage& with_game);
 std::string grading_table_compared_locked();
 void grading_table_not_compared_locked();
+// BBHOST_MOTION_TILES (host/motion_tiles.h: the motion blur drawn only where something moves; the draws' part is in
+// render.cpp, the rest in motion_tiles.cpp).
+int motion_tiles_mode();      // motion_tiles::Mode
+int motion_tiles_mutant();    // BBHOST_MOTION_TILES_MUTANT=<n> (checks): one thing done wrongly, which compare must see; 0: none
+bool motion_tiles_prepare();  // any thread, once: what the functions below use; false: the device refused some of it
+// The tiles of a picture of `grid`'s size that the two passes of a blur have to draw, found in the velocity map (its view, its
+// size) and drawn into a depth image, which is returned: the first pass is drawn against it at motion_tiles::kFirstDepth, the
+// second at kSecondDepth. Null: not recorded, both are drawn whole. Outside a pass; like the draw below it leaves a pipeline and
+// a viewport of its own bound (render.cpp, run_forget_recorded_locked).
+RtImage* motion_tiles_sort_locked(VkImageView velocity, const motion_tiles::Blur& first, std::uint32_t steps, const motion_tiles::Grid& grid,
+                                  std::uint32_t map_w, std::uint32_t map_h);
+// What a first pass drawn against `mask` left out of `between`, put in from the picture it read; false: not recorded.
+bool motion_tiles_rest_locked(const RtImage& picture, const RtImage& between, const RtImage& mask);
+bool motion_tiles_told_locked(motion_tiles::Shares& s);  // what of the picture the newest sort came to that has run, once each
+// BBHOST_MOTION_TILES=compare: `tiles`, what a pass left by tiles, compared with the same pass drawn whole, as the others are.
+void motion_tiles_compare_locked(RtImage& tiles, RtImage& whole);
+std::string motion_tiles_compared_locked();       // copy_compare.cpp: how many compares, how many differed
+std::string motion_tiles_share_locked(bool all);  // how much of the picture was drawn, since the last time (all: in the run)
+std::string motion_tiles_last_locked();           // the same for the last frame alone, behind a dump's draw list
 bool copy_compare_comparable(VkFormat f);  // a format whose texels a fetch converts the same way for two images
 // Stage 7 (mw_copies.cpp): the middleware's known vertex and index bytes copied once each into a buffer of their own,
 // found again by their contents (their length and two hashes), wherever they lie now - made by the command processor
@@ -3745,6 +3770,9 @@ public:
     void update_sets(std::uint32_t n, const VkWriteDescriptorSet* writes);
     void dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z);
     void dispatch_indirect(VkBuffer buffer, VkDeviceSize offset);
+    // vkCmdDraw of the host's own, one instance, inside a begin_rendering of its own: the viewport and the scissor it
+    // draws with go with it.
+    void draw(const VkViewport& viewport, const VkRect2D& area, std::uint32_t vertices);
     void marker(std::uint32_t value);  // gpu_write_markers
     // The markers' window begins or ends here (host/gpu_markers.h Window;
     // `value` its window_value): recorder.cpp record_marker_window.

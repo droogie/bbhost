@@ -25,6 +25,7 @@
 #include "host/full_write.h"
 #include "host/gpu_internal.h"
 #include "host/grading_table.h"
+#include "host/motion_tiles.h"
 #include "host/options.h"
 #include "host/render_hooks.h"
 #include "host/scene_look.h"
@@ -510,8 +511,11 @@ struct GfxPipeline {
     // the copy's image goes to in `merge_binding` (there before the pipeline); and all of it once more for a scene the copy
     // brings to the picture's size through a filter (merge_draws::Filtered), with the binding its sampler goes to.
     // `grading`: the colour grading's pass with BBHOST_GRADING_TABLE on (host/grading_table.h), in order too.
+    // `motion`: the motion blur's two passes with BBHOST_MOTION_TILES on (host/motion_tiles.h; the texels its shader reads on
+    // either side of a pixel, 0: another pipeline), in order too; its variants' pipeline for the tiles is made with
+    // `merge_input`.
     bool shadow_blur = false, grading = false;
-    std::uint8_t glow = 0, merge = 0;
+    std::uint8_t glow = 0, merge = 0, motion = 0;
     bool tiles_asked = false;
     GfxPipeline* tiles_bound = nullptr;
     VkPipeline tiles_pipeline = VK_NULL_HANDLE, alpha_pipeline = VK_NULL_HANDLE;
@@ -8247,6 +8251,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     pl.glow = glow_regions_mode() != glow_regions::kWhole ? glow_pass_of(pl.name, pl.point_copy) : 0;
     pl.merge = merge_draw_asked(pl.name);
     pl.grading = grading_table_mode() != grading_table::kGame && pl.name == grading_table::kPass;
+    pl.motion = motion_tiles_mode() != motion_tiles::kWhole ? static_cast<std::uint8_t>(motion_tiles::steps_of(pl.name.c_str())) : 0;
     pl.lean = cb_no_fallback;
     pl.hlsl_salted = false;  // set by each lifted stage keyed with its edited shaders' salt
     const PipelineBuildScope build_scope(pl, create ? "built" : "laid out");
@@ -13535,8 +13540,13 @@ VkPipelineColorBlendAttachmentState glow_blend(std::uint8_t pass) {
 // written, and its pixel shader with the copy's colour beside its alpha (merge_second_locked asks the draws for the rest);
 // or the first's, its pixel shader with the second's alpha beside its colour, in a layout with the second's set behind its
 // own (kMergeMix). `filtered`: the first kind, for a scene the copy brings to the picture's size through a filter.
+// Or a pass of the motion blur by tiles (host/motion_tiles.h): the draw as it is, its own two stages and triangle, against a
+// depth image that keeps it off the tiles left out (motion_pass_locked asks the draw for the rest).
 void make_tiles_pipeline(GfxPipeline& v, bool filtered) {
-    const PipelineBuildScope build_scope(v, v.merge ? "for a pair of draws" : v.glow ? "for the glow's regions" : "for the shadow blur's tiles");
+    const PipelineBuildScope build_scope(v, v.merge    ? "for a pair of draws"
+                                            : v.motion ? "for the motion blur's tiles"
+                                            : v.glow   ? "for the glow's regions"
+                                                       : "for the shadow blur's tiles");
     const auto t0 = std::chrono::steady_clock::now();
     VkPipeline made = VK_NULL_HANDLE, alpha = VK_NULL_HANDLE;
     VkShaderModule merged = VK_NULL_HANDLE;
@@ -13566,36 +13576,38 @@ void make_tiles_pipeline(GfxPipeline& v, bool filtered) {
         // pixel of a tile that it may leave as it was.
         bool discard = true, branches = true;
         spirv_discard_branches(v.ps.meta().spirv, discard, branches);
-        fits = v.ps.module && !v.clip_discard && !discard && !branches && input_locations(v.ps.meta().spirv) == (v.glow ? 1u << 0 : 1u << 1);
+        fits = v.ps.module && !v.clip_discard && !discard && !branches;
+        fits = fits && (v.motion ? v.vs.module && v.merge_input && !v.ps.meta().bindless
+                                 : input_locations(v.ps.meta().spirv) == (v.glow ? 1u << 0 : 1u << 1));
     }
-    if (fits && (v.merge || (v.glow ? glow_regions_prepare() : post_tiles_prepare()))) {
+    if (fits && (v.merge || (v.motion ? motion_tiles_prepare() : v.glow ? glow_regions_prepare() : post_tiles_prepare()))) {
         VkPipelineShaderStageCreateInfo stages[2] = {};
         for (VkPipelineShaderStageCreateInfo& st : stages) {
             st.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             st.pName = "main";
         }
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        stages[0].module = v.merge ? v.vs.module : v.glow ? glow_regions_vertex_stage() : post_tiles_vertex_stage();
+        stages[0].module = v.merge || v.motion ? v.vs.module : v.glow ? glow_regions_vertex_stage() : post_tiles_vertex_stage();
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         stages[1].module = v.merge ? merged : v.ps.module;
         const char* const owner = t_library_owner;
         t_library_owner = v.name.c_str();
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ps_wave{};
         const bool ps_sized = fragment_stage_wave(v.ps.meta(), stages[1], ps_wave);
-        const VkFormat format = v.merge ? kMergeFormat : v.glow ? kGlowFormat : VK_FORMAT_R8G8B8A8_UNORM;
+        const VkFormat format = v.merge || v.motion ? kMergeFormat : v.glow ? kGlowFormat : VK_FORMAT_R8G8B8A8_UNORM;
         const VkSpecializationMapEntry wide_entry{gcn::kWideTargetSpecId, 0, 4};
         const std::uint32_t wide = wide_targets({format});
         const VkSpecializationInfo wide_spec{1, &wide_entry, sizeof(wide), &wide};
         if (has_spec_constant(v.ps.meta().spirv, gcn::kWideTargetSpecId)) stages[1].pSpecializationInfo = &wide_spec;
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        if (v.merge) {
+        if (v.merge || v.motion) {
             vi.vertexBindingDescriptionCount = static_cast<std::uint32_t>(v.merge_input->bindings.size());
             vi.pVertexBindingDescriptions = v.merge_input->bindings.data();
             vi.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(v.merge_input->attributes.size());
             vi.pVertexAttributeDescriptions = v.merge_input->attributes.data();
         }
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-        ia.topology = v.merge || v.glow ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        ia.topology = v.merge || v.motion || v.glow ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
         vp.viewportCount = v.glow ? glow_regions::kViewports : 1;
         vp.scissorCount = vp.viewportCount;
@@ -13603,10 +13615,14 @@ void make_tiles_pipeline(GfxPipeline& v, bool filtered) {
         rs.polygonMode = VK_POLYGON_MODE_FILL;
         rs.cullMode = VK_CULL_MODE_NONE;
         rs.lineWidth = 1.0f;
-        rs.depthClampEnable = v.merge && v.merge_input->depth_clamp ? VK_TRUE : VK_FALSE;
+        rs.depthClampEnable = (v.merge || v.motion) && v.merge_input->depth_clamp ? VK_TRUE : VK_FALSE;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-        const VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        if (v.motion) {  // (the draw's depth is its viewport's: motion_tiles::kFirstDepth, kSecondDepth)
+            ds.depthTestEnable = VK_TRUE;
+            ds.depthCompareOp = VK_COMPARE_OP_LESS;
+        }
         VkPipelineColorBlendAttachmentState blend{};
         blend.colorWriteMask = 0xf;
         if (v.glow) blend = glow_blend(v.glow);
@@ -13622,6 +13638,7 @@ void make_tiles_pipeline(GfxPipeline& v, bool filtered) {
         VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         ri.colorAttachmentCount = 1;
         ri.pColorAttachmentFormats = &format;
+        if (v.motion) ri.depthAttachmentFormat = VK_FORMAT_D16_UNORM;  // motion_tiles_sort_locked's
         VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         gpci.pNext = &ri;
         gpci.stageCount = 2;
@@ -13680,6 +13697,7 @@ void make_tiles_pipeline(GfxPipeline& v, bool filtered) {
              v.merge == kMergeMix ? "mix with the scene and its alpha in one draw"
              : filtered           ? "scene's copy through a filter and itself in one draw"
              : v.merge            ? "scene's copy and itself in one draw"
+             : v.motion           ? "motion blur's tiles"
              : v.glow             ? "glow's regions"
                                   : "shadow blur's tiles",
              made ? "made" : fits ? "refused" : "not for this pixel shader", why.empty() ? "" : (" (" + why + ")").c_str(),
@@ -17950,7 +17968,7 @@ bool copy_elide_decide_locked(const DrawState& s, const GpuDraw& d, const GfxPip
             if (s.color[k] && s.color[k]->base == base && s.color_mask[k]) t = k;
         }
         int fail = full_write::kMask;  // not a colour target the draw writes
-        if (t >= 0 && !pl.shadow_blur) {  // (the sun shadow's blur by tiles leaves texels as they were)
+        if (t >= 0 && !pl.shadow_blur && !pl.motion) {  // (by tiles these leave texels as they were)
             full_write::Input in = full_write_input(s, t, pl, d, vi, pl.name);
             in.area_w = area_w;
             in.area_h = area_h;
@@ -25478,6 +25496,10 @@ static void merge_compare(const GpuDraw& d);
 // the game's as well, and compared (below).
 static thread_local std::uint64_t t_grading_drawn = 0;
 static void grading_compare(const GpuDraw& d);
+// BBHOST_MOTION_TILES=compare: the pass of the motion blur the last draw_impl drew by tiles (-1: none); it is then drawn whole as
+// well, and compared (below).
+static thread_local int t_motion_drawn = -1;
+static void motion_compare(const GpuDraw& d);
 
 // One tessellated draw: its preparation and its draw.
 static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
@@ -25634,6 +25656,7 @@ bool host_gpu_draw(const GpuDraw& d) {
             if (t_merge_copied) merge_compare_first(d);
             if (t_merge_drawn) merge_compare(d);
             if (t_grading_drawn) grading_compare(d);
+            if (t_motion_drawn >= 0) motion_compare(d);
             return ok;
         }
     }
@@ -26030,7 +26053,8 @@ bool run_diagnostics_on() {
     }();
     return on || g_draw_census == 3 || g_keep_verts || g_keep_input || g_order_target || vb_race_on() || gxvk::census() || unread_maps_comparing() ||
            post_tiles_mode() == post_tiles::kCompare || glow_regions_mode() == glow_regions::kCompare ||
-           merge_draws_mode() == merge_draws::kCompare || grading_table_mode() == grading_table::kCompare;
+           merge_draws_mode() == merge_draws::kCompare || grading_table_mode() == grading_table::kCompare ||
+           motion_tiles_mode() == motion_tiles::kCompare;
 }
 
 // BBHOST_RUN_COMMIT=compare: a draw call into the digest, and a params block
@@ -28204,9 +28228,11 @@ const char* prim_of(const DrawState& s, full_write::Input& in) {
 }
 
 // Whether the device's linear filter takes a coordinate to 1/256 of a texel, as GPUs' do (full_write::filter_steady goes by
-// it): a software device weighs by the coordinate itself.
+// it): a software device weighs by the coordinate itself. (BBHOST_TEST_FILTER_STEPS=1: taken as one that does, for a run
+// of what asks for it on such a device under the validation layer; its pictures are off by roundings there.)
 bool filter_in_steps() {
     static const bool so = [] {
+        if (const char* e = std::getenv("BBHOST_TEST_FILTER_STEPS"); e && *e == '1') return true;
         VkPhysicalDeviceProperties p{};
         vkGetPhysicalDeviceProperties(g.phys, &p);
         return p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && p.limits.subTexelPrecisionBits == 8;
@@ -28527,16 +28553,19 @@ bool merge_second_locked(MergedDraws& m, const DrawState& s, const GpuDraw& d, c
     return DrawCmds::held(&m) || m.drawn_apart("something recorded between them", DrawCmds::held_counts().last_before);
 }
 
+// What a variant's pipeline that draws its own vertices in another way is made with, kept before that is asked for.
+void merge_input_of(GfxPipeline& bound, const VertexInputPlan* vi, const DrawState& s) {
+    if (bound.tiles_asked || bound.filtered_asked || bound.merge_input || !vi) return;
+    auto input = std::make_unique<MergeInput>();
+    input->bindings = vi->bindings;
+    input->attributes = vi->attributes;
+    input->depth_clamp = fixed_state(s).depth_clamp;
+    bound.merge_input = std::move(input);
+}
 // The variant the draw whose stages draw for both is bound with, and what its pipeline for the pair is made with. That is asked
 // for here, for the next draws; the mix's, by the draw behind it (merge_depth_refusal_locked).
 void merge_bound(MergedDraws& m, GfxPipeline& pl, GfxPipeline& bound, const VertexInputPlan* vi, const DrawState& s) {
-    if (!bound.tiles_asked && !bound.filtered_asked && !bound.merge_input && vi) {
-        auto input = std::make_unique<MergeInput>();
-        input->bindings = vi->bindings;
-        input->attributes = vi->attributes;
-        input->depth_clamp = fixed_state(s).depth_clamp;
-        bound.merge_input = std::move(input);
-    }
+    merge_input_of(bound, vi, s);
     if (m.mix) {
         m.first = &pl;
         m.bound = &bound;
@@ -28645,6 +28674,391 @@ std::string host_gpu_merge_draws_report() {
     const HeldDraws& h = DrawCmds::held_counts();
     out += "; first draws kept back " + std::to_string(h.held) + ", left out " + std::to_string(h.left_out) + ", drawn after all " + std::to_string(h.released);
     if (h.released) out += std::string(" (the last ahead of: ") + h.last_before + ")";
+    return out;
+}
+
+// ---- The motion blur by tiles (BBHOST_MOTION_TILES, host/motion_tiles.h) ----
+namespace {
+// What a pass of it reads and writes, and its constants.
+struct MotionPass {
+    RtImage *from = nullptr, *to = nullptr;
+    VkImageView velocity = VK_NULL_HANDLE;
+    VkImage map = VK_NULL_HANDLE;   // the velocity map's image
+    RtImage* map_target = nullptr;  // and its target, where it is one's
+    std::uint32_t map_w = 0, map_h = 0;
+    motion_tiles::Blur blur;
+};
+struct MotionBlur {
+    motion_tiles::Known known;
+    motion_tiles::Worth worth;
+    // The first pass drawn last, until its second: the place in the draws that has (the game draws one right behind the other);
+    // the counts of what touches images, and its two images, each with the number of its last write, as its draw left them; and
+    // its constants. `plain`: it was as the rules ask; `tiles`: and drawn by them, against `mask`.
+    bool open = false, plain = false, tiles = false;
+    std::uint64_t next = 0, dispatches = 0, pending = 0;
+    std::uint64_t flip = 0;  // when it was drawn
+    std::uint64_t from = 0, to = 0, from_write = 0, to_write = 0;
+    VkImage from_image = VK_NULL_HANDLE, to_image = VK_NULL_HANDLE, map = VK_NULL_HANDLE;
+    std::uint32_t steps = 0;
+    motion_tiles::Blur blur;
+    RtImage* mask = nullptr;
+    std::uint64_t target = 0;  // of the second pass behind it
+    // Behind a pair that is as it should be: its first two images, whose texels are not the game's any more once a pair goes by
+    // tiles - the first holds what was the target's, the second an older frame's where nothing moved -, each with the number of
+    // its last write; base 0: written whole since, its own again.
+    struct Left {
+        std::uint64_t base = 0, write = 0;
+    } left[2];
+    bool left_tiles = false;
+    std::uint64_t hooked = 0;  // the last flip a plugin's draw hook was seen, and one
+    const char* off = nullptr;  // why every pair is drawn whole from then on
+    bool first_whole = false;  // compare: the first pass drawn whole is in its image
+    std::uint64_t pairs = 0, by_tiles = 0, unlike = 0, strays = 0, not_compared = 0;
+    std::map<std::string, std::uint64_t> whole;  // by why
+
+    int drawn_whole(const char* reason, const std::string& about = {}) {
+        if (whole[reason]++ == 0) {
+            host_log("render: the motion blur drawn whole: %s%s%s%s (flip %llu)", reason, about.empty() ? "" : " (", about.c_str(), about.empty() ? "" : ")",
+                     static_cast<unsigned long long>(hle_video_flip_count()));
+        }
+        return -1;
+    }
+    // Whether its images are still as the open first pass's draw left them: written by nothing since, but for the draw under way,
+    // whose lookup has counted a target of its own already.
+    bool untouched() const {
+        const auto as_left = [](std::uint64_t base, VkImage image, std::uint64_t write) {
+            const RtImage* const r = find_render_target(base);
+            return r && r->image == image && !r->view_clear && (r->last_write == write || r->last_write > g_rt_writes_before_draw);
+        };
+        return as_left(from, from_image, from_write) && as_left(to, to_image, to_write);
+    }
+    void first_drawn() {
+        next = draw_place() + 1;
+        dispatches = g.dispatches.load(std::memory_order_relaxed);
+        pending = g_pending_gen;
+        const RtImage *const a = find_render_target(from), *const b = find_render_target(to);
+        from_image = a ? a->image : VK_NULL_HANDLE;
+        from_write = a ? a->last_write : 0;
+        to_image = b ? b->image : VK_NULL_HANDLE;
+        to_write = b ? b->last_write : 0;
+    }
+    void pair_drawn() {
+        const std::uint64_t base[2] = {from, to};
+        for (int k = 0; k < 2; ++k) {
+            const RtImage* const r = find_render_target(base[k]);
+            left[k] = r ? Left{base[k], r->last_write} : Left{};
+        }
+    }
+};
+MotionBlur g_motion;  // under g.mu
+const bool g_motion_compare = motion_tiles_mode() == motion_tiles::kCompare;
+thread_local RtImage* t_motion_whole = nullptr;  // compare: the image the pass is being drawn whole into (motion_compare)
+constexpr int kMotionWhole = 5;  // post_tiles_whole_locked: the images of the first pass and, behind it, the second
+
+// A view of all of a two-dimensional image of one level, its channels in their places.
+bool whole_view_locked(VkImageView view, ViewRecord& vr) {
+    if (!view || !describe_view_locked(view, vr)) return false;
+    const VkImageSubresourceRange& sr = vr.view_info.subresourceRange;
+    const VkComponentMapping& map = vr.view_info.components;
+    const auto identity = [](VkComponentSwizzle c, VkComponentSwizzle self) { return c == VK_COMPONENT_SWIZZLE_IDENTITY || c == self; };
+    return vr.view_info.viewType == VK_IMAGE_VIEW_TYPE_2D && sr.baseMipLevel == 0 && sr.levelCount == 1 && sr.baseArrayLayer == 0 && sr.layerCount == 1 &&
+           identity(map.r, VK_COMPONENT_SWIZZLE_R) && identity(map.g, VK_COMPONENT_SWIZZLE_G) && identity(map.b, VK_COMPONENT_SWIZZLE_B) &&
+           identity(map.a, VK_COMPONENT_SWIZZLE_A);
+}
+
+// The pass this draw is. Null, and it is plain: every pixel of one RGBA16F target written, read from a picture of the same shape
+// at the pixel's own texel and from a velocity map, through filters whose rounding the rules know; else what of it is not so.
+const char* motion_pass_of_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                                  const GxStageRecords* const* gx, MotionPass& p, std::string& detail) {
+    const std::vector<gcn::ImageBinding>& images = pl.ps.meta().images;
+    const std::vector<gcn::SamplerBinding>& samplers = pl.ps.meta().samplers;
+    // The picture's and the map's, by their bindings.
+    const StageImages::Image* im[2] = {};
+    VkSampler smp[2] = {};
+    if (images.size() == 2 && samplers.size() == 2 && stages[1].images.size() == 2 && stages[1].samplers.size() == 2) {
+        for (std::size_t k = 0; k < 2; ++k) {
+            if (const std::uint32_t at = images[k].binding - gcn::kBindingImage0; at < 2 && stages[1].images[k].resolved) im[at] = &stages[1].images[k];
+            if (const std::uint32_t at = samplers[k].binding - gcn::kBindingSampler0; at < 2) smp[at] = stages[1].samplers[k];
+        }
+    }
+    p.from = im[0] ? find_render_target(image_base(*im[0])) : nullptr;
+    p.to = s.color[0];
+    if (!t_mw_draw) return "not the middleware's draw";
+    if (merge_target_refusal(s, detail)) return "its target";
+    if (merge_edited(pl)) return "its shaders edited";
+    if (pl.np_pass != nativeplus::Pass::None) return "Native+ draws it its own way";
+    if (!im[0] || !im[1] || !smp[0] || !smp[1] || !stages[0].images.empty()) return "its images";
+    if (!p.from || p.from == p.to || p.from->format != p.to->format || p.from->width != p.to->width || p.from->height != p.to->height) return "its picture";
+    ViewRecord picture, map;
+    if (!whole_view_locked(im[0]->view, picture) || picture.image != p.from->image) return "its picture's view";  // (a copy left undrawn, its source in its place)
+    if (!whole_view_locked(im[1]->view, map)) return "its velocity map's view";
+    if (map.view_info.format != VK_FORMAT_R16G16B16A16_SFLOAT && map.view_info.format != VK_FORMAT_R16G16_SFLOAT) {
+        detail = "format " + std::to_string(static_cast<int>(map.view_info.format));
+        return "its velocity map";
+    }
+    p.velocity = im[1]->view;
+    p.map = map.image;
+    p.map_w = map.image_info.extent.width;
+    p.map_h = map.image_info.extent.height;
+    p.map_target = find_render_target(image_base(*im[1]));
+    if (p.map_target && p.map_target->image != map.image) p.map_target = nullptr;
+    for (int k = 0; k < 2; ++k) {
+        VkSamplerCreateInfo sci{};
+        const auto edge = [&](VkSamplerAddressMode m) {
+            return m == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE || (k == 1 && m == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT);
+        };
+        if (!describe_sampler_locked(smp[k], sci) || sci.magFilter > VK_FILTER_LINEAR || sci.minFilter > VK_FILTER_LINEAR || !edge(sci.addressModeU) ||
+            !edge(sci.addressModeV) || sci.anisotropyEnable || sci.compareEnable || sci.unnormalizedCoordinates) {
+            return k ? "its velocity map's sampler" : "its picture's sampler";
+        }
+    }
+    if (!filter_in_steps()) return "a filter that goes in no steps";
+    full_write::Input in;
+    float coords[6][2];
+    if (merge_leaves_pixels(s, d, pl, vi, gx[0], true, in, detail, coords)) return "it may leave pixels out";
+    if (!full_write::texel_exact(in, coords, 1e-7)) return "its pixels not each its own texel";
+    float numbers[motion_tiles::kWords];
+    if (!merge_constants(pl.ps.meta(), s.ps_user, gx[1], motion_tiles::kFirst, motion_tiles::kWords, numbers, detail)) return "its constants";
+    std::uint32_t words[motion_tiles::kWords];
+    std::memcpy(words, numbers, sizeof(words));
+    p.blur = motion_tiles::blur_of(words);
+    return occlusion_draw_plain() ? nullptr : "an occlusion query";
+}
+
+// What the open first pass left out of its target, put in after all: `picture` holds what it read.
+void motion_complete_locked(const RtImage& picture) {
+    MotionBlur& m = g_motion;
+    RtImage* const between = find_render_target(m.to);
+    if (!between) return;
+    if (!motion_tiles_rest_locked(picture, *between, *m.mask)) {
+        static int logs = 0;  // under g.mu
+        if (logs++ < 8) host_log("render: the motion blur by tiles: a first pass could not be completed (flip %llu)", static_cast<unsigned long long>(hle_video_flip_count()));
+        return;
+    }
+    run_forget_recorded_locked();
+    render_rt_written_locked(*between);
+    if (g_motion_compare && m.first_whole) {
+        if (RtImage* const whole = post_tiles_whole_locked(kMotionWhole, *between)) motion_tiles_compare_locked(*between, *whole);
+    }
+}
+// The open first pass was drawn by tiles, and the draw under way is not the second it was drawn for.
+void motion_unlike_locked(const char* what, const std::string& name) {
+    MotionBlur& m = g_motion;
+    m.open = m.tiles = false;
+    if (motion_tiles_mutant() != 2) {
+        m.known.forget();
+        if (m.unlike++ < 8) {
+            host_log("render: the motion blur by tiles: %s (%s, flip %llu): its first pass completed", what, name.c_str(),
+                     static_cast<unsigned long long>(hle_video_flip_count()));
+        }
+    }
+    if (m.untouched()) motion_complete_locked(*find_render_target(m.from));
+}
+
+// Every draw of the middleware's, before its images are used: a first pass drawn by tiles whose second it is not is completed; and
+// where it uses an image that the pair before it left unlike the game's (MotionBlur::left) - for a pair drawn whole, would have -,
+// pairs go whole, until as many as at the start have been seen without that.
+void motion_watch_locked(const DrawState& s, const StageImages* stages, const GfxPipeline& pl) {
+    MotionBlur& m = g_motion;
+    if (m.tiles && !(pl.motion && m.next == draw_place())) motion_unlike_locked("another draw behind it", pl.name);
+    for (MotionBlur::Left& e : m.left) {
+        if (!e.base) continue;
+        const RtImage* const r = find_render_target(e.base);
+        if (!r || r->view_clear || (r->last_write != e.write && r->last_write <= g_rt_writes_before_draw)) {  // gone, cleared, or written by no draw of these
+            e.base = 0;
+            continue;
+        }
+        const char* use = nullptr;
+        for (int t = 0; t < 8; ++t) {
+            if (s.color[t] != r) continue;
+            full_write::Input in = full_write_state(s, t);
+            in.area_w = in.width;
+            in.area_h = in.height;
+            use = full_write::state(in) == full_write::kNone ? "" : "draws over";
+        }
+        for (int st = 0; st < 2; ++st) {
+            for (const StageImages::Image& im : stages[st].images) {
+                if (im.resolved && image_base(im) == e.base) use = "reads";
+            }
+        }
+        if (!use) continue;
+        if (*use) {
+            m.known.forget();
+            if (m.strays++ < 8) {
+                host_log("render: the motion blur by tiles: %s %s 0x%llx as the pair before it left that%s (flip %llu)", pl.name.c_str(), use,
+                         static_cast<unsigned long long>(e.base), m.left_tiles ? "" : ", which was drawn whole", static_cast<unsigned long long>(hle_video_flip_count()));
+            }
+            if (m.left_tiles && !m.off) {
+                static int behind = 0;  // under g.mu
+                if (++behind == 3) m.off = "other draws use its images";
+            }
+        }
+        e.base = 0;
+    }
+}
+
+// Whether this draw, a pass of the motion blur, is drawn by tiles: 0 a first pass, 1 a second, -1 whole, as the game asks for it.
+// In the draws' order; `keep`: why it is to be drawn whole, or null.
+int motion_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
+                       const GxStageRecords* const* gx, const char* keep) {
+    MotionBlur& m = g_motion;
+    const std::uint64_t flip = hle_video_flip_count();
+    if (draw_hooks::on() || (d.gx_objects && d.gx_objects->edited)) m.hooked = flip + 1;
+    if (!keep && m.hooked && flip + 1 - m.hooked < 8) keep = "a plugin hooks draws";  // (draws recorded before a hook went are still to come)
+    MotionPass p;
+    std::string detail;
+    const char* const why = motion_pass_of_locked(s, d, pl, vi, stages, gx, p, detail);
+    m.left_tiles = false;
+    if (m.open && m.next == draw_place() && p.from && p.from->base == m.to) {  // the second
+        RtImage* const picture = find_render_target(m.from);
+        const bool right = !why && m.plain && p.to->base != m.from && m.untouched() && m.dispatches == g.dispatches.load(std::memory_order_relaxed) &&
+                           m.pending == g_pending_gen && p.map == m.map && pl.motion == m.steps && motion_tiles::follows(m.blur, p.blur, m.steps);
+        m.target = p.to ? p.to->base : 0;
+        if (!m.tiles) {
+            m.open = false;
+            if (right) {
+                m.known.saw({m.from, m.to, m.target});
+                m.pair_drawn();
+            } else {
+                m.known.forget();
+            }
+            return -1;
+        }
+        if (!right || keep || m.target != m.known.target() || !rt_swappable(*p.to, *picture) || motion_tiles_mutant() == 2) {
+            motion_unlike_locked(why ? why : keep ? keep : "a second pass unlike its first", pl.name);
+            return -1;
+        }
+        m.open = m.tiles = false;
+        // Both pictures exchange their images: where nothing moves, the target holds what the pair makes of it. It is written over
+        // whole by that, and what the picture holds from here on is nobody's.
+        if (p.to->view_clear) {
+            p.to->view_clear = p.to->view_clear_load = false;
+            ++g_vc_dropped;
+        }
+        copy_elide_touch_locked(p.to->base, copy_elide::kOverwrite);
+        copy_elide_touch_locked(picture->base, copy_elide::kWrite);
+        for (int t = 0; g_pass.active && t < g_pass.ntargets; ++t) {
+            if (g_pass.targets[t] == p.to->base || g_pass.targets[t] == picture->base) render_end_pass_locked();
+        }
+        swap_target_images_locked(*p.to, *picture);
+        picture->fill_last = false;
+        render_rt_written_locked(*picture);
+        ++m.by_tiles;
+        m.left_tiles = true;
+        m.pair_drawn();
+        return 1;
+    }
+    if (m.tiles) motion_unlike_locked("another first pass behind it", pl.name);
+    // A first pass.
+    ++m.pairs;
+    m.open = true;
+    m.plain = !why;
+    m.first_whole = false;
+    m.from = p.from ? p.from->base : 0;
+    m.to = p.to ? p.to->base : 0;
+    m.map = p.map;
+    m.steps = pl.motion;
+    m.blur = p.blur;
+    if (flip > m.flip + 4) m.known.forget();  // (a loading screen, a menu: the images may be other ones since)
+    m.flip = flip;
+    if (why) return m.drawn_whole(why, detail);
+    if (keep) return m.drawn_whole(keep);
+    if (m.off) return m.drawn_whole(m.off);
+    const motion_tiles::Grid grid = motion_tiles::grid_of(p.to->width, p.to->height);
+    if (const char* const no = motion_tiles::refusal(p.blur, m.steps, grid, p.map_w, p.map_h)) return m.drawn_whole(no);
+    if (!m.known.expects(m.from, m.to)) return m.drawn_whole("its images not known yet");
+    const RtImage* const target = find_render_target(m.known.target());
+    if (!target || target == p.from || target == p.to || !rt_swappable(*target, *p.from)) return m.drawn_whole("its target's image not to be exchanged");
+    if (!pl.tiles_bound || !tiles_pipeline_of(*pl.tiles_bound)) return m.drawn_whole("its pipeline not made");
+    motion_tiles::Shares told;
+    if (motion_tiles_told_locked(told)) m.worth.told(told);
+    if (!m.worth.ask()) return m.drawn_whole("almost all of it moves");
+    target_direct_locked(*p.from, false);
+    if (p.map_target) target_direct_locked(*p.map_target, false);
+    m.mask = motion_tiles_sort_locked(p.velocity, p.blur, m.steps, grid, p.map_w, p.map_h);
+    run_forget_recorded_locked();
+    if (!m.mask) return m.drawn_whole("its tiles not sorted");
+    if (p.to->view_clear) {  // (what it leaves out is not read)
+        p.to->view_clear = p.to->view_clear_load = false;
+        ++g_vc_dropped;
+    }
+    if (g_motion_compare) {
+        ensure_initialised(*p.to);
+        post_tiles_stain_locked(*p.to);
+    }
+    return 0;
+}
+
+// The variant a pass is bound with has no pipeline for the tiles, or is drawn a second time: a first pass goes whole; a second one,
+// its first being drawn, is given the pipeline here, or its first completed - from the target, which holds the picture by now.
+int motion_unfit_locked(int pass, const DrawState& s, GfxPipeline& bound, const VertexInputPlan* vi) {
+    MotionBlur& m = g_motion;
+    const bool again = bound.np_delta && nativeplus::delta_wanted();
+    const char* const why = again ? "drawn again for HDR" : "its pipeline not made";
+    if (pass == 0) return m.drawn_whole(why);
+    if (!again) {
+        merge_input_of(bound, vi, s);
+        bound.tiles_asked = true;
+        make_tiles_pipeline(bound);
+        if (tiles_pipeline_of(bound)) return pass;
+    }
+    m.off = why;
+    --m.by_tiles;
+    motion_complete_locked(*s.color[0]);
+    return m.drawn_whole(why);
+}
+}  // namespace
+
+// BBHOST_MOTION_TILES=compare: the pass just drawn by tiles, t_motion_drawn, drawn again whole into an image of its own - the
+// second from the first drawn whole - and what the second left by tiles compared with it.
+static void motion_compare(const GpuDraw& d) {
+    const int pass = std::exchange(t_motion_drawn, -1);
+    MotionBlur& m = g_motion;
+    RtImage *drawn = nullptr, *whole = nullptr;
+    {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        RtImage* const between = find_render_target(m.to);
+        drawn = pass ? find_render_target(m.target) : between;
+        if (drawn && between && t_elide_drawn) whole = post_tiles_whole_locked(kMotionWhole + pass, *drawn);
+        if (whole && pass) {
+            RtImage* const first = m.first_whole ? post_tiles_whole_locked(kMotionWhole, *between) : nullptr;
+            if (!first || !record_target_copy_raw_locked(*first, *between, between->width, between->height)) whole = nullptr;
+        }
+        if (!whole) ++m.not_compared;
+    }
+    if (!whole) return;
+    t_motion_whole = whole;
+    const bool ok = draw_impl(d);
+    t_motion_whole = nullptr;
+    std::lock_guard<GpuMutex> lock(g.mu);
+    if (!ok) ++m.not_compared;
+    if (pass == 0) {
+        m.first_whole = ok;
+        m.first_drawn();  // (its lookup counted the target as written)
+    } else {
+        if (ok) motion_tiles_compare_locked(*drawn, *whole);
+        m.pair_drawn();
+    }
+}
+
+// How the motion blur was drawn in the run so far, and what of the picture that was since the last time (`all`: in the run);
+// empty with the switch off or none drawn.
+std::string host_gpu_motion_tiles_report(bool all) {
+    if (motion_tiles_mode() == motion_tiles::kWhole) return std::string();
+    std::lock_guard<GpuMutex> lock(g.mu);
+    const MotionBlur& m = g_motion;
+    if (!m.pairs) return std::string();
+    std::string out = "the motion blur (BBHOST_MOTION_TILES=" + std::string(g_motion_compare ? "compare" : "1") + "): " + std::to_string(m.by_tiles) + " of " +
+                      std::to_string(m.pairs) + " pairs of passes by tiles";
+    const char* sep = "; whole: ";
+    for (const auto& [why, n] : m.whole) {
+        out += sep + why + " " + std::to_string(n);
+        sep = ", ";
+    }
+    if (const std::string share = motion_tiles_share_locked(all); !share.empty()) out += "; " + share;
+    if (m.unlike) out += "; first passes completed, their second not as expected, " + std::to_string(m.unlike);
+    if (m.strays) out += "; other draws at the images a pair leaves " + std::to_string(m.strays);
+    if (g_motion_compare) out += "; " + motion_tiles_compared_locked() + ", passes not drawn whole for it " + std::to_string(m.not_compared);
     return out;
 }
 
@@ -29707,9 +30121,9 @@ static bool draw_impl(const GpuDraw& d) {
         }
         return false;
     }
-    // Its passes one behind the other (shadow_blur_pass_locked, glow_pass_locked), the draws of a pair (merge_second_locked), or
-    // the colour grading behind its table's copy.
-    if ((pl.shadow_blur || pl.glow || pl.merge || pl.grading) && run_part_stop(kRunStopOrder)) return false;
+    // Its passes one behind the other (shadow_blur_pass_locked, glow_pass_locked, motion_pass_locked), the draws of a pair
+    // (merge_second_locked), or the colour grading behind its table's copy.
+    if ((pl.shadow_blur || pl.glow || pl.merge || pl.grading || pl.motion) && run_part_stop(kRunStopOrder)) return false;
     // A pipeline that reads memory through the page table could read a
     // copy-back's destination before its copy is in place (copy versions).
     if ((run && run->list) && (!stage_walks(pl.vs).empty() || !stage_walks(pl.ps).empty() || !stage_walks(pl.tess_ls).empty())) {
@@ -29815,6 +30229,8 @@ static bool draw_impl(const GpuDraw& d) {
             by_regions = glow_pass_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images, gx_stage[1]);
         }
     }
+    // The motion blur by tiles (BBHOST_MOTION_TILES): what the middleware's draws do with the images its passes leave.
+    if (!part && t_mw_draw && !t_motion_whole && motion_tiles_mode() != motion_tiles::kWhole) motion_watch_locked(s, stage_images, pl);
     // Phase 2 B1: an exact point copy left undrawn, a pending copy in its place (in order only).
     if (!part && g_elide_draws && copy_elide_point_copy_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images)) return true;
     draw_stamp.to(kRenderCostPrefetch);
@@ -29929,6 +30345,28 @@ static bool draw_impl(const GpuDraw& d) {
                                                                              : nullptr;
         if (grading_table_pass_locked(stage_images[1], keep) && grading_table_mode() == grading_table::kCompare && s.color[0])
             t_grading_drawn = s.color[0]->base;
+    }
+    // The motion blur by tiles: the pass this draw is (0, 1; -1 whole), its tiles sorted before the first, and the two pictures
+    // exchanged before the second.
+    int motion_pass = -1;
+    struct MotionPassEnd {
+        bool first = false;
+        ~MotionPassEnd() {
+            if (!first) return;
+            if (t_elide_drawn) {
+                g_motion.first_drawn();
+            } else {
+                g_motion.open = g_motion.tiles = false;  // left undrawn: it has no second
+            }
+        }
+    } motion_pass_end;
+    if (pl.motion) {
+        if (t_motion_whole) {
+            s.color[0] = t_motion_whole;  // compare: the pass whole, into an image of its own
+        } else {
+            motion_pass = motion_pass_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images, gx_stage, capture ? "captured" : nullptr);
+            motion_pass_end.first = g_motion.open;
+        }
     }
     std::vector<std::uint32_t> capture_tiles;  // the sun shadow's blur by tiles: the list the draw takes them from
     if (capture && tiles_pass >= 0) {
@@ -31790,6 +32228,9 @@ static bool draw_impl(const GpuDraw& d) {
     if (tiles_pass >= 0 && tiles_pass != post_tiles::kSecond && !tiles_pipeline_of(*bind_pl)) tiles_pass = g_blur.drawn_whole(kSbPipeline);
     if (by_regions && (!tiles_pipeline_of(*bind_pl) || (g_glow.alpha && !bind_pl->alpha_pipeline))) by_regions = g_glow.drawn_whole(kGrPipeline);
     if (by_regions && bind_pl->np_delta && nativeplus::delta_wanted()) by_regions = g_glow.drawn_whole(kGrHdr);
+    if (motion_pass >= 0 && (!tiles_pipeline_of(*bind_pl) || (bind_pl->np_delta && nativeplus::delta_wanted()))) {
+        motion_pass = motion_unfit_locked(motion_pass, s, *bind_pl, vertex_plan);
+    }
     if (for_both && !mix && !pair->made_like(*bind_pl, *pl.tiles_bound)) for_both = pair->drawn_apart("its pipeline not made");
     if ((for_both || keep_back) && bind_pl->np_delta && nativeplus::delta_wanted()) {
         if (for_both) for_both = pair->drawn_apart("drawn again for HDR");
@@ -32604,7 +33045,9 @@ static bool draw_impl(const GpuDraw& d) {
         }
     } else {
         g_pass_profile_name = &bind_pl->profile_name;
+        if (motion_pass >= 0) s.depth = g_motion.mask;  // (the pass's alone: the draw's own state has none)
         begin_pass(s, pass_key(s));
+        if (motion_pass >= 0) s.depth = nullptr;
         if (feedback_census_on()) note_feedback_loops(s, stage_images, 2, bind_pl->name);
         if (copy_census::on()) census_draw_locked(s, stage_images, pl.name, *bind_pl, d, use_vertex_input ? &vertex_input : nullptr);
     }
@@ -32737,13 +33180,18 @@ static bool draw_impl(const GpuDraw& d) {
         }
     }
     if (by_regions) bind_vk = tiles_pipeline_of(*bind_pl);  // (there: asked above, and none goes)
+    if (pl.motion) {
+        merge_input_of(*bind_pl, vertex_plan, s);
+        if (bind_pl->merge_input) note_tiles_bound(pl, *bind_pl);
+        if (motion_pass >= 0) bind_vk = tiles_pipeline_of(*bind_pl);
+    }
     // The pair's second: for both only with the first's call still kept back - nothing has been recorded since. (Its own
     // pipeline draws the alpha alone, and reads nothing of the scene's view in its image's place, nor the mix's numbers.)
     if (for_both && !DrawCmds::held(pair)) for_both = pair->drawn_apart("something recorded between them", DrawCmds::held_counts().last_before);
     const bool with_first = for_both && mix;
     if (for_both) bind_vk = with_first ? tiles_pipeline_of(*pair->bound) : pair->pipeline_of(*bind_pl);
     if (pl.merge == kMergeSecond || pl.merge == kMergeMix) merge_bound(*pair, pl, *bind_pl, vertex_plan, s);
-    const bool our_quads = tiles_pass >= 0 || by_regions || for_both;
+    const bool our_quads = tiles_pass >= 0 || by_regions || for_both || motion_pass >= 0;
     if (rs.pipeline != bind_vk) {
         cmds.bind_pipeline(bind_vk, bind_pl->raster_discard && !our_quads);
         rs.pipeline = bind_vk;
@@ -32941,6 +33389,8 @@ static bool draw_impl(const GpuDraw& d) {
     // both ends inside [0, 1].
     vp.minDepth = std::clamp(vp.minDepth, 0.0f, 1.0f);
     vp.maxDepth = std::clamp(vp.maxDepth, 0.0f, 1.0f);
+    // The motion blur by tiles: the depth its pass is drawn at, between those its mask holds.
+    if (motion_pass >= 0) vp.minDepth = vp.maxDepth = motion_pass ? motion_tiles::kSecondDepth : motion_tiles::kFirstDepth;
     // The upscaler's jitter (UpscaleFrame): a camera draw into the G-buffer's
     // depth, while the upscaler runs.
     if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect) {
@@ -33286,6 +33736,8 @@ static bool draw_impl(const GpuDraw& d) {
             cmds.draw(call);
         }
     };
+    if (motion_pass == 0) g_motion.tiles = true;
+    if (motion_pass >= 0 && g_motion_compare) t_motion_drawn = motion_pass;
     if (pl.gs_as_vs) {
         // A geometry-shader draw as one vertex stage: indexed over its
         // particles' index list (quads, or one strip a particle) - from its
@@ -37932,6 +38384,7 @@ bool host_gpu_dump_display(std::uint64_t display_va, const char* path, bool all_
         }
         if (const std::string tiles = post_tiles_last_locked(); !tiles.empty()) host_log("  %s", tiles.c_str());
         if (const std::string regions = glow_regions_last_locked(); !regions.empty()) host_log("  %s", regions.c_str());
+        if (const std::string motion = motion_tiles_last_locked(); !motion.empty()) host_log("  %s", motion.c_str());
     }
     // F12 (all_targets): the draw list and every texture it sampled, into a
     // file beside the images - so a dump is readable without the run's log.

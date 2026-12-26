@@ -867,6 +867,7 @@ std::string host_gpu_post_tiles_report(bool all);
 std::string host_gpu_glow_regions_report(bool all);  // BBHOST_GLOW_REGIONS: the same for the glow
 std::string host_gpu_merge_draws_report();           // BBHOST_MERGE_DRAWS: the same for the depth of field's picture, in the run so far
 std::string host_gpu_grading_table_report();         // BBHOST_GRADING_TABLE: the same for the colour grading's table
+std::string host_gpu_motion_tiles_report(bool all);  // BBHOST_MOTION_TILES: how the motion blur was drawn, as the first two
 // The texture image heap's blocks and use (gpu.cpp).
 std::string host_gpu_image_heap_report();
 // The 5-second report's resource lines (host/textures.cpp

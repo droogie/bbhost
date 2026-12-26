@@ -89,7 +89,7 @@ const char* stream::op_name(stream::Op op) {
                                         "copy queries",   "timestamp",    "bind pipeline",  "bind sets",     "push constants", "update sets",
                                         "dispatch",       "clear depth",  "copy image",     "dispatch indirect", "marker",
                                         "push buffers",   "list draw",    "list run",       "update buffer",
-                                        "marker window",  "held draw"};
+                                        "marker window",  "held draw",    "host draw"};
     static_assert(sizeof(names) / sizeof(names[0]) == static_cast<std::size_t>(stream::Op::kCount), "a name for every op");
     const auto k = static_cast<std::size_t>(op);
     return k < static_cast<std::size_t>(stream::Op::kCount) ? names[k] : "?";
@@ -1169,6 +1169,14 @@ void replay_block(const Block& b) {
             vkCmdUpdateBuffer(cmd, r->buffer, r->offset, r->size, p + round8(sizeof(*r)));
             break;
         }
+        case Op::kHostDraw: {
+            const auto* r = reinterpret_cast<const stream::HostDraw*>(p);
+            op_marker(cmd, Op::kHostDraw, r->vertices, r->area.extent.width, r->area.extent.height);
+            vkCmdSetViewport(cmd, 0, 1, &r->viewport);
+            vkCmdSetScissor(cmd, 0, 1, &r->area);
+            vkCmdDraw(cmd, r->vertices, 1, 0, 0);
+            break;
+        }
         case Op::kCount: break;
         }
         at += h->bytes / 8;
@@ -1619,6 +1627,7 @@ std::string recorder_op_note_text_locked(const gpu_markers::Note& n) {
     case Op::kDispatch: std::snprintf(w, sizeof(w), "the host's own, %llux%llux%llu groups", a, b, c); break;
     case Op::kDispatchIndirect: std::snprintf(w, sizeof(w), "the host's own, arguments in buffer 0x%llx at %llu", a, b); break;
     case Op::kPushBuffers: std::snprintf(w, sizeof(w), "buffer 0x%llx and %llu more into set %llu", a, c ? c - 1 : 0, b); break;
+    case Op::kHostDraw: std::snprintf(w, sizeof(w), "%llu vertices over %llux%llu", a, b, c); break;
     case Op::kForeignSubmit: std::snprintf(w, sizeof(w), "the presenter's command buffer, its %s", a ? "end" : "start"); break;
     case Op::kMarkerWindow: std::snprintf(w, sizeof(w), "the markers' window %llu %s", a, b ? "begins" : "ends"); break;
     default: break;
@@ -2464,6 +2473,19 @@ void Rec::dispatch_indirect(VkBuffer buffer, VkDeviceSize offset) {
     before_op(REC_SITE);
     std::uint8_t* at = append_record(Op::kDispatchIndirect, sizeof(stream::DispatchIndirect));
     *put_struct<stream::DispatchIndirect>(at) = stream::DispatchIndirect{buffer, offset};
+    after_op();
+}
+
+void Rec::draw(const VkViewport& viewport, const VkRect2D& area, std::uint32_t vertices) {
+    if (!stream_on()) {
+        const VkCommandBuffer cmd = in_place(REC_SITE);
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &area);
+        return vkCmdDraw(cmd, vertices, 1, 0, 0);
+    }
+    before_op(REC_SITE);
+    std::uint8_t* at = append_record(Op::kHostDraw, sizeof(stream::HostDraw));
+    *put_struct<stream::HostDraw>(at) = stream::HostDraw{viewport, area, vertices, 0};
     after_op();
 }
 
