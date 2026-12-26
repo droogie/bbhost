@@ -1101,6 +1101,9 @@ if(UNIX)
   add_executable(shadow_cadence_test tests/shadow_cadence_test.cpp)
   target_include_directories(shadow_cadence_test PRIVATE src)
   add_test(NAME shadow_cadence_test COMMAND shadow_cadence_test)
+  add_executable(clear_parts_test tests/clear_parts_test.cpp)
+  target_include_directories(clear_parts_test PRIVATE src)
+  add_test(NAME clear_parts_test COMMAND clear_parts_test)
   # WAIT_REG_MEM's compare and its can-never-pass rule on synthetic packets
   # (tests/wait_reg_mem_test.cpp).
   add_executable(wait_reg_mem_test tests/wait_reg_mem_test.cpp)

@@ -11,6 +11,7 @@
 #include "gcn/translate.h"
 #include "hle/modules.h"
 #include "host/gpu.h"
+#include "host/clear_parts.h"
 #include "host/copy_elide.h"
 #include "host/frame_rules.h"
 #include "host/list_resolve.h"
@@ -2271,6 +2272,7 @@ struct RtImage {
     VkImageAspectFlags view_clear_aspects = 0;
     VkClearValue view_clear_value{};
     std::uint32_t view_clear_first = 0, view_clear_count = 0;
+    clear_parts::Parts view_clear_parts;  // the parts of a depth target's first layer it covers; none: its layers whole
     // The flip it was made at, and the flip and the time (steady clock, ms) a
     // draw, a fill or a copy last wrote it: its age and order for the reuse
     // retire (image_reuse_sweep_locked). last_write numbers the writes (one

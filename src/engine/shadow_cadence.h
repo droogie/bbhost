@@ -28,7 +28,10 @@
 // The atlas was cleared whole at cascade 0 (sub_12acb30 op 0's `sete` into
 // the projector's +0x118, which sub_12b0d90 reads); with this on each drawn
 // cascade's set-up clears its own quadrant instead (a rectangle clear token,
-// hle_gx_depth_clear_rect_next), so a quadrant left out is not emptied.
+// hle_gx_depth_clear_rect_next), so a quadrant left out is not emptied. The
+// four of a frame that draws every cascade become one clear of the atlas again
+// in the renderer (host/clear_parts.h): four of a quadrant took 0.48 ms of a
+// Steam Deck's frame, one of all of it 0.01.
 // Where that cannot be done - depth clears that are not clear tokens, a
 // quadrant's clear that reached the renderer as a whole clear, another view
 // drawing into the main view's atlas - every cascade is drawn every frame

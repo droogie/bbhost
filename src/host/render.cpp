@@ -1856,7 +1856,9 @@ void clear_image_locked(RtImage& r, const float rgba[4], std::uint32_t first_lay
 // image first otherwise - a draw that binds it without covering it or samples
 // it, a copy, a texture view, a readback, another clear - makes it before going
 // on, as a transfer clear (view_clear_apply_locked); a dispatch, the
-// submission and a dump make every owed clear (view_clears_flush_locked).
+// submission and a dump make every owed clear (view_clears_flush_locked). A
+// depth clear of a part of an image is owed too, until the parts are all of it
+// (clear_part_owed_locked, host/clear_parts.h) or are made a pass each.
 std::vector<std::uint64_t> g_view_clear_list;  // bases with a pending view clear (some may be stale), under g.mu
 std::uint64_t g_view_clear_list_gen = 1;       // bumped when entries leave g_view_clear_list (appends keep it), under g.mu
 bool g_in_view_flush = false;
@@ -22593,12 +22595,15 @@ void view_clear_apply_barrier_locked(RtImage& r, bool barrier, int why) {
                      r.view_clear_first, r.view_clear_count, static_cast<unsigned long long>(hle_video_flip_count()));
     }
     r.view_clear = r.view_clear_load = false;
+    const clear_parts::Parts parts = std::exchange(r.view_clear_parts, {});
     ++g_vc_transfer;
     why = why >= 0 && why < kVcwCount ? why : kVcwOther;
     ++g_vc_why[why];
     {
         const std::size_t bpp = r.depth ? (r.format == VK_FORMAT_D16_UNORM ? 2 : 4) : rt_bytes_per_pixel(r);
-        const std::uint64_t bytes = static_cast<std::uint64_t>(r.width) * r.height * bpp * std::max(1u, r.view_clear_count);
+        std::uint64_t texels = parts.n ? 0 : static_cast<std::uint64_t>(r.width) * r.height * std::max(1u, r.view_clear_count);
+        for (int i = 0; i < parts.n; ++i) texels += static_cast<std::uint64_t>(parts.rect[i][2]) * parts.rect[i][3];
+        const std::uint64_t bytes = texels * bpp;
         g_vc_why_bytes[why] += bytes;
         ViewClearImage& vi = g_vc_by_image[r.base];
         ++vi.transfer;
@@ -22615,6 +22620,12 @@ void view_clear_apply_barrier_locked(RtImage& r, bool barrier, int why) {
         float rgba[4];
         std::memcpy(rgba, r.view_clear_value.color.float32, sizeof(rgba));
         clear_image_locked(r, rgba, r.view_clear_first, r.view_clear_count, barrier);
+    } else if (parts.n) {
+        for (int i = 0; i < parts.n; ++i) {
+            clear_depth_rect_locked(r, (r.view_clear_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0,
+                                    (r.view_clear_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0, r.view_clear_value.depthStencil.depth,
+                                    r.view_clear_value.depthStencil.stencil, parts.rect[i].data());
+        }
     } else {
         clear_depth_layers_locked(r, (r.view_clear_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0,
                                   (r.view_clear_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0, r.view_clear_value.depthStencil.depth,
@@ -22695,6 +22706,56 @@ DepthClearPlanes depth_clear_planes(const GpuClearView& c) {
     }
     p.stencil_value &= 0xff;
     return p;
+}
+// Clears owed until the image is next used (lazy clears, above); 0: each made as its token comes.
+bool lazy_clears() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_GX_CLEAR_LAZY");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+// A clear token's clear of a part of a depth target's first layer (GpuClearView::rect), owed as one of all of it is and
+// joined with the parts owed before it that are cleared to the same: the clear is of all of the image once they are
+// (host/clear_parts.h: the shadow atlas' four quadrants, which its first pass then takes as its load op). False where
+// nothing is to be owed (BBHOST_GX_CLEAR_PARTS=0, or no lazy clears): the caller makes it now.
+std::uint64_t g_vc_parts = 0, g_vc_parts_joined = 0;  // parts owed, and times they came to be all of an image; under g.mu
+bool clear_part_owed_locked(RtImage& r, const DepthClearPlanes& p, const std::uint16_t at[4]) {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_GX_CLEAR_PARTS");
+        return lazy_clears() && !(e && e[0] == '0');
+    }();
+    if (!on) return false;
+    VkImageAspectFlags aspects = p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0;
+    if (p.stencil && r.format != VK_FORMAT_D32_SFLOAT && r.format != VK_FORMAT_D16_UNORM) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    // What of it lies in the image, as clear_depth_rect_locked takes it.
+    const std::uint32_t x = std::min<std::uint32_t>(at[0], r.width), y = std::min<std::uint32_t>(at[1], r.height);
+    const std::uint32_t w = std::min<std::uint32_t>(at[2], r.width - x), h = std::min<std::uint32_t>(at[3], r.height - y);
+    if (!aspects || !w || !h) return true;
+    const clear_parts::Rect part{static_cast<std::uint16_t>(x), static_cast<std::uint16_t>(y), static_cast<std::uint16_t>(w), static_cast<std::uint16_t>(h)};
+    const VkClearDepthStencilValue v{p.depth_value, p.stencil_value};
+    const bool same = r.view_clear && r.view_clear_aspects == aspects && r.view_clear_first == 0 &&
+                      std::memcmp(&r.view_clear_value.depthStencil, &v, sizeof(v)) == 0;
+    ++g_vc_parts;
+    if (same && !r.view_clear_parts.n) return true;  // the layer is owed that whole
+    if (!same || !r.view_clear_parts.add(part)) {
+        if (r.view_clear) view_clear_apply_locked(r, kVcwOlder);
+        g_view_clear_list.push_back(r.base);
+        r.view_clear = true;
+        r.view_clear_load = false;
+        r.view_clear_aspects = aspects;
+        r.view_clear_first = 0;
+        r.view_clear_count = 1;
+        r.view_clear_value.depthStencil = v;
+        r.view_clear_parts = {};
+        r.view_clear_parts.add(part);
+        ++g_vc_set;
+    }
+    if (r.view_clear_parts.all_of(r.width, r.height)) {
+        r.view_clear_parts = {};
+        ++g_vc_parts_joined;
+    }
+    return true;
 }
 // Depth clear tokens whose planes are not their flags': the stencil cleared
 // with the depth by HTILE, the depth by HTILE on a stencil-only clear; and the
@@ -22857,15 +22918,18 @@ bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* 
     }
     ++g_cv_run[kind];
     if (g_rts.size() > before) ++g_cv_made[kind];
+    const bool part = c.depth && c.rect[2] && c.rect[3];  // of the view (GpuClearView::rect)
     {
         const std::size_t bpp = r->depth ? (r->format == VK_FORMAT_D16_UNORM ? 2 : 4) : rt_bytes_per_pixel(*r);
-        const std::uint64_t bytes = static_cast<std::uint64_t>(r->width) * r->height * bpp * std::max(1u, std::min(count, r->layers));
+        const std::uint64_t texels = part ? static_cast<std::uint64_t>(c.rect[2]) * c.rect[3]
+                                          : static_cast<std::uint64_t>(r->width) * r->height * std::max(1u, std::min(count, r->layers));
+        const std::uint64_t bytes = texels * bpp;
         g_cv_bytes[kind] += bytes;
         if (g_pass.active) ++g_cv_pass_ends[kind];
         ClearCost& cc = g_cv_by_image[r->base];
         // rt_written stamps an image at every draw that binds it (target_image)
         // and at this clear: unchanged since the last clear, no draw came between.
-        if (cc.clears && cc.last_write == r->last_write) {
+        if (!part && cc.clears && cc.last_write == r->last_write) {
             ++cc.again;
             ++g_cv_again[kind];
         }
@@ -22876,8 +22940,8 @@ bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* 
         cc.layers = r->layers;
         cc.kind = kind;
     }
-    if (c.depth && c.rect[2] && c.rect[3]) {
-        // A part of the view (GpuClearView::rect): made now, an older clear first.
+    if (part) {
+        // An older HTILE clear from the fill path first, then this one: owed, or made now.
         if (r->htile_clear_pending) {
             r->htile_clear_pending = false;
             float dval;
@@ -22886,17 +22950,14 @@ bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* 
         }
         const DepthClearPlanes planes = depth_clear_planes(c);
         if (copy_elide_live()) copy_elide_touch_locked(r->base, copy_elide::kWrite);
-        clear_depth_rect_locked(*r, planes.depth, planes.stencil, planes.depth_value, planes.stencil_value, c.rect);
+        if (!clear_part_owed_locked(*r, planes, c.rect))
+            clear_depth_rect_locked(*r, planes.depth, planes.stencil, planes.depth_value, planes.stencil_value, c.rect);
         const copy_census::As census_part(copy_census::kTouchClearPart);
         rt_written(*r);
         g_cv_by_image[r->base].last_write = r->last_write;
         return true;
     }
-    static const bool lazy = [] {
-        const char* e = std::getenv("BBHOST_GX_CLEAR_LAZY");
-        return !(e && e[0] == '0');
-    }();
-    if (lazy) {
+    if (lazy_clears()) {
         // Owed until the image is next used (render.cpp, lazy clears): an
         // older clear of it that this one does not cover is made first.
         VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -22930,7 +22991,7 @@ bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* 
             const bool covers = (aspects & r->view_clear_aspects) == r->view_clear_aspects && layers_cover;
             if (covers) {
                 ++g_vc_merged;
-            } else if (c.depth && first == r->view_clear_first && count == r->view_clear_count) {
+            } else if (c.depth && first == r->view_clear_first && count == r->view_clear_count && !r->view_clear_parts.n) {
                 if (!(aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) ds.depth = r->view_clear_value.depthStencil.depth;
                 if (!(aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) ds.stencil = r->view_clear_value.depthStencil.stencil;
                 aspects |= r->view_clear_aspects;
@@ -22948,6 +23009,7 @@ bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* 
         r->view_clear_aspects = aspects;
         r->view_clear_first = first;
         r->view_clear_count = count;
+        r->view_clear_parts = {};
         if (c.depth) {
             r->view_clear_value.depthStencil = ds;
         } else {
@@ -23053,6 +23115,12 @@ std::string host_gpu_clear_view_report() {
                  static_cast<unsigned long long>(g_vc_transfer), static_cast<unsigned long long>(g_vc_sampled),
                  static_cast<unsigned long long>(g_vc_flushes), static_cast<unsigned long long>(g_vc_merged),
                  static_cast<unsigned long long>(g_vc_merged_planes), static_cast<unsigned long long>(g_vc_dropped));
+        if (const std::uint64_t made = g_rect_clears.load(); g_vc_parts || made) {
+            host_log("render: depth clears of a part of an image: %llu owed, %llu times all of it together and so one clear "
+                     "(BBHOST_GX_CLEAR_PARTS=0: none), %llu made by themselves",
+                     static_cast<unsigned long long>(g_vc_parts), static_cast<unsigned long long>(g_vc_parts_joined),
+                     static_cast<unsigned long long>(made));
+        }
         std::string why;
         for (int w = 0; w < kVcwCount; ++w) {
             if (!g_vc_why[w]) continue;
@@ -31476,7 +31544,7 @@ static bool draw_impl(const GpuDraw& d) {
         bool load = false;
         const auto take = [&](RtImage* r, std::uint32_t layer) {
             if (!r || !r->view_clear) return;
-            if (r->width == ew && r->height == eh && r->view_clear_first == layer && r->view_clear_count == 1) {
+            if (r->width == ew && r->height == eh && r->view_clear_first == layer && r->view_clear_count == 1 && !r->view_clear_parts.n) {
                 r->view_clear_load = true;
                 load = true;
             }

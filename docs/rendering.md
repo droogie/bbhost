@@ -2486,7 +2486,11 @@ the light, the splits or the atlas change. Cascades 0 and 1 (the hunter, the
 enemies near) are drawn every frame. Each drawn cascade clears its own
 quadrant of the atlas (a rectangle clear token) rather than cascade 0
 clearing all four, so a cascade left out keeps last time's shadows and the
-matrices they were drawn with (`engine/shadow_cadence.h`).
+matrices they were drawn with (`engine/shadow_cadence.h`). When all four are
+drawn, the renderer makes their clears one of the whole atlas again
+(`host/clear_parts.h`): a graphics chip can clear a whole depth image by its
+tile data alone, while a part is drawn, every texel of it.
+`BBHOST_GX_CLEAR_PARTS=0` clears each quadrant by itself.
 
 Performance mode draws them at 30 a second. `BBHOST_CSM_RATE=<Hz>` sets the
 rate (`0`: every frame, as the game); `BBHOST_CSM_TRACE=1` logs every 600
@@ -2498,4 +2502,4 @@ Measured headless in Central Yharnam on a Radeon 8060S, alternating runs
 without it against 125 and 124 with it (+6%, the lowest second 105-110
 against 113-119); at 1080p, where the GPU limits, no change (108 against
 104-108). Each far cascade was drawn about every other frame at 100-115 fps.
-At 60 fps or below nothing changes: every cascade is drawn every frame.
+At 60 fps or below every cascade is drawn every frame.
