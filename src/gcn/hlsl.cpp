@@ -2210,8 +2210,10 @@ private:
                 Ctx inner = ctx;
                 inner.sel_merge = m;
                 const std::string c = ref(t.a.at(0));
+                // (DontFlatten: what is behind it is worth a jump. gcn/range_guards.h.)
+                const std::string if_ = blk.merge->a.size() > 1 && blk.merge->a.at(1) == 2 ? "[branch] if (" : "if (";
                 if (tt != m && ff != m) {
-                    line("if (" + c + ") {");
+                    line(if_ + c + ") {");
                     open_scope();
                     chain(tt, inner);
                     close_scope();
@@ -2221,13 +2223,13 @@ private:
                     close_scope();
                     line("}");
                 } else if (tt != m) {
-                    line("if (" + c + ") {");
+                    line(if_ + c + ") {");
                     open_scope();
                     chain(tt, inner);
                     close_scope();
                     line("}");
                 } else if (ff != m) {
-                    line("if (!" + c + ") {");
+                    line(if_ + "!" + c + ") {");
                     open_scope();
                     chain(ff, inner);
                     close_scope();

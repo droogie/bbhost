@@ -65,7 +65,7 @@ set_target_properties(monocypher PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_C
 
 # Sea Islands shader decoder and the offline tools built on it.
 find_package(ZLIB REQUIRED)
-add_library(gcn STATIC src/gcn/decode.cpp src/gcn/container.cpp src/gcn/spirv.cpp src/gcn/half.cpp src/gcn/translate.cpp src/gcn/lift.cpp src/gcn/image_dims.cpp src/gcn/wave.cpp src/gcn/names.cpp src/gcn/hlsl.cpp src/gcn/masked_writes.cpp src/gcn/gs_vertex.cpp)
+add_library(gcn STATIC src/gcn/decode.cpp src/gcn/container.cpp src/gcn/spirv.cpp src/gcn/half.cpp src/gcn/translate.cpp src/gcn/lift.cpp src/gcn/image_dims.cpp src/gcn/wave.cpp src/gcn/names.cpp src/gcn/hlsl.cpp src/gcn/masked_writes.cpp src/gcn/range_guards.cpp src/gcn/gs_vertex.cpp)
 target_include_directories(gcn PUBLIC src)
 target_link_libraries(gcn PUBLIC ZLIB::ZLIB)
 add_executable(gcndis tools/gcndis.cpp)
@@ -2092,6 +2092,12 @@ if(UNIX)
     target_link_libraries(masked_writes_test PRIVATE gcn ${SPIRV_TOOLS_LIB} Threads::Threads)
     add_test(NAME masked_writes_test COMMAND masked_writes_test)
     set_tests_properties(masked_writes_test PROPERTIES TIMEOUT 900)
+    # A light behind a branch where it does not reach (gcn/range_guards.h): lights written for a rule each, and with the
+    # dump every pixel program of the game, run before and behind the pass on made-up inputs.
+    add_executable(range_guards_test tests/range_guards_test.cpp)
+    target_link_libraries(range_guards_test PRIVATE gcn ${SPIRV_TOOLS_LIB} Threads::Threads)
+    add_test(NAME range_guards_test COMMAND range_guards_test)
+    set_tests_properties(range_guards_test PROPERTIES TIMEOUT 900)
     # PS1 vertex snapping (host/vertex_snap.h) on small hand-made vertex and geometry stages, validated.
     add_executable(vertex_snap_test tests/vertex_snap_test.cpp src/host/vertex_snap.cpp src/host/vertex_cutaway.cpp src/host/pixel_cutaway.cpp)
     target_include_directories(vertex_snap_test PRIVATE src)

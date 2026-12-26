@@ -11,7 +11,7 @@
 # rest of its line from this (the printer, which prints such strings, is left
 # out: the golden check covers it). Rewritten only when the text changes.
 file(GLOB sources ${SRC}/src/gcn/*.cpp ${SRC}/src/gcn/*.h)
-list(FILTER sources EXCLUDE REGEX "/(hlsl|masked_writes|spirv_read)\\.(cpp|h)$")
+list(FILTER sources EXCLUDE REGEX "/(hlsl|masked_writes|range_guards|spirv_read)\\.(cpp|h)$")
 list(SORT sources)
 set(all "")
 foreach(f ${sources})

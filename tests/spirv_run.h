@@ -80,6 +80,7 @@ struct Log {
     std::vector<Event> events;
     std::vector<Bits> values;
     int steps = 0;
+    int lost = 0;        // products of a 0 with an infinity or a NaN (a NaN each, unless zero_wins)
     bool ended = false;  // ran to its end (a loop over a made-up count may not)
 };
 
@@ -120,13 +121,14 @@ public:
         left = most;
         log.events.clear();
         log.values.clear();
+        log.lost = 0;
         log.ended = false;
         std::copy(constants.begin(), constants.end(), regs.begin());
         std::fill(regs.begin() + static_cast<std::ptrdiff_t>(constants.size()), regs.end(), 0);
         std::fill(own.begin(), own.end(), 0);
         for (const Word v : outer) begins(v);
         for (const Word v : undefined) {
-            for (int i = 0; i < size[v]; ++i) regs[slot[v] + i] = mix(mix(seed, 77), mix(v, i)) & (scalar(type[v], i).kind == 'b' ? 1 : 0xffffffffu);
+            for (int i = 0; i < size[v]; ++i) regs[slot[v] + i] = undefined_is_0 ? 0 : mix(mix(seed, 77), mix(v, i)) & (scalar(type[v], i).kind == 'b' ? 1 : 0xffffffffu);
         }
         stopped = false;
         function(entry);
@@ -138,6 +140,8 @@ public:
 
     // 0 times anything is 0, an infinity and a NaN as well.
     bool zero_wins = false;
+    // What is undefined is a 0, and not any number: nothing may go by which.
+    bool undefined_is_0 = false;
     // The integers of the world outside are small ones: a sum or a product of a
     // few of them is what it is on paper.
     bool small = false;
@@ -148,6 +152,12 @@ public:
     std::vector<Bits> value(Word id) const { return id < bound && size[id] ? std::vector<Bits>(regs.begin() + slot[id], regs.begin() + slot[id] + size[id]) : std::vector<Bits>(); }
 
 private:
+    // A 0 times what is no number: the only product a 0 does not win by itself.
+    bool lost_zero(float x, float y) {
+        const bool l = (x == 0 && !std::isfinite(y)) || (y == 0 && !std::isfinite(x));
+        log.lost += l;
+        return l;
+    }
     struct Type {
         Word op = 0, elem = 0, count = 0, storage = 0;
         int width = 0, comps = 1;
@@ -397,6 +407,7 @@ private:
             case spv::OpBranchConditional:
                 event(kBranch, t.key);
                 note(regs[slot[o[1]]]);
+                note(k.end > k.first && code[k.end - 1].op == spv::OpSelectionMerge ? w[code[k.end - 1].at + 2] : 0);  // the merge's control word
                 to = regs[slot[o[1]]] ? o[2] : o[3];
                 break;
             case spv::OpReturn: return;
@@ -473,7 +484,7 @@ private:
         };
         switch (in.op) {
         case spv::OpNop: case spv::OpLine: case spv::OpNoLine: case spv::OpVariable: case spv::OpSelectionMerge: case spv::OpLoopMerge: break;
-        case spv::OpUndef: for (int i = 0; i < n; ++i) r[i] = made(o[1], i, mix(78, o[2])); break;
+        case spv::OpUndef: for (int i = 0; i < n; ++i) r[i] = undefined_is_0 ? 0 : made(o[1], i, mix(78, o[2])); break;
         case spv::OpExtInst: extended(o, words, r, n); break;
         case spv::OpFunctionCall: {
             const Function& f = functions.at(o[3]);
@@ -594,7 +605,7 @@ private:
         case spv::OpSDiv: u2([&](Bits x, Bits y) { return sext(y) == 0 || sext(y) == -1 ? 0 - x : static_cast<Bits>(sext(x) / sext(y)); }); break;
         case spv::OpFAdd: f2([](float x, float y) { return x + y; }); break;
         case spv::OpFSub: f2([](float x, float y) { return x - y; }); break;
-        case spv::OpFMul: f2([&](float x, float y) { return zero_wins && (x == 0 || y == 0) ? 0.0f : x * y; }); break;
+        case spv::OpFMul: f2([&](float x, float y) { return lost_zero(x, y) && zero_wins ? 0.0f : x * y; }); break;
         case spv::OpFDiv: f2([](float x, float y) { return x / y; }); break;
         case spv::OpVectorTimesScalar: for (int i = 0; i < n; ++i) r[i] = out_f(in_f(a[i]) * in_f(b[0])); break;
         case spv::OpIAddCarry: { const Bits s = a[0] + b[0]; r[0] = s & 0xffffffffu, r[1] = s >> 32 & 1; break; }
@@ -739,7 +750,7 @@ private:
         case 42: s2([](std::int32_t x, std::int32_t y) { return std::max(x, y); }); break;
         case 43: f3([&](float x, float lo, float hi) { return least(most(x, lo), hi); }); break;
         case 46: f3([](float x, float y, float t) { return x * (1 - t) + y * t; }); break;
-        case 50: f3([&](float x, float y, float z) { return zero_wins && (x == 0 || y == 0) ? z : std::fma(x, y, z); }); break;
+        case 50: f3([&](float x, float y, float z) { return lost_zero(x, y) && zero_wins ? z : std::fma(x, y, z); }); break;
         case 53: for (int i = 0; i < n; ++i) r[i] = out_f(std::ldexp(in_f(a[i]), std::clamp(static_cast<std::int32_t>(b[i]), -300, 300))); break;
         case 58: r[0] = half_of(flt(a[0])) | half_of(flt(a[1])) << 16; break;
         case 62: { const std::uint32_t v = static_cast<std::uint32_t>(a[0]); r[0] = bits(of_half(v & 0xffff)), r[1] = bits(of_half(v >> 16)); break; }
