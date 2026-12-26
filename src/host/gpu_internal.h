@@ -466,6 +466,11 @@ struct Gpu {
     // costs a depth target its compression; BBHOST_DEPTH_LAYOUTS=0/1 decides
     // instead on any device.
     bool depth_layouts = false;
+    // A colour target's clear made by a pass of its own in the attachment
+    // layout (render.cpp, clear_colours_locked): on a driver that clears an
+    // image by its compression data in that layout alone.
+    // BBHOST_CLEAR_PASS=0/1 decides instead on any device.
+    bool clear_pass = false;
     // shaderFloat16 and shaderInt16 enabled: the host's own shaders may do f16
     // math (the half-precision FSR 1, fsr.cpp).
     bool has_f16_math = false;

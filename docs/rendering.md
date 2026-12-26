@@ -694,6 +694,20 @@ instead of 12.4 at 1920x1080. Other drivers keep every image in `GENERAL` until
 they are measured; `BBHOST_DEPTH_LAYOUTS=1` uses the layouts on any device,
 `=0` on none. A depth target a draw samples while drawing into it would go back
 to `GENERAL` for good; no place has had one.
+**Clears nobody draws.** AMD's chips keep a colour target compressed, and a
+driver can clear all of one through that alone, with none of its pixels written.
+RADV does it in the attachment layout only on every chip before RDNA 3, so with
+the targets in `GENERAL` it drew each clear: the G-buffer's seven targets, the
+scene, the interface, some 12 million pixels a frame at 1280x800. There the
+clears a pass would take as its load operations, and the ones made by
+themselves, are made by a pass of their own with nothing in it: its targets go
+into the attachment layout, are cleared as it begins, and go back, which costs
+nothing, as their compressed data stays as it is. One such pass makes every
+clear that a target of its size is owed. A target under 2 MiB is still drawn
+over: that takes less time than the wait for a pass. On a Steam Deck at 1280x800
+the clears of a frame take 0.12 to 0.15 ms together, and four places gained 1.4,
+2.2, 3.2 and 4.0% more frames. `BBHOST_CLEAR_PASS=1` clears that way on any
+device, `=0` on none.
 **Copies left unmade.** The game copies whole colour targets into others of
 their shape several times a frame: the scene for the passes that bend it, the
 steps of the post-processing chain. Such a copy is a transfer between passes,
@@ -2428,6 +2442,7 @@ another thread before the capture read it.
 | F12 in game | dumps the frame, every render target and the draw list into a folder of its own (`tools/f12_check.py` reads it; `BBHOST_F12_PNG=1` for PNG) |
 | `BBHOST_CAPTURE_DRAW` + `drawreplay` | captures one draw with its inputs and replays it outside the game; `BBHOST_CAPTURE_DISPATCH` does the same for a compute dispatch. A game-hull draw is captured on its native hull pipeline, as it was drawn - its LS's and hull's constant buffers' bytes as the draw bound them too - and replays so. A capture whose shaders read constant buffers as uniform buffers replays them so; `--ps`/`--vs` may give a module that reads them as storage buffers, and `--zero-past-range` gives those 0 where a uniform buffer reads 0 (past its V#'s range). `BBHOST_CAPTURE_PAST_RANGE=1` captures only a draw whose constant reads pass a V#'s range; `BBHOST_CAPTURE_ONCE=1` takes each matching pipeline once, a tessellated draw's once for each pair of vertex and hull shaders it is drawn with |
 | `BBHOST_CAPTURE_PIPELINES=0` | the characters' store in every vertex stage, as up to v0.3.0 (**Triangles the driver leaves out**, above); `BBHOST_CHAR_CAPTURE=0`: in none, and no motion of the characters' own |
+| `BBHOST_CLEAR_PASS=0`, `=1` | the colour targets' clears as load operations of the passes that draw into them, and by transfer, on every device; or by passes of their own on every device (**Clears nobody draws**, above: the default with RADV on chips before RDNA 3). `BBHOST_CLEAR_PASS_LEAST=<bytes>`: from what size of a target on (2 MiB) |
 | `BBHOST_CB_UNIFORM=compare` | with the constant buffers read only at constant offsets as uniform buffers (the default; `=0` storage buffers), checks every 16th such draw: each uniform binding the storage binding's bytes from their first, and in the copies' ring the game's bytes, with zeros after a buffer shorter than what its stage reads |
 | `BBHOST_UBO_ALIGN=<bytes>` | takes the uniform-offset step as that many bytes (a power of two up to 256, larger than the device's), so the draws whose uniform buffers start off NVIDIA's 64-byte step start off it on any GPU and draw as they draw there |
 | `BBHOST_CB_CENSUS=1` | with `BBHOST_TOOLING=1`, counts every constant-buffer binding by stage, by what reads it, by size, by where it is bound from and by its first byte's alignment, and the stages by their buffer count |

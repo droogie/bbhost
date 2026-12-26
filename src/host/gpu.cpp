@@ -5951,6 +5951,11 @@ bool init_locked() {
                      : amd  ? (unified ? "AMD's driver with VK_KHR_unified_image_layouts" : "AMD's driver without VK_KHR_unified_image_layouts")
                             : "not AMD's driver, where they are not measured yet",
                      g.depth_layouts ? "0 keeps GENERAL" : "1 uses the layouts");
+            // Colour targets cleared by a pass of their own (render.cpp, clear_colours_locked): RADV without the extension -
+            // every chip before RDNA 3, a Steam Deck's too.
+            const char* const p = std::getenv("BBHOST_CLEAR_PASS");
+            g.clear_pass = p && *p ? p[0] == '1' : drv.driverID == VK_DRIVER_ID_MESA_RADV && !unified;
+            if (g.clear_pass) host_log("gpu: colour targets are cleared by a pass of their own, in the attachment layout (BBHOST_CLEAR_PASS=0: as any other image)");
         }
 #if defined(VK_KHR_present_mode_fifo_latest_ready)
         // The present mode FIFO_LATEST_READY (window.cpp, vk_create_swapchain):

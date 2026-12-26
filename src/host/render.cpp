@@ -14536,6 +14536,97 @@ void note_raster_census(const DrawState& s, const GfxPipeline& pl) {
     }
 }
 
+// ---- a colour target's clear by its compression data ----------------------
+// AMD's chips keep a colour target compressed, and a driver may clear all of
+// one by that data alone, its pixels not written: where the clear is a pass's
+// load op over the whole image, and the image stands in the attachment layout.
+// Without VK_KHR_unified_image_layouts it does so in no other layout, and our
+// targets stand in GENERAL: every clear of theirs was drawn, each pixel of it,
+// some 12 million a frame at 1280x800. So on such a driver (Gpu::clear_pass)
+// the clears a pass takes as its load ops, and the ones made by transfer, are
+// made by a pass of their own: the targets into the attachment layout, the
+// clears as load ops with nothing drawn, and back to GENERAL. The changes of
+// layout cost nothing there: the compressed data stays as it is.
+struct ColourClear {
+    RtImage* r;
+    VkClearColorValue value;
+};
+std::uint64_t g_cp_passes = 0, g_cp_images = 0, g_cp_along = 0, g_cp_texels = 0;  // under g.mu
+// Whether such a pass is made for `r`: a small target is drawn over in less time than the pass's barriers take (on a
+// Steam Deck some 0.02 ms, in which the chip writes 1.5 MB).
+bool clear_by_pass(const RtImage& r) {
+    static const std::uint64_t least = [] {
+        const char* e = std::getenv("BBHOST_CLEAR_PASS_LEAST");
+        return e ? std::strtoull(e, nullptr, 0) : 2ull << 20;
+    }();
+    return g.clear_pass && !r.depth && r.layers == 1 &&
+           static_cast<std::uint64_t>(r.width) * r.height * format_bytes_per_pixel(r.format) >= least;
+}
+// An owed clear's colour in the order of the image's channels.
+VkClearColorValue owed_colour(const RtImage& r) {
+    VkClearColorValue v = r.view_clear_value.color;
+    if (r.format == VK_FORMAT_B8G8R8A8_UNORM || r.format == VK_FORMAT_B8G8R8A8_SRGB) std::swap(v.float32[0], v.float32[2]);  // as clear_image_locked does
+    return v;
+}
+// The clears of c[0, n), targets of one size, none bound by an open pass; and with them those that others of that size are
+// owed, up to eight in all: they come before anything that uses their images, and cost no wait of their own here.
+void clear_colours_locked(ColourClear (&c)[8], std::uint32_t n) {
+    const VkExtent2D extent{c[0].r->width, c[0].r->height};
+    for (const std::uint64_t base : g_view_clear_list) {
+        if (n == 8) break;
+        const auto it = g_rts.find(base);
+        if (it == g_rts.end()) continue;
+        RtImage& r = it->second;
+        if (!r.view_clear || r.view_clear_load || r.depth || r.layers != 1 || !r.initialised || r.width != extent.width || r.height != extent.height) continue;
+        r.view_clear = false;
+        c[n++] = {&r, owed_colour(r)};
+        ++g_cp_along;
+        ++g_clears;
+    }
+    VkImageMemoryBarrier b[8];
+    VkRenderingAttachmentInfo a[8];
+    for (std::uint32_t i = 0; i < n; ++i) {
+        b[i] = VkImageMemoryBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b[i].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        b[i].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b[i].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        b[i].srcQueueFamilyIndex = b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b[i].image = c[i].r->image;
+        b[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        a[i] = VkRenderingAttachmentInfo{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        a[i].imageView = c[i].r->view;
+        a[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        a[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        a[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        a[i].clearValue.color = c[i].value;
+    }
+    if (g.profile_passes) {
+        static std::unordered_set<std::string> names;
+        char name[64];
+        std::snprintf(name, sizeof(name), "colour-clears@%ux%u:%u", extent.width, extent.height, n);
+        profile_begin_locked(&*names.insert(name).first);
+    }
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, n, b);
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, extent};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = n;
+    ri.pColorAttachments = a;
+    rec().begin_rendering(ri);
+    rec().end_rendering(false);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        b[i].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b[i].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        std::swap(b[i].oldLayout, b[i].newLayout);
+    }
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, n, b);
+    if (g.profile_passes) profile_end_locked();
+    ++g_cp_passes;
+    g_cp_images += n;
+    g_cp_texels += static_cast<std::uint64_t>(extent.width) * extent.height * n;
+}
+
 void begin_pass(const DrawState& s, std::uint64_t key) {
     if (g_pass.active && g_pass.key == key) return;
     transfer_flush_locked();
@@ -14549,6 +14640,8 @@ void begin_pass(const DrawState& s, std::uint64_t key) {
     for (int t = 0; t < 8; ++t) {
         if (s.color[t]) last = t;
     }
+    ColourClear first[8];  // the clears a pass of their own makes before this one
+    std::uint32_t nfirst = 0;
     for (int t = 0; t <= last; ++t) {
         if (!s.color[t]) {
             colors.push_back(VkRenderingAttachmentInfo{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO});
@@ -14565,10 +14658,11 @@ void begin_pass(const DrawState& s, std::uint64_t key) {
         if (s.color[t]->view_clear && s.color[t]->view_clear_load) {
             // A clear token's clear as the load op (the draw checked it covers the pass).
             RtImage& r = *s.color[t];
-            a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            a.clearValue = r.view_clear_value;
-            if (r.format == VK_FORMAT_B8G8R8A8_UNORM || r.format == VK_FORMAT_B8G8R8A8_SRGB) {
-                std::swap(a.clearValue.color.float32[0], a.clearValue.color.float32[2]);  // as clear_image_locked does
+            a.clearValue.color = owed_colour(r);
+            if (clear_by_pass(r)) {
+                first[nfirst++] = {&r, a.clearValue.color};
+            } else {
+                a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             }
             r.view_clear = r.view_clear_load = false;
             ++g_vc_load;
@@ -14579,6 +14673,7 @@ void begin_pass(const DrawState& s, std::uint64_t key) {
         if (!extent.width || s.color[t]->width < extent.width) extent.width = s.color[t]->width;
         if (!extent.height || s.color[t]->height < extent.height) extent.height = s.color[t]->height;
     }
+    if (nfirst) clear_colours_locked(first, nfirst);  // all of the pass's size (the draw took them for that)
     VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     VkRenderingAttachmentInfo stencil{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     if (s.depth) {
@@ -16209,7 +16304,13 @@ void clear_image_locked(RtImage& r, const float rgba[4], std::uint32_t first_lay
         v.float32[1] = rgba[1];
         v.float32[2] = bgra ? rgba[0] : rgba[2];
         v.float32[3] = rgba[3];
-        rec().clear_color_image(r.image, VK_IMAGE_LAYOUT_GENERAL, v, 1, &range);
+        if (clear_by_pass(r)) {  // (one layer: all of it)
+            ColourClear c[8] = {{&r, v}};
+            clear_colours_locked(c, 1);
+            barrier = false;  // its own is in it
+        } else {
+            rec().clear_color_image(r.image, VK_IMAGE_LAYOUT_GENERAL, v, 1, &range);
+        }
     }
     if (barrier) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -22647,21 +22748,18 @@ void view_clears_flush_locked(int why) {
     if (g_in_view_flush) return;
     // A dump or capture reads targets' images as they are: every copy left unmade is made first (BBHOST_COPY_ELIDE).
     if (why == kVcwDump) copy_elide_flush_locked();
-    std::vector<std::uint64_t> list;
-    list.swap(g_view_clear_list);
-    ++g_view_clear_list_gen;
-    std::vector<std::uint64_t> kept;
     bool made = false;
-    for (const std::uint64_t base : list) {
-        auto it = g_rts.find(base);
-        if (it == g_rts.end() || !it->second.view_clear) continue;
-        if (it->second.view_clear_load) {
-            kept.push_back(base);
-            continue;
-        }
+    for (std::size_t i = 0; i < g_view_clear_list.size(); ++i) {
+        const auto it = g_rts.find(g_view_clear_list[i]);
+        if (it == g_rts.end() || !it->second.view_clear || it->second.view_clear_load) continue;  // (some went along with an earlier one)
         view_clear_apply_barrier_locked(it->second, false, why);
         made = true;
     }
+    std::erase_if(g_view_clear_list, [](std::uint64_t base) {  // the ones the pass being begun takes stay
+        const auto it = g_rts.find(base);
+        return it == g_rts.end() || !it->second.view_clear;
+    });
+    ++g_view_clear_list_gen;
     if (made) {
         ++g_vc_flushes;
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -22669,7 +22767,6 @@ void view_clears_flush_locked(int why) {
         mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
-    for (const std::uint64_t base : kept) g_view_clear_list.push_back(base);
 }
 }  // namespace gpu
 
@@ -23336,6 +23433,13 @@ std::string host_gpu_clear_view_report() {
             images += buf + whys + ");";
         }
         host_log("render: lazy clears by image, the most made by transfer:%s", images.c_str());
+        if (g_cp_passes) {
+            host_log("render: colour clears by a pass of their own (BBHOST_CLEAR_PASS): %llu images in %llu passes (%llu of them along with "
+                     "another's), %.1f million pixels not drawn a flip",
+                     static_cast<unsigned long long>(g_cp_images), static_cast<unsigned long long>(g_cp_passes),
+                     static_cast<unsigned long long>(g_cp_along),
+                     static_cast<double>(g_cp_texels) / 1e6 / static_cast<double>(std::max<std::uint64_t>(hle_video_flip_count(), 1)));
+        }
     }
     if (g_cv_by_image.size()) {
         std::string cost;
@@ -36961,6 +37065,110 @@ void kept_clears_selftest_locked() {
     ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && drawn(0);
     told_as("a shader's store: by address, for the next target", ok && red == kTexels);
 }
+
+float half_to_float(std::uint16_t h);  // below
+
+// Colour clears by a pass of their own (clear_colours_locked), on the real device: twelve targets of two sizes and three
+// formats, each cleared to a colour of its own, some again, and now and then one of them used. What others of its size
+// are owed goes along, up to eight in all; what one of another size is owed stays; and each holds its own last colour in
+// the end. (BBHOST_CLEAR_PASS_LEAST=0: these are small.)
+void clear_pass_selftest_locked() {
+    constexpr std::uint64_t kBase = 0x7e20000000ull, kStep = 1u << 20;  // outside the guest's windows
+    constexpr std::uint32_t kTargets = 12, kSteps = 600;
+    struct Target {
+        RtImage* r = nullptr;
+        float rgba[4] = {};
+        bool owed = false;
+    } targets[kTargets];
+    std::uint64_t seed = 20261226;
+    const auto lot = [&](std::uint32_t n) {  // 0 to n - 1
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint32_t>(seed >> 33) % n;
+    };
+    static constexpr VkFormat kFormats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT};
+    for (std::uint32_t i = 0; i < kTargets; ++i) {
+        targets[i].r = rt_image(kBase + i * kStep, kFormats[lot(3)], i < 10 ? 64 : 96, 64, false);
+        if (!targets[i].r) {
+            host_log("clear pass test: no target - FAIL");
+            return;
+        }
+        clear_image_locked(*targets[i].r, targets[i].rgba);
+    }
+    const std::uint64_t along_before = g_cp_along;
+    std::uint64_t cleared = 0, used = 0, wrong_owed = 0;
+    const auto use = [&](std::uint32_t at) {
+        // As the renderer goes about it: the one used, then the others in the order in which their clears came.
+        const bool by_pass = clear_by_pass(*targets[at].r);
+        std::uint32_t made = 0;
+        for (const Target& o : targets) made += o.owed && o.r->width == targets[at].r->width;
+        view_clear_apply_locked(*targets[at].r, kVcwOther);
+        ++used;
+        std::uint32_t left = 0;
+        for (Target& o : targets) {
+            const bool same = o.r->width == targets[at].r->width;
+            if (o.owed && same) left += o.r->view_clear;
+            wrong_owed += !same && o.owed != o.r->view_clear;
+            o.owed = o.r->view_clear;
+        }
+        wrong_owed += targets[at].owed || left != (by_pass ? made - std::min(made, 8u) : made - 1);
+    };
+    for (std::uint32_t step = 0; step < kSteps; ++step) {
+        Target& t = targets[lot(kTargets)];
+        if (lot(8) == 0) {
+            if (t.owed) use(static_cast<std::uint32_t>(&t - targets));
+            continue;
+        }
+        GpuClearView c;
+        for (int k = 0; k < 4; ++k) c.rgba[k] = t.rgba[k] = static_cast<float>(lot(256)) / 255.0f;
+        clear_view_run_locked(c, t.r, 0, 1);
+        t.owed = true;
+        ++cleared;
+    }
+    view_clears_flush_locked(kVcwOther);
+    std::uint64_t right = 0, wrong = 0;
+    DevBuffer staging;
+    if (!create_dev_buffer(staging, 96 * 64 * 8, true)) return;
+    for (const Target& t : targets) {
+        RtImage& r = *t.r;
+        wrong_owed += r.view_clear;
+        begin_recording_locked();
+        render_end_pass_locked();
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {r.width, r.height, 1};
+        vkCmdCopyImageToBuffer(g_cmd(), r.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &region);
+        flush_locked();
+        for (std::uint32_t at = 0; at < r.width * r.height; ++at) {
+            bool same = true;
+            for (std::uint32_t k = 0; k < 4; ++k) {
+                float v = 0;  // (a clear's values lie in a texel in their order, in one with blue first too: owed_colour)
+                if (r.format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+                    v = half_to_float(static_cast<const std::uint16_t*>(staging.map)[4 * at + k]);
+                } else {
+                    v = static_cast<float>(static_cast<const std::uint8_t*>(staging.map)[4 * at + k]) / 255.0f;
+                }
+                same = same && std::fabs(v - t.rgba[k]) <= 1.01f / 255.0f;  // (a clear's rounding may differ by one)
+            }
+            ++(same ? right : wrong);
+        }
+    }
+    vkDestroyBuffer(g.device, staging.buffer, nullptr);
+    vkFreeMemory(g.device, staging.memory, nullptr);
+    for (const Target& t : targets) {
+        if (auto it = g_rts.find(t.r->base); it != g_rts.end()) {
+            cache_rw::Write rts_cw(cache_rw::kTargets);
+            destroy_rt_image(it->second);
+            rt_unlink_locked(it);
+        }
+    }
+    ++g_rt_gen;
+    bump_view_epoch();
+    host_log("clear pass test (%s): %u targets, %llu clears, %llu of the targets used, %llu clears made along with another's; %llu texels right, "
+             "%llu wrong, %llu clears owed or made that should not be - %s",
+             g.clear_pass ? "BBHOST_CLEAR_PASS=1" : "off", kTargets, static_cast<unsigned long long>(cleared), static_cast<unsigned long long>(used),
+             static_cast<unsigned long long>(g_cp_along - along_before), static_cast<unsigned long long>(right), static_cast<unsigned long long>(wrong),
+             static_cast<unsigned long long>(wrong_owed), right && !wrong && !wrong_owed && cleared && used > 10 ? "PASS" : "FAIL");
+}
 }  // namespace
 
 // BBHOST_RT_REFILL_TEST=1 (video.cpp, once): the blood layers' lost clear on
@@ -37080,6 +37288,7 @@ void host_gpu_refill_selftest() {
         bump_view_epoch();
     }
     kept_clears_selftest_locked();
+    clear_pass_selftest_locked();
 }
 
 // BBHOST_DUMP_ALL=1 also writes every colour target as build/rt-<base>.ppm.
