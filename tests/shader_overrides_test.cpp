@@ -10,7 +10,8 @@
 // shader data read through bbhost.hlsli (its device address compiled in, its
 // writes latched a frame at a time); the game's own source at run time; a
 // geometry lift's stage; a plugin's per-draw variant ("<name>#<n>", plugin
-// API 31) for its own draws alone. Synthetic pixel shaders through the HLSL path
+// API 31) for its own draws alone; an edit that leaves out the rounding of a
+// packed colour. Synthetic pixel shaders through the HLSL path
 // (BBHOST_HLSL=1, compiled where they are met). Skips (77) without DXC.
 #include "host/translation_cache.cpp"
 
@@ -53,15 +54,22 @@ struct Ps {
     gcn::TranslateOptions o;
     gcn::TranslateResult ref;
 };
-Ps make_ps(const std::uint32_t (&chans)[4]) {
+Ps make_ps(const std::uint32_t (&chans)[4], bool packed = false) {
     std::vector<std::uint32_t> w;
     for (std::uint32_t k = 0; k < 4; ++k) {
         const std::uint32_t vdst = 2 + k, attr = 0, chan = chans[k];
         w.push_back(0xc8000000u | vdst << 18 | attr << 10 | chan << 8 | 0u);
         w.push_back(0xc8000000u | vdst << 18 | 1u << 16 | attr << 10 | chan << 8 | 1u);
     }
-    w.push_back(0xf800180fu);  // exp mrt0, v2..v5 done vm
-    w.push_back(2u | 3u << 8 | 4u << 16 | 5u << 24);
+    if (packed) {  // as most of the game's shaders write a colour: two halves a word
+        w.push_back(47u << 25 | 6u << 17 | 3u << 9 | (256u + 2));  // v_cvt_pkrtz_f16_f32 v6, v2, v3
+        w.push_back(47u << 25 | 7u << 17 | 5u << 9 | (256u + 4));
+        w.push_back(0xf8001c0fu);  // exp mrt0, v6, v7 compr done vm
+        w.push_back(6u | 7u << 8);
+    } else {
+        w.push_back(0xf800180fu);  // exp mrt0, v2..v5 done vm
+        w.push_back(2u | 3u << 8 | 4u << 16 | 5u << 24);
+    }
     w.push_back(kEndpgm);
     Ps p;
     p.prog = gcn::decode(w.data(), w.size());
@@ -245,6 +253,23 @@ int main() {
     broken.insert(broken.find("\n", broken.find("bbhost.hlsli")) + 1, "\n\nthis line is not HLSL\n");  // the file's line 5
     CHECK(overrides_set_text(5, "eeee0005.ps", broken.c_str()) == 0 && settle());
     CHECK(overrides_state(5, "eeee0005.ps", &why) == kOverrideRefused && why.find("eeee0005.ps.hlsl:5:") != std::string::npos);
+    // 2d. A shader that packs its colour rounds it for what the target holds,
+    // which a pipeline sets. An edit that writes its own colour over that one
+    // leaves the setting without a use, and is taken all the same.
+    const Ps packed = make_ps({0, 1, 2, 3}, true);
+    const gcn::LiftResult lk = gcn::lift_pixel_shader(packed.prog, packed.o, packed.ref);
+    std::string flat = gcn::emit_hlsl(lk.spirv).source;
+    CHECK(lk.ok() && flat.find("vk::constant_id(112)") != std::string::npos);
+    const std::size_t flat_at = flat.rfind("    lifted_main();\n");
+    CHECK(flat_at != std::string::npos);
+    if (flat_at != std::string::npos) flat.insert(flat_at + 19, "    mrt0 = float4(0.25f, 0.3f, 0.75f, 1.0f);\n");
+    CHECK(overrides_set_text(5, "eeee0006.ps", flat.c_str()) == 0 && settle());
+    const gcn::LiftResult own = stage(packed, "eeee0006", 0, took);
+    CHECK(own.ok() && !took);
+    const gcn::LiftResult mk = stage(packed, "eeee0006", override_salt("eeee0006"), took);
+    CHECK(took && mk.ok() && mk.spirv != own.spirv);
+    CHECK(overrides_state(5, "eeee0006.ps", &why) == kOverrideTaken);
+    CHECK(overrides_set_text(5, "eeee0006.ps", nullptr) == 0);
     // Writes: into the shadow at once, uploaded only once a frame's end
     // latched them - one copy a frame - and only what was written.
     std::vector<OverrideUpload> ups;
@@ -363,7 +388,7 @@ int main() {
     const auto has = [&](const std::string& part) {
         return std::any_of(report.begin(), report.end(), [&](const std::string& l) { return l.find(part) != std::string::npos; });
     };
-    CHECK(report.size() == 13 && report[0].find("at exit: 12 set in the run (0 taken, 2 refused, 1 not met, 1 not used, 0 off, 8 removed)") != std::string::npos);
+    CHECK(report.size() == 14 && report[0].find("at exit: 13 set in the run (0 taken, 2 refused, 1 not met, 1 not used, 0 off, 9 removed)") != std::string::npos);
     CHECK(has("aaaa0001.ps#3 (plugin one): removed at flip ") && has("aaaa0001.ps#3 (plugin two): removed at flip "));  // 2c's variants
     CHECK(has("aaaa0001.ps (plugin one): removed at flip 1234, taken by ") && has("aaaa0001.ps (your folder): removed at flip 1234, taken by "));
     CHECK(has("aaaa0009.ps (plugin nine): removed at flip 0, no stage built with it while it was set"));
@@ -376,8 +401,8 @@ int main() {
         CHECK(overrides_set_text(6, name, a.c_str()) == 0);
     }
     report = overrides_report();
-    CHECK(report.size() == 33 && report[0].find("at exit: 52 set in the run") != std::string::npos &&
-          report[0].find(", 20 more not listed;") != std::string::npos);
+    CHECK(report.size() == 33 && report[0].find("at exit: 53 set in the run") != std::string::npos &&
+          report[0].find(", 21 more not listed;") != std::string::npos);
     overrides_drop_owner(6);
     hlsl_set_overrides(false, "switched off for the test");
     hlsl_set_folders(dir.string());

@@ -179,6 +179,9 @@ public:
                 f.text = declarations(f) + body_text;
             }
             r.source = assemble();
+            for (const auto& [id, c] : consts) {
+                if (c.spec && !global_names.count(id)) fail("a specialization constant no printed line reads");
+            }
             r.profile = profile;
             r.arguments = arguments;
             if (runtime_offset) {
@@ -2970,7 +2973,14 @@ std::string hlsl_interface_diff(const std::vector<std::uint32_t>& lifted, const 
         if (b.model == spv::EmTessellationEvaluation && (k == "in builtin 11" || k == "in builtin 12")) continue;
         if (!a.io.count(k)) return k + " (" + v + ") added";
     }
-    if (a.spec_ids != b.spec_ids) return "specialization constant ids differ";
+    // DXC leaves out a specialization constant nothing in its module depends
+    // on - a constant colour is the same half whatever its target holds, and an
+    // edited shader need not round its own - and what a pipeline sets for it is
+    // then set for nobody. (That the printed source has each one is the
+    // printer's to say: Printer::run.)
+    for (const std::uint32_t id : b.spec_ids) {
+        if (!a.spec_ids.count(id)) return "specialization constant " + std::to_string(id) + " added";
+    }
     return {};
 }
 

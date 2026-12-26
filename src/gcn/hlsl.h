@@ -107,9 +107,10 @@ HlslResult emit_hlsl(const std::vector<std::uint32_t>& spirv, const HlslOptions&
 
 // Whether two modules declare the same interface: execution model and modes
 // (with their literals: RoundingModeRTZ 16), descriptor bindings (set,
-// binding, kind, image shape and texel type, buffer layout), stage inputs and
-// outputs (location or built-in, type, interpolation), and specialization
-// constant ids. Empty when they do, else the first difference.
+// binding, kind, image shape and texel type, buffer layout), and stage inputs
+// and outputs (location or built-in, type, interpolation); and that
+// `compiled` has no specialization constant `lifted` does not (it may lack one
+// that changes nothing in it). Empty when they do, else the first difference.
 std::string hlsl_interface_diff(const std::vector<std::uint32_t>& lifted, const std::vector<std::uint32_t>& compiled);
 
 // Whether DXC kept the lift's operations where their results' bits depend on
