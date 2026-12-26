@@ -22,7 +22,8 @@
 // instructions written against. Skips without the 1.09 eboot.
 #include <x86intrin.h>
 static unsigned long long g_clock_jump = 0;  // how far the processor's clock is from itself
-static inline unsigned long long jumped_rdtsc() { return __rdtsc() + g_clock_jump; }
+static unsigned long long g_hand_clock = 0;  // the clock's test has one of its own, which a busy machine takes nothing of; 0: the processor's
+static inline unsigned long long jumped_rdtsc() { return g_hand_clock ? g_hand_clock += 25 : __rdtsc() + g_clock_jump; }
 #undef __rdtsc
 #define __rdtsc() jumped_rdtsc()
 
@@ -365,6 +366,10 @@ TaskLoopTotals totals() {
 }
 u64 g_us = 1;
 void spin(u64 us) {
+    if (g_hand_clock) {
+        g_hand_clock += us * g_us;
+        return;
+    }
     for (const u64 t0 = __rdtsc(); __rdtsc() - t0 < us * g_us;) _mm_pause();
 }
 
@@ -382,7 +387,11 @@ u64 all_ticks() {
 
 int g_frame_no = 0;
 void the_clock() {
+    const double rate = g_per_ms.exchange(2.5e6);
+    const u64 began = __rdtsc();
+    g_hand_clock = began;
     g_us = static_cast<u64>(ticks_per_ms() / 1000);
+    CHECK(g_us == 2500);
     game_list(1000);
     // Before the game has made its table every group is one of the others.
     store<u64>(game_address(kTaskGroupSlot), 0);
@@ -426,19 +435,19 @@ void the_clock() {
     const TaskLoopTotals b = totals();
     // Every moment is one entry's, but for the few ticks between two looks at the clock.
     const u64 took = g_walk_end - end - (g_capped.load() - capped), said = all_ticks() - ticks;
-    CHECK(said <= took && took - said < 1000 * g_us);
+    CHECK(said <= took && took - said < 50 * g_us);
     CHECK(b.frames - a.frames == 10);
     CHECK(b.tasks[0] - a.tasks[0] == 20 && b.tasks[18] - a.tasks[18] == 10 && b.tasks[75] - a.tasks[75] == 10);
     CHECK(b.tasks[kTaskOthers] - a.tasks[kTaskOthers] == 1 && b.tasks[42] == a.tasks[42]);
     const double map = b.ms[18] - a.ms[18], between = b.ms[kTaskBetween] - a.ms[kTaskBetween];
     const double calls = b.ms[kTaskCalls] - a.ms[kTaskCalls], list = b.ms[kTaskList] - a.ms[kTaskList];
-    CHECK(map >= 7.6 && map < 60);
-    CHECK(b.ms[0] - a.ms[0] < map / 4 && b.ms[75] - a.ms[75] < map / 4 && list < map / 4);
+    CHECK(map >= 7.7 && map < 7.8);
+    CHECK(b.ms[0] - a.ms[0] < 0.1 && b.ms[75] - a.ms[75] < 0.1 && list < 0.1);
     CHECK(b.waited[18] - a.waited[18] > 9.99 && b.waited[18] - a.waited[18] < 10.01 && b.waited[0] == a.waited[0]);
-    CHECK(b.longest[18] >= 4.9);
-    CHECK(between >= 1.99 && between < 60);
-    CHECK(calls >= 2.49 && calls < 60);
-    CHECK(b.capped - a.capped >= 59.9 && b.longest[75] < 1);
+    CHECK(b.longest[18] >= 5 && b.longest[18] < 5.1);
+    CHECK(between >= 2 && between < 2.1);
+    CHECK(calls >= 2.5 && calls < 2.6);
+    CHECK(b.capped - a.capped >= 60 && b.capped - a.capped < 60.1 && b.longest[75] < 0.1);
     const std::string word = task_loop_longest(1000);
     CHECK(word.find(" ms: MoveMapStep ") != std::string::npos);
     CHECK(task_loop_longest(0).empty());
@@ -447,6 +456,14 @@ void the_clock() {
                     "unsaid %.4f in all; the longest: %s\n",
                     kTest, map, between, calls, b.capped - a.capped, list / 10,
                     static_cast<double>(took - said) / static_cast<double>(g_us) / 1000, word.c_str());
+    // The processor's clock again, from where the test's stands.
+    const u64 ended = g_hand_clock;
+    g_hand_clock = 0;
+    const u64 behind = ended - __rdtsc();
+    g_clock_jump += behind;
+    g_tsc0 += behind;
+    g_per_ms.store(rate);
+    g_us = static_cast<u64>(ticks_per_ms() / 1000);
     // Another table (the ids change): found again.
     game_list(50000);
     g_tasks[40] = 1;
