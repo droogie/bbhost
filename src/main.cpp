@@ -86,6 +86,7 @@
 #include <ucontext.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <dlfcn.h>
 #include <link.h>
 #endif
@@ -108,6 +109,11 @@ void exit_step(const char* step) {
         host_window_pump();
     }
 }
+
+// Ended from outside - SIGTERM (`timeout`, a harness, the desktop or Steam stopping the game), Ctrl-C, a terminal or a
+// console closed: once the game runs (g_end_taken), the window's thread ends the run as it does for a closed window, so
+// that a save being written finishes and what was compiled since the last periodic write is kept (on_term).
+std::atomic<bool> g_end_asked{false}, g_end_taken{false};
 
 // Saves first: an exit waits while the game has a save mounted for writing
 // (its threads keep running, so the write ends), up to 30 s - a mount still
@@ -269,6 +275,7 @@ void run_guest_start(GuestStart fn, void* argv, bool windowed) {
         return e ? std::strtod(e, nullptr) : 0.0;
     }();
     static const auto run_start = std::chrono::steady_clock::now();
+    g_end_taken.store(true);
     static const std::uint64_t fault_flip = [] {
         const char* e = std::getenv("BBHOST_FAULT_AT_FLIP");
         return e ? std::strtoull(e, nullptr, 10) : 0ull;
@@ -309,13 +316,18 @@ void run_guest_start(GuestStart fn, void* argv, bool windowed) {
                 if (kind && !std::strcmp(kind, "invalid")) std::fclose(static_cast<FILE*>(nullptr));
                 *static_cast<volatile int*>(nullptr) = 1;
             }
-            if ((exit_flip && hle_video_flip_count() >= exit_flip) ||
+            const bool asked = g_end_asked.load();
+            if (asked || (exit_flip && hle_video_flip_count() >= exit_flip) ||
                 (exit_seconds > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - run_start).count() >= exit_seconds) ||
                 hle_video_test_exit_requested()) {
                 // The guest keeps running while this prints; the window is
                 // not stopped (that waits for the GPU lock the command
                 // processor may hold), the process just ends.
-                host_log("exit: flip %llu reached (BBHOST_EXIT_FLIP)", static_cast<unsigned long long>(exit_flip));
+                if (asked) host_log("exit: asked to end, by a signal or a closed console");
+                else host_log("exit: flip %llu reached (BBHOST_EXIT_FLIP)", static_cast<unsigned long long>(exit_flip));
+#if !defined(_WIN32)
+                ::alarm(0);  // (on_term's: this thread has it in hand)
+#endif
                 g_exit_pumps.store(windowed);
                 exit_wait_for_saves(windowed);
                 exit_deadline(0, 30.0);
@@ -543,18 +555,31 @@ void exit_reports() {
 #if !defined(_WIN32)
 // SIGTERM lands on whichever thread the kernel picks, often a guest thread
 // running guest code with the guest's FS - where libc's thread state (errno,
-// the stack guard, its locks' owner) is not glibc's. The reports then crashed
-// in snprintf or write, and the run dumped core on its way out (two in ~40
-// soaks, both with a guest thread inside a memcpy). Back to the host's FS
-// first, as the crash handler does; this frame reads no guard, since it
-// starts under the guest's FS and never returns.
-__attribute__((no_stack_protector)) void on_term(int) {
+// the stack guard, its locks' owner) is not glibc's. So the first is only noted
+// (no call of libc's here) and the window's thread ends the run. One that comes
+// before there is a game to end, or that thread not taking it within ten seconds,
+// ends it here, with the reports alone. They crashed in snprintf or write under
+// the guest's FS, and the run dumped core on its way out (two in ~40 soaks, both
+// with a guest thread inside a memcpy): back to the host's FS first, as the crash
+// handler does; this frame reads no guard, since it starts under the guest's FS.
+__attribute__((no_stack_protector)) void on_term(int sig) {
+    if (sig != SIGALRM && g_end_taken.load()) {
+        if (!g_end_asked.exchange(true)) {
+            long r = SYS_alarm;
+            asm volatile("syscall" : "+a"(r) : "D"(10L) : "rcx", "r11", "memory");
+        } else if (sig == SIGINT) {
+            _exit(130);  // (Ctrl-C again: at once)
+        }
+        return;
+    }
     hle_fs_host();
     exit_reports();
     _exit(0);
 }
 #else
+// On a thread of the system's own. A closed console ends the process as this returns, or some five seconds on.
 BOOL WINAPI on_console_ctrl(DWORD) {
+    if (g_end_taken.load() && !g_end_asked.exchange(true)) Sleep(10000);  // (the window's thread ends the process)
     exit_reports();
     host_end_process(0);
     return TRUE;
@@ -1263,7 +1288,10 @@ int main(int argc, char** argv) {
     log_cpu();
     if (!legacy_cpu_check_floor()) return 4;  // below AVX, SSE4.2 and POPCNT: said, and nothing runs
     legacy_cpu_log();
-    std::signal(SIGTERM, on_term);
+    std::signal(SIGALRM, on_term);
+    for (const int sig : {SIGTERM, SIGINT, SIGHUP}) {
+        if (std::signal(sig, on_term) == SIG_IGN && sig != SIGTERM) std::signal(sig, SIG_IGN);  // (nohup, a shell's background job)
+    }
     {
         struct sigaction sa{};
         sa.sa_sigaction = on_segv_entry;

@@ -702,8 +702,8 @@ std::string path_tmp(const std::string& path) { return path + ".tmp" + std::to_s
 // out) and, unless forced, a minute has passed and enough of them are new.
 // DXC modules bb-hlsl kept since the last write, and whether its queue has
 // emptied since: a few hundred modules are less than the byte threshold, and a
-// start ended from outside (SIGTERM, a Steam stop) writes nothing at its exit,
-// so they are written on their own count - every 512, and when the queue empties.
+// start that is killed (SIGKILL, the power) writes nothing at its exit, so they
+// are written on their own count - every 512, and when the queue empties.
 std::atomic<std::uint64_t> g_hlsl_unsaved{0};
 std::atomic<bool> g_hlsl_drained{false};
 bool save_due_locked(bool force) {
