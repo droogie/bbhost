@@ -832,6 +832,36 @@ Quality 2.4, 0.3, 1.0 and 2.5%. The exit report counts the stages of either
 kind and the captured draws. `BBHOST_CAPTURE_PIPELINES=0` leaves the store in
 every stage, as before.
 
+**Lights, where they reach.** The game lights the screen in 16 tiles, up to
+twelve local lights in one draw, and its shader works each light out in full for
+every pixel of the tile: how far off the light is, how it falls on the surface,
+how it shines there. At the end all of it is multiplied by a factor that is 0
+past the light's range or outside its cone, and most of it is: of what the
+lights cost, 18 to 35% was for pixels they reach in the three places measured. A
+pass over the lifted program (`gcn/range_guards.h`) finds such factors by the
+arithmetic - a maximum with 0, a clamp, and what is made of them - works out
+what is 0 wherever one is, and puts a branch round what nothing else needs: one
+for each light, and one round all of a draw's lights for the pixels that none of
+them reaches. It names no shader. It does this for the programs of the light
+accumulation alone, though, the ones the game's shader bundles call
+`GXLightAcc_...`, since a branch pays only where whole neighbourhoods of pixels
+go the same way. The sun has no range and stays as it is. Before it, another
+pass (`gcn/masked_writes.h`) drops the old value from register writes under a
+mask where nobody reads it outside the mask. A light's own branch leaves every
+bit of the picture as it was; behind the one round several, AMD's driver rounds
+a last multiplication and its conversion to 16 bits in two steps instead of one,
+as the game's own code does, which moved six pixels of 48 captured draws by the
+last digit.
+On a Steam Deck, uncapped at 1280x800, the light pass went from 3.68 to 2.72 ms
+a frame in Old Yharnam, from 2.59 to 1.83 in the Cathedral Ward, from 2.46 to
+2.05 in Central Yharnam and from 2.15 to 1.87 in the Nightmare of Mensis (one
+profiled run of each), and the game made 3.0, 4.5, 0.9 and 0.8% more frames
+there, two runs with against two without. `BBHOST_RANGE_GUARDS=0` leaves the
+programs as they are, `=2` makes each light's own branch and none round several
+(0.06 to 0.12 ms slower in the first three places); the exit report says how
+many programs got branches. An edited light shader is the player's own and gets
+none.
+
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle
@@ -2416,6 +2446,7 @@ another thread before the capture read it.
 | `BBHOST_GLOW_REGIONS=0`, `=compare` | the glow's blurs and its addition to the picture drawn over the whole screen (by default in the regions something glows in, or near, alone: **The glow, where something glows**, above). `compare` draws by regions, and each such pass whole as well, over a copy of what its target held, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_GLOW_REGIONS_MUTANT=1` takes light to reach no further than its own texel, which `compare` must catch |
 | `BBHOST_MERGE_DRAWS=0`, `=compare` | the depth of field's two pairs of draws over the whole screen drawn apart, as the game asks for them (by default each pair is made one draw: **Two draws of the depth of field in one**, above). `compare` makes each one, draws both as well, into another image, and compares the two on the GPU: 0 differing belongs in the exit report's line (with `BBHOST_TOOLING=1` as well). `copy` or `mix` makes one of the two pairs alone. `BBHOST_MERGE_DRAWS_MUTANT=1` reads the added texel one to the right, which `compare` must catch |
 | `BBHOST_MESH_RUNS=0`, `=1`, `=2` | the world's meshes drawn whole, or without what of them is off the screen (**Scenery outside the view**, above: the default on a smaller integrated GPU under Linux with `VK_EXT_multi_draw`; the others draw them whole). With `2` each draw is followed by what it left out, in an occlusion query of its own and in front of everything drawn so far: 0 draws with samples on the screen belong in the exit report's line, which names the pipelines of others. `BBHOST_MESH_RUNS_MUTANT=1` takes the screen for a fifth narrower and lower than it is and `=3` for a hundredth, which `2` must catch; `=2` does not ask at a draw's place whether the constants it was cut by are still the same |
+| `BBHOST_RANGE_GUARDS=0`, `=2` | the local lights' programs worked out in full for every pixel, or with each light's own branch and none round several (**Lights, where they reach**, above). A change of it makes the 84 programs' modules anew, once |
 | `BBHOST_MULTI_DRAW=0` | the runs a cut mesh is drawn as in a draw call each, as on a device without `VK_EXT_multi_draw` (with `BBHOST_MESH_RUNS=1`: such a device draws the meshes whole by default) |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |

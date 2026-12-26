@@ -6,7 +6,8 @@
 // when it compiles with the lift's interface and refused (the stage keeps its
 // own module) when it does not, for the stages keyed with their program's
 // salt (host/shader_overrides.h); and the files' stable names (bundle entry,
-// GX name, stage), which a lift with other words still finds. Synthetic
+// GX name, stage), which a lift with other words still finds; and GX's local
+// lights, which go on with their branches (gcn/range_guards.h). Synthetic
 // programs only: no game shader is read. Skips (77) without DXC (host/dxc.h:
 // BBHOST_HLSL_DXC, beside the executable, or the system's).
 #include "host/translation_cache.cpp"
@@ -50,15 +51,16 @@ struct Ps {
     gcn::TranslateOptions o;
     gcn::TranslateResult ref;
 };
-Ps make_ps(const std::uint32_t (&chans)[4]) {
+Ps make_ps(const std::uint32_t (&chans)[4], const std::vector<std::uint32_t>& more = {}, std::uint32_t exported = 2u | 3u << 8 | 4u << 16 | 5u << 24) {
     std::vector<std::uint32_t> w;
     for (std::uint32_t k = 0; k < 4; ++k) {
         const std::uint32_t vdst = 2 + k, attr = 0, chan = chans[k];
         w.push_back(0xc8000000u | vdst << 18 | attr << 10 | chan << 8 | 0u);
         w.push_back(0xc8000000u | vdst << 18 | 1u << 16 | attr << 10 | chan << 8 | 1u);
     }
+    w.insert(w.end(), more.begin(), more.end());
     w.push_back(0xf800180fu);  // exp mrt0, v2..v5 done vm
-    w.push_back(2u | 3u << 8 | 4u << 16 | 5u << 24);
+    w.push_back(exported);
     w.push_back(kEndpgm);
     Ps p;
     p.prog = gcn::decode(w.data(), w.size());
@@ -72,6 +74,16 @@ Ps make_ps(const std::uint32_t (&chans)[4]) {
     p.ref = gcn::translate(p.prog, p.o);
     CHECK(p.ref.ok());
     return p;
+}
+
+// A light: v7 = its work of `n` operations on v4 and v5, times v6 = max(0, v2).
+Ps make_light(int n) {
+    const auto vop2 = [](std::uint32_t op, std::uint32_t dst, std::uint32_t src0, std::uint32_t v1) { return op << 25 | dst << 17 | v1 << 9 | src0; };
+    constexpr std::uint32_t kAdd = 3, kMul = 8, kMax = 16, kZero = 128, kV = 256;
+    std::vector<std::uint32_t> w{vop2(kMax, 6, kZero, 2), vop2(kAdd, 7, kV + 4, 5)};
+    for (int k = 1; k < n; ++k) w.push_back(k % 2 ? vop2(kMul, 7, kV + 7, 4) : vop2(kAdd, 7, kV + 7, 5));
+    w.push_back(vop2(kMul, 7, kV + 7, 6));
+    return make_ps({0, 1, 2, 3}, w, 7u | 7u << 8 | 7u << 16 | 7u << 24);
 }
 
 bool busy_flag = false;
@@ -274,6 +286,37 @@ int main() {
     hlsl_name_next("deadbee0", override_salt("deadbee0"));
     (void)lift_cached(false, p1.prog, p1.o, p1.ref);
     CHECK(g_hlsl_overrides.taken.load() == taken_before + 1);
+
+    // 5. GX's local lights, known by their bundle entries: the lift goes on with a branch round the light's work,
+    // at once and in what DXC compiles; what is remembered as the lift, and names the dump, is the lift itself.
+    hlsl_set_name_lookup(+[](const std::string& gx) -> std::string { return gx == "0011647a" ? "GXLightAcc_Test.ppo" : gx == "deadbeef" ? "Test_Shader.ppo" : std::string(); });
+    const Ps light = make_light(60), little = make_light(20);
+    const gcn::LiftResult light_lift = gcn::lift_pixel_shader(light.prog, light.o, light.ref), little_lift = gcn::lift_pixel_shader(little.prog, little.o, little.ref);
+    const auto next_of = [&](const char* gx, const Ps& p) {
+        hlsl_name_next(gx);
+        return lift_cached(false, p.prog, p.o, p.ref).spirv;
+    };
+    const std::uint64_t done_lights = g_hlsl_behind.done.load();
+    CHECK(next_of("deadbee1", light) == light_lift.spirv);  // under another program's name: as it is
+    CHECK(g_range_guards.programs.load() == 0 && g_range_guards.plain.load() == 0);
+    const std::vector<std::uint32_t> lit = next_of("0011647a", light);
+    CHECK(lit != light_lift.spirv && !lit.empty());
+    CHECK(g_range_guards.programs.load() == 1 && g_range_guards.guards.load() == 1);
+    CHECK(hlsl_lift_of(lit, behind) && behind == light_lift.spirv);
+    CHECK(gcn::hlsl_interface_diff(light_lift.spirv, lit).empty());
+    CHECK(next_of("0011647a", little) == little_lift.spirv);  // not worth a branch
+    CHECK(g_range_guards.programs.load() == 1 && g_range_guards.plain.load() == 1);
+    CHECK(wait_done(done_lights + 3));
+    const std::vector<std::uint32_t> lit_now = next_of("0011647a", light), as_it_was = next_of("deadbee1", light);
+    CHECK(lit_now != lit && lit_now != as_it_was && as_it_was != light_lift.spirv);  // two texts, two modules of DXC's
+    CHECK(hlsl_lift_of(lit_now, behind) && behind == light_lift.spirv && hlsl_arithmetic_of(lit_now) == light_lift.spirv);
+    const std::filesystem::path light_dump = dir / "hlsl-dump" / "GXLightAcc_Test.ppo@0011647a.ps.hlsl";
+    CHECK(dump_is_lift(light_dump, lift_hash_hex(light_lift.spirv)));
+    {
+        std::ifstream in(light_dump, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(text.find("[branch] if (") != std::string::npos);
+    }
 
     translation_cache_report();
     std::filesystem::remove_all(dir, ec);

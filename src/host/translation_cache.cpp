@@ -6,6 +6,8 @@
 #include "gcn/stamp.h"
 #include "gcn_source_hash.h"
 #include "gcn/hlsl.h"
+#include "gcn/masked_writes.h"
+#include "gcn/range_guards.h"
 #include "host/dxc.h"
 #include "host/options.h"
 #include "host/shader_cache_files.h"
@@ -907,7 +909,8 @@ bool dump_is_lift(const std::filesystem::path& p, const std::string& hash16) {
 std::string hlsl_dump(const std::vector<std::uint32_t>& lifted, const gcn::HlslResult& h, const std::string& stable) {
     const char* dir = hlsl_dump_dir();
     if (!dir) return {};
-    const std::string hash16 = lift_hash_hex(lifted);
+    std::vector<std::uint32_t> own;  // (a light's program goes on with its branches: with_range_guards)
+    const std::string hash16 = lift_hash_hex(hlsl_lift_of(lifted, own) ? own : lifted);
     const std::string stage = h.profile.size() >= 2 ? h.profile.substr(0, 2) : lift_stage_tag(lifted);
     std::lock_guard<std::mutex> lk(g_hlsl_dump_mu);  // the name chosen and the file written as one
     std::error_code ec;
@@ -1837,6 +1840,51 @@ void hlsl_override_set_aside(const std::vector<std::uint32_t>& lifted, const std
     override_outcome(*src, false, why);
 }
 
+// ---- GX's local lights (gcn/range_guards.h) ----
+// The light accumulation draws a tile of the screen with the program for as
+// many lights as reach into it, and that computes every one of them at every
+// pixel, in its range or not. Their lifts go on with a branch round what a
+// light has nothing to add with: what DXC compiles, and what the stage takes
+// until DXC's module is there. The pass that sees through the game's cut-down
+// exec masks goes first (gcn/masked_writes.h). An edited shader stands for the
+// lift as it was. Made at each start, a few milliseconds a program: DXC's
+// modules are kept under the words they are compiled from, so this has no
+// stamp and no entry of its own.
+//
+// BBHOST_RANGE_GUARDS=0 leaves the programs as they are; =2 makes each light's
+// own branch and none around several (a timing arm).
+int range_guards_mode() {
+    static const int v = [] {
+        const char* e = std::getenv("BBHOST_RANGE_GUARDS");
+        return e && (*e == '0' || *e == '2') ? *e - '0' : 1;
+    }();
+    return v;
+}
+struct RangeGuardCounts {
+    std::atomic<std::uint64_t> programs{0}, guards{0}, plain{0}, us{0};
+} g_range_guards;
+bool light_program(const std::string& name) {
+    const auto lookup = g_hlsl_name_lookup.load();
+    return lookup && !name.empty() && lookup(name).compare(0, 11, "GXLightAcc_") == 0;
+}
+bool with_range_guards(const std::string& name, const std::vector<std::uint32_t>& lift, std::vector<std::uint32_t>& out) {
+    if (!range_guards_mode() || !light_program(name)) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    const gcn::MaskedWrites m = gcn::drop_masked_writes(lift);
+    gcn::RangeGuardOptions o;
+    o.around = range_guards_mode() == 1;
+    gcn::RangeGuards r = gcn::range_guards(m.spirv.empty() ? lift : m.spirv, o);
+    g_range_guards.us.fetch_add(us_since(t0), std::memory_order_relaxed);
+    if (r.spirv.empty()) {  // the sun's, which reaches everywhere
+        g_range_guards.plain.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    g_range_guards.programs.fetch_add(1, std::memory_order_relaxed);
+    g_range_guards.guards.fetch_add(r.guards.size(), std::memory_order_relaxed);
+    out = std::move(r.spirv);
+    return true;
+}
+
 void hlsl_stage(gcn::LiftResult& l, const Key* lift_key, const gcn::TranslateOptions* to) {
     t_last_deferred = nullptr;
     t_hlsl_took_override = false;
@@ -1883,6 +1931,11 @@ void hlsl_stage(gcn::LiftResult& l, const Key* lift_key, const gcn::TranslateOpt
         override_note_stage();
         l.spirv = std::move(own);
         return;
+    }
+    std::vector<std::uint32_t> plain;  // the lift itself, where l.spirv goes on with a light's branches
+    if (std::vector<std::uint32_t> guarded; with_range_guards(hopt.title, l.spirv, guarded)) {
+        hlsl_remember_lift(guarded, lift_key, l.spirv);
+        plain = std::exchange(l.spirv, std::move(guarded));
     }
     const bool cache = g_tc.ready.load(std::memory_order_acquire) && g_tc.on;
     KeyHasher h;
@@ -1943,7 +1996,7 @@ void hlsl_stage(gcn::LiftResult& l, const Key* lift_key, const gcn::TranslateOpt
         return;
     }
     g_hlsl.taken.fetch_add(1, std::memory_order_relaxed);
-    hlsl_remember_lift(spirv, lift_key, l.spirv);
+    hlsl_remember_lift(spirv, lift_key, plain.empty() ? l.spirv : plain);
     l.spirv = std::move(spirv);
 }
 }  // namespace
@@ -2682,6 +2735,10 @@ void translation_cache_report() {
                  static_cast<unsigned long long>(g_hlsl_lift_of.refused_again.load()),
                  static_cast<unsigned long long>(g_hlsl_lift_of.lift_again.load()));
     }
+    if (range_guards_mode() && g_range_guards.programs.load() + g_range_guards.plain.load())
+        host_log("render: the local lights' programs: %llu lifts with %llu branches round what lies out of a light's range, %llu left as they were; %.0f ms",
+                 static_cast<unsigned long long>(g_range_guards.programs.load()), static_cast<unsigned long long>(g_range_guards.guards.load()),
+                 static_cast<unsigned long long>(g_range_guards.plain.load()), g_range_guards.us.load() / 1e3);
     for (const std::string& line : overrides_report()) host_log("%s", line.c_str());  // every edited shader and what became of it
     if (!g_tc_enabled) return;
     std::size_t entries = 0;
