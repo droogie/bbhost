@@ -74,7 +74,8 @@ constexpr const char* kVertexNames[] = {
 constexpr const char* kPixelNames[] = {
     "da1faca9", "a61e325d", "8c08444c",  // the glow's: DLAA, the blur, the addition
     "ccbf44a6", "fbe7c4b6", "bf368417",  // the scene's copy, and what the depth of field draws over it and over the mix
-    "11ffdfb5"};                          // the sun shadow's blur
+    "11ffdfb5",                           // the sun shadow's blur
+    "ed4c7668"};                          // the colour grading
 
 struct Programs {
     std::map<Words, std::set<std::string>> names;  // of a code

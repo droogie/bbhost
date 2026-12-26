@@ -2567,8 +2567,8 @@ const DevBuffer& post_tiles_buffer();                     // the two passes' dra
 // The tiles of the image behind `shadow` (its size `width` x `height`, the blur's reach `reach` texels, its passes 1 or 2)
 // sorted into that buffer, outside a pass; false: not recorded.
 bool post_tiles_sort_locked(VkImageView shadow, std::uint32_t width, std::uint32_t height, int reach, std::uint32_t passes);
-// BBHOST_POST_TILES=compare: the image pass `pass` (0, or a blur's only one, and 1; 2 a pass of the glow and 3 a pair of
-// draws, below) is drawn whole into, of `like`'s size and format (null: none could be made); `tiles`, the image the passes
+// BBHOST_POST_TILES=compare: the image pass `pass` (0, or a blur's only one, and 1; 2 a pass of the glow, 3 a pair of
+// draws and 4 the colour grading, below) is drawn whole into, of `like`'s size and format (null: none could be made); `tiles`, the image the passes
 // drew by tiles, compared with it, the differing texels counted on the GPU; and the texels the first of two leaves out
 // filled with a value no blur gives, so that nothing can read them unnoticed.
 RtImage* post_tiles_whole_locked(int pass, const RtImage& like);
@@ -2601,6 +2601,28 @@ std::string glow_regions_last_locked();         // the same for the last frame a
 // scene's copy and its alpha, or (`mix`) of the mix with the scene and its alpha.
 void merge_draws_compare_locked(RtImage& merged, RtImage& apart, bool mix);
 std::string merge_draws_compared_locked(bool mix);
+// BBHOST_GRADING_TABLE (host/grading_table.h: the colour grading's table in a format that filters faster; grading_table.cpp).
+int grading_table_mode();  // grading_table::Mode
+// What a dispatch does to it: the game's table it writes (0: none), and the small one's view, for the same program to write that
+// as well, in a second run right behind it (null: not this one).
+struct GradingCopy {
+    std::uint64_t table = 0;
+    VkImageView small = VK_NULL_HANDLE;
+};
+struct StageImages;
+// ... asked before its sets are made, outside a pass (`as_game`: its program is the game's own, and it is not captured), and
+// noted once it is recorded, with whether the second run is.
+GradingCopy grading_table_dispatch_locked(const std::vector<std::uint32_t>& words, bool as_game, const GpuDispatch& d, const gcn::TranslateResult& meta,
+                                          const StageImages& images);
+void grading_table_written_locked(const GradingCopy& c, bool twice);
+// The pass, its pixel stage's images resolved: true: the small table's view put in the place of the game's. `keep`: why the
+// game's is wanted, or null.
+bool grading_table_pass_locked(StageImages& stage, const char* keep);
+// BBHOST_GRADING_TABLE=compare: the picture a pass left with the small table compared with the same with the game's, as the
+// others are (copy_compare.cpp): the pixels that differ, and those by more than one step of 255.
+void grading_table_compare_locked(RtImage& with_small, RtImage& with_game);
+std::string grading_table_compared_locked();
+void grading_table_not_compared_locked();
 bool copy_compare_comparable(VkFormat f);  // a format whose texels a fetch converts the same way for two images
 // Stage 7 (mw_copies.cpp): the middleware's known vertex and index bytes copied once each into a buffer of their own,
 // found again by their contents (their length and two hashes), wherever they lie now - made by the command processor

@@ -21,6 +21,7 @@
 #include "host/gpu_catch_up.h"
 #include "host/gpu_internal.h"
 #include "host/gpu_markers.h"
+#include "host/grading_table.h"
 #include "host/gxvk.h"
 #include "host/gxvk_table.h"
 #include "host/import_linger.h"
@@ -12835,6 +12836,10 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
         // memory nothing here imports: counted, the fallback's own reason.
         if (walks.untraced_reads || walks.untraced_stores) g_dispatch_untraced.fetch_add(1, std::memory_order_relaxed);
     }
+    // The colour grading's table: written once more behind this, in a format that filters faster (host/grading_table.h).
+    const GradingCopy grading = grading_table_mode() != grading_table::kGame
+                                    ? grading_table_dispatch_locked(words, !salt && !capture && !g_render_min, d, pl.meta, stage_images)
+                                    : GradingCopy{};
     VkDescriptorBufferInfo ubi{};
     alloc_params_slot_locked(params, ubi);
     VkDescriptorSet set = alloc_set_locked();
@@ -12855,6 +12860,15 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
     infos.reserve(pl.meta.images.size() + pl.meta.samplers.size() + 1);
     bind_stage_images(set, pl.meta, stage_images, writes, infos, pl.name.c_str());
     vkUpdateDescriptorSets(g.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    const VkDescriptorSet grading_set = grading.small ? alloc_set_locked() : VK_NULL_HANDLE;
+    if (grading_set) {  // the same, but for the one image it stores into
+        const VkDescriptorImageInfo small{VK_NULL_HANDLE, grading.small, VK_IMAGE_LAYOUT_GENERAL};
+        for (VkWriteDescriptorSet& x : writes) {
+            x.dstSet = grading_set;
+            if (x.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) x.pImageInfo = &small;
+        }
+        vkUpdateDescriptorSets(g.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
     // An indirect dispatch's arguments, checked on the GPU just before it
     // reads them (indirect_clamp.cpp): a group count past 65,535 runs nothing.
     VkBuffer args_buffer = VK_NULL_HANDLE;
@@ -12938,6 +12952,16 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
         if (!g_render_min) rec().dispatch(d.dim[0], d.dim[1], d.dim[2]);
     }
     profile_end_locked();
+    if (grading.table) {
+        if (grading_set) {
+            static const std::string kName = pl.name + " (the small table)";
+            rec().bind_sets(VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &grading_set, set_cache_on() ? 1 : 0, &params_offset);
+            profile_begin_locked(&kName);
+            rec().dispatch(d.dim[0], d.dim[1], d.dim[2]);
+            profile_end_locked();
+        }
+        grading_table_written_locked(grading, grading_set != VK_NULL_HANDLE);
+    }
     stamp.to(kDpRecord);
     // The dispatches by how their shader ran (BBHOST_LIFT_COMPUTE): per
     // pipeline for the exit report, and in all for the second's detail line.

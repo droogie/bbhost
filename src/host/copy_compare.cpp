@@ -31,6 +31,7 @@ namespace {
 
 struct Push {
     std::uint32_t width, height, slot;
+    float within;  // 0: a texel whose bits differ counts; else one with a channel further than this from the other's
 };
 
 constexpr std::uint32_t kCompareSlots = 4096;
@@ -45,8 +46,10 @@ std::uint32_t g_next = 0;
 // coverage canary's, or a pass's drawn our way against the same as the game
 // draws it: the shadow blur's by tiles (BBHOST_POST_TILES=compare), the glow's
 // by regions (BBHOST_GLOW_REGIONS=compare), the depth of field's pairs of draws
-// as one each (BBHOST_MERGE_DRAWS=compare).
-enum : int { kCompareCopy, kCompareCanary, kCompareTiles, kCompareGlow, kCompareMerge, kCompareMix };
+// as one each (BBHOST_MERGE_DRAWS=compare), the colour grading with its small
+// table (BBHOST_GRADING_TABLE=compare: once for any difference, once for one of
+// more than a step of 255).
+enum : int { kCompareCopy, kCompareCanary, kCompareTiles, kCompareGlow, kCompareMerge, kCompareMix, kCompareGrading, kCompareGradingFar };
 struct Pending {
     std::uint32_t slot;
     std::uint64_t serial;  // g.flushes of the recording the compare is in
@@ -70,6 +73,18 @@ PartTally g_tiles{{}, "the sun shadow's blur by tiles", "the same drawn whole"};
 PartTally g_glow{{}, "a pass of the glow by regions", "the same drawn whole"};
 PartTally g_merge{{}, "the depth of field's picture by one draw", "the same by the game's two"};
 PartTally g_mix{{}, "the depth of field's mix with the scene by one draw", "the same by the game's two"};
+PartTally g_grading{{}, "the colour grading with its small table", "the same with the game's"};
+PartTally g_grading_far{{}, "the colour grading with its small table (by more than a step of 255)", "the same with the game's"};
+PartTally& part_of(int kind) {
+    switch (kind) {
+        case kCompareTiles: return g_tiles;
+        case kCompareGlow: return g_glow;
+        case kCompareMerge: return g_merge;
+        case kCompareMix: return g_mix;
+        case kCompareGrading: return g_grading;
+        default: return g_grading_far;
+    }
+}
 // The canaries: checks counted, draws that left texels, the texels left; the canary images by format and size.
 std::uint64_t g_canary_checks = 0, g_canary_bad = 0, g_canary_left = 0, g_canary_skipped = 0;
 std::map<std::string, std::uint64_t> g_canary_by_who;
@@ -154,7 +169,7 @@ void harvest_locked() {
             continue;
         }
         if (p.kind >= kCompareTiles) {
-            PartTally& t = p.kind == kCompareTiles ? g_tiles : p.kind == kCompareGlow ? g_glow : p.kind == kCompareMerge ? g_merge : g_mix;
+            PartTally& t = part_of(p.kind);
             ++t.compares;
             if (n) {
                 ++t.differing;
@@ -249,7 +264,7 @@ bool record_compare_locked(RtImage& a, RtImage& b, const char* why, int kind) {
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    const Push push{a.width, a.height, slot};
+    const Push push{a.width, a.height, slot, kind == kCompareGradingFar ? 1.5f / 255.0f : 0.0f};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_layout, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
@@ -349,6 +364,10 @@ void glow_regions_compare_locked(RtImage& regions, RtImage& whole) {
 void merge_draws_compare_locked(RtImage& merged, RtImage& apart, bool mix) {
     if (!record_compare_locked(merged, apart, "depth of field", mix ? kCompareMix : kCompareMerge)) ++(mix ? g_mix : g_merge).skipped;
 }
+void grading_table_compare_locked(RtImage& with_small, RtImage& with_game) {
+    if (!record_compare_locked(with_small, with_game, "colour grading", kCompareGrading)) ++g_grading.skipped;
+    if (!record_compare_locked(with_small, with_game, "colour grading", kCompareGradingFar)) ++g_grading_far.skipped;
+}
 
 namespace {
 std::string compared_locked(const PartTally& t, int kind, const char* unit) {
@@ -364,6 +383,11 @@ std::string compared_locked(const PartTally& t, int kind, const char* unit) {
 }  // namespace
 std::string post_tiles_compared_locked() { return compared_locked(g_tiles, kCompareTiles, "blurs"); }
 std::string glow_regions_compared_locked() { return compared_locked(g_glow, kCompareGlow, "passes"); }
+std::string grading_table_compared_locked() {
+    const std::string any = compared_locked(g_grading, kCompareGrading, "pictures");
+    return any + "; by more than a step of 255: " + std::to_string(g_grading_far.differing) + " of " + std::to_string(g_grading_far.compares) + " (" +
+           std::to_string(g_grading_far.texels) + " texels)";
+}
 std::string merge_draws_compared_locked(bool mix) { return compared_locked(mix ? g_mix : g_merge, mix ? kCompareMix : kCompareMerge, "pictures"); }
 
 void copy_canary_check_locked(RtImage& t, const char* who) {

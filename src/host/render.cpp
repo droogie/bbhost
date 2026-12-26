@@ -24,6 +24,7 @@
 #include "host/copy_pass.h"
 #include "host/full_write.h"
 #include "host/gpu_internal.h"
+#include "host/grading_table.h"
 #include "host/options.h"
 #include "host/render_hooks.h"
 #include "host/scene_look.h"
@@ -507,7 +508,8 @@ struct GfxPipeline {
     // the variants of the one whose stages draw for both - the one behind the scene's copy, and the mix - have a pipeline for
     // the pair in `tiles_pipeline`, made with `merge_input` (there once it is asked for), and the first of them the binding
     // the copy's image goes to in `merge_binding` (there before the pipeline).
-    bool shadow_blur = false;
+    // `grading`: the colour grading's pass with BBHOST_GRADING_TABLE on (host/grading_table.h), in order too.
+    bool shadow_blur = false, grading = false;
     std::uint8_t glow = 0, merge = 0;
     bool tiles_asked = false;
     GfxPipeline* tiles_bound = nullptr;
@@ -8237,6 +8239,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     pl.point_copy = copy_pass::is(vs_name, ps_words);
     pl.glow = glow_regions_mode() != glow_regions::kWhole ? glow_pass_of(pl.name, pl.point_copy) : 0;
     pl.merge = merge_draw_asked(pl.name);
+    pl.grading = grading_table_mode() != grading_table::kGame && pl.name == grading_table::kPass;
     pl.lean = cb_no_fallback;
     pl.hlsl_salted = false;  // set by each lifted stage keyed with its edited shaders' salt
     const PipelineBuildScope build_scope(pl, create ? "built" : "laid out");
@@ -25457,6 +25460,10 @@ static void glow_compare(const GpuDraw& d);
 static thread_local std::uint64_t t_merge_copied = 0, t_merge_drawn = 0;
 static void merge_compare_first(const GpuDraw& d);
 static void merge_compare(const GpuDraw& d);
+// BBHOST_GRADING_TABLE=compare: the picture the last draw_impl graded with the small table (0: none); it is then graded with
+// the game's as well, and compared (below).
+static thread_local std::uint64_t t_grading_drawn = 0;
+static void grading_compare(const GpuDraw& d);
 
 // One tessellated draw: its preparation and its draw.
 static bool tess_draw_one(const GpuDraw& d, TessDraw& t) {
@@ -25612,6 +25619,7 @@ bool host_gpu_draw(const GpuDraw& d) {
             if (t_glow_drawn) glow_compare(d);
             if (t_merge_copied) merge_compare_first(d);
             if (t_merge_drawn) merge_compare(d);
+            if (t_grading_drawn) grading_compare(d);
             return ok;
         }
     }
@@ -26008,7 +26016,7 @@ bool run_diagnostics_on() {
     }();
     return on || g_draw_census == 3 || g_keep_verts || g_keep_input || g_order_target || vb_race_on() || gxvk::census() || unread_maps_comparing() ||
            post_tiles_mode() == post_tiles::kCompare || glow_regions_mode() == glow_regions::kCompare ||
-           merge_draws_mode() == merge_draws::kCompare;
+           merge_draws_mode() == merge_draws::kCompare || grading_table_mode() == grading_table::kCompare;
 }
 
 // BBHOST_RUN_COMMIT=compare: a draw call into the digest, and a params block
@@ -26583,19 +26591,6 @@ bool scene_3d_target(const DrawState& s) {
     return false;
 }
 
-// The colour grading's table: each frame the game copies the area's grading
-// texture its draw parameters pick (map/mXX/mXX_cgrading.tpf's 16x256 RGBA8
-// CGrading ones, a 16x16x16 table each) - or blends two - into one 16x16x16
-// R32G32B32A32_FLOAT 3D texture (LutCopy2DTo3DCs / LutBlend2DTo3DCs, which load
-// them with no sampler), made once in the post-effect setup (0x25d38f8), and
-// the grading pass (ScreenSpaceQuadShader + ColorGrading.ppo, 0b0acf50+ed4c7668)
-// samples it. Known by its T#: 3D, 16x16x16, 32_32_32_32 float - nothing else
-// the game draws has that shape.
-bool grading_table(const std::uint32_t* t) {
-    return (t[3] >> 28) == 10 && (t[2] & 0x3fff) == 15 && ((t[2] >> 14) & 0x3fff) == 15 && (t[4] & 0x1fff) == 15 &&
-           ((t[1] >> 20) & 0x3f) == 14 && ((t[1] >> 26) & 0xf) == 7;
-}
-
 // A plugin's look's samplers (host/scene_look.h), the pixel stage's (the
 // vertex stage's drive its animation, and stay smooth):
 //   - the 3D's textures nearest (scene_look_nearest): a camera draw's
@@ -26606,7 +26601,7 @@ bool grading_table(const std::uint32_t* t) {
 //     sampler's filter, as do the area's baked lighting and shadows (the
 //     gi_env textures, engine/texture_origin.h); a target of the draw's own
 //     size, read texel for texel, is the same either way;
-//   - the colour grading's table (grading_table) nearest in its pass
+//   - the colour grading's table (host/grading_table.h) nearest in its pass
 //     (scene_look_grading_nearest: the Bloodborne PS1's 8-bit colour); without it
 //     smooth, as the game samples it;
 //   - with the 3D at the plugin's own size (scene_look_scale), YEBIS's copy
@@ -26650,7 +26645,7 @@ bool look_samplers(const DrawState& s, const GfxPipeline& pl, StageImages& si) {
             const std::size_t i = static_cast<std::size_t>(__builtin_ctz(b));
             if (i >= si.images.size() || !si.images[i].resolved) continue;
             const StageImages::Image& im = si.images[i];
-            if (grading && grading_table(im.w)) table = true;
+            if (grading && grading_table::is_table(im.w)) table = true;
             if (copy && image_base(im) == g_upscale.scene) nearest = true;
             if (camera) {
                 const std::uint32_t dfmt = (im.w[1] >> 20) & 0x3f;
@@ -28549,6 +28544,31 @@ static void merge_compare(const GpuDraw& d) {
     }
 }
 
+// BBHOST_GRADING_TABLE=compare: the picture just graded with the small table into t_grading_drawn graded again with the
+// game's, into an image of its own, and the two compared.
+static thread_local RtImage* t_grading_whole = nullptr;
+static void grading_compare(const GpuDraw& d) {
+    const std::uint64_t at = std::exchange(t_grading_drawn, 0);
+    if (!t_elide_drawn) return;  // it was not drawn
+    RtImage *drawn = nullptr, *whole = nullptr;
+    {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        drawn = find_render_target(at);
+        if (drawn) whole = post_tiles_whole_locked(4, *drawn);
+        if (!whole) grading_table_not_compared_locked();
+    }
+    if (!whole) return;
+    t_grading_whole = whole;
+    const bool ok = draw_impl(d);
+    t_grading_whole = nullptr;
+    std::lock_guard<GpuMutex> lock(g.mu);
+    if (ok) {
+        grading_table_compare_locked(*drawn, *whole);
+    } else {
+        grading_table_not_compared_locked();
+    }
+}
+
 // How the depth of field's pictures were drawn, in the run so far; empty with the switch off or none drawn.
 std::string host_gpu_merge_draws_report() {
     if (merge_draws_mode() == merge_draws::kApart) return std::string();
@@ -29632,8 +29652,9 @@ static bool draw_impl(const GpuDraw& d) {
         }
         return false;
     }
-    // Its passes one behind the other (shadow_blur_pass_locked, glow_pass_locked), or the draws of a pair (merge_second_locked).
-    if ((pl.shadow_blur || pl.glow || pl.merge) && run_part_stop(kRunStopOrder)) return false;
+    // Its passes one behind the other (shadow_blur_pass_locked, glow_pass_locked), the draws of a pair (merge_second_locked), or
+    // the colour grading behind its table's copy.
+    if ((pl.shadow_blur || pl.glow || pl.merge || pl.grading) && run_part_stop(kRunStopOrder)) return false;
     // A pipeline that reads memory through the page table could read a
     // copy-back's destination before its copy is in place (copy versions).
     if ((run && run->list) && (!stage_walks(pl.vs).empty() || !stage_walks(pl.ps).empty() || !stage_walks(pl.tess_ls).empty())) {
@@ -29818,6 +29839,7 @@ static bool draw_impl(const GpuDraw& d) {
             for_both = merge_second_locked(*pair, s, d, pl, vi, stage_images, gx_stage);
         }
     }
+    if (pl.grading && t_grading_whole) s.color[0] = t_grading_whole;  // compare: with the game's table, into an image of its own
     // BBHOST_CAPTURE_DRAW (draw_capture.h): run everything recorded so far
     // before this draw's sets exist, so memory and images hold its inputs.
     const GfxPipeline* const capture_lean = lean_of(pl);
@@ -29844,6 +29866,15 @@ static bool draw_impl(const GpuDraw& d) {
         pair->why = "captured";
     }
     if (for_both && !mix) pair->put_scene(stage_images[1]);
+    // The colour grading's table in the format that filters faster, where the dispatch before it wrote that one too.
+    if (pl.grading && !t_grading_whole) {
+        const char* const keep = capture                                     ? "captured"
+                                 : merge_edited(pl)                          ? "its shaders edited"
+                                 : pl.np_pass != nativeplus::Pass::None      ? "Native+ draws it its own way"
+                                                                             : nullptr;
+        if (grading_table_pass_locked(stage_images[1], keep) && grading_table_mode() == grading_table::kCompare && s.color[0])
+            t_grading_drawn = s.color[0]->base;
+    }
     std::vector<std::uint32_t> capture_tiles;  // the sun shadow's blur by tiles: the list the draw takes them from
     if (capture && tiles_pass >= 0) {
         capture_tiles = post_tiles_read_locked(tiles_pass);  // (settles too)
