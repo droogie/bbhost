@@ -22651,17 +22651,20 @@ bool lazy_clears() {
     }();
     return on;
 }
+bool clear_parts_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_GX_CLEAR_PARTS");
+        return lazy_clears() && !(e && e[0] == '0');
+    }();
+    return on;
+}
 // A clear token's clear of a part of a depth target's first layer (GpuClearView::rect), owed as one of all of it is and
 // joined with the parts owed before it that are cleared to the same: the clear is of all of the image once they are
 // (host/clear_parts.h: the shadow atlas' four quadrants, which its first pass then takes as its load op). False where
 // nothing is to be owed (BBHOST_GX_CLEAR_PARTS=0, or no lazy clears): the caller makes it now.
 std::uint64_t g_vc_parts = 0, g_vc_parts_joined = 0;  // parts owed, and times they came to be all of an image; under g.mu
 bool clear_part_owed_locked(RtImage& r, const DepthClearPlanes& p, const std::uint16_t at[4]) {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_GX_CLEAR_PARTS");
-        return lazy_clears() && !(e && e[0] == '0');
-    }();
-    if (!on) return false;
+    if (!clear_parts_on()) return false;
     VkImageAspectFlags aspects = p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0;
     if (p.stencil && r.format != VK_FORMAT_D32_SFLOAT && r.format != VK_FORMAT_D16_UNORM) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
     // What of it lies in the image, as clear_depth_rect_locked takes it.
@@ -22833,6 +22836,7 @@ bool clear_by_address_locked(const GpuClearView& c, std::uint32_t first, std::ui
 // it until its next use (lazy clears), or made now.
 bool clear_view_run_locked(const GpuClearView& c, RtImage* r, std::uint32_t first, std::uint32_t count) {
     const int kind = clear_view_kind(c);
+    const bool part = c.depth && c.rect[2] && c.rect[3];  // of the view (GpuClearView::rect)
     {
         const std::size_t bpp = r->depth ? (r->format == VK_FORMAT_D16_UNORM ? 2 : 4) : rt_bytes_per_pixel(*r);
         const std::uint64_t texels = part ? static_cast<std::uint64_t>(c.rect[2]) * c.rect[3]
@@ -36552,9 +36556,10 @@ const char* host_gpu_capture_ext() {
 namespace {
 // Clears kept with a resource that has no image yet (host/kept_clears.h), on
 // the real device: random clears of a view nothing has drawn into - whole, of
-// some layers, of one plane, of a rectangle, a few or more than are kept -
-// each painted on a picture here as well; then the first use, by a draw, a
-// texture or a copy. The image it makes must hold the picture wherever a clear
+// some layers, of one plane, of a rectangle, of the four quarters one after
+// another (one clear of them all: host/clear_parts.h), a few or more than are
+// kept - each painted on a picture here as well; then the first use, by a draw,
+// a texture or a copy. The image it makes must hold the picture wherever a clear
 // reached. And it must differ from the same clears painted wrong (Wrong),
 // which says that the comparison would see such a fault.
 void kept_clears_selftest_locked() {
@@ -36686,6 +36691,7 @@ void kept_clears_selftest_locked() {
     };
     Picture want, wrong, image;
     std::uint64_t held = 0, bad = 0, clears_run = 0, lost = 0, told[kWrongs] = {}, uses[3] = {}, at_once = 0, owed = 0, unused = 0;
+    const std::uint64_t joined_before = g_vc_parts_joined;
     int logs = 0;
     drop();
     for (std::uint32_t round = 0; round < kRounds; ++round) {
@@ -36711,6 +36717,21 @@ void kept_clears_selftest_locked() {
                 c.tile_stencil_off = lot(2) != 0;
             }
             clear_view_locked(c, true, nullptr);
+        }
+        if (depth && !many && lot(4) == 0) {
+            GpuClearView c = view_token(depth, stencil, 0, 0, gen);
+            c.flags = 1 + 2 * lot(2);
+            c.depth_value = static_cast<float>(lot(1025)) / 1024.0f;
+            c.stencil = lot(256);
+            const std::uint32_t from = lot(4), step = 1 + 2 * lot(2);  // (any of them first, either way round)
+            for (std::uint32_t k = 0; k < 4; ++k) {
+                const std::uint32_t q = (from + k * step) & 3;
+                c.rect[0] = static_cast<std::uint16_t>((q & 1) * kSide / 2);
+                c.rect[1] = static_cast<std::uint16_t>((q >> 1) * kSide / 2);
+                c.rect[2] = c.rect[3] = kSide / 2;
+                clears.push_back(c);
+                clear_view_locked(c, true, nullptr);
+            }
         }
         clears_run += clears.size();
         at_once += find_render_target(kBase) != nullptr;
@@ -36764,6 +36785,9 @@ void kept_clears_selftest_locked() {
         drop();
     }
     const bool sees = std::all_of(told + 1, told + kWrongs, [](std::uint64_t n) { return n >= 10; });
+    const std::uint64_t joined = g_vc_parts_joined - joined_before;
+    host_log("kept clears test: four quarters of a depth target %llu times one clear of it%s", static_cast<unsigned long long>(joined),
+             joined >= 10 || !clear_parts_on() ? "" : " - FAIL");
     host_log("kept clears test: %u rounds, %llu clears, first used by a draw %llu times (the clear still owed at %llu), a texture %llu, a copy %llu, "
              "%llu with an image before (more clears than are kept), %llu with nothing to clear: %llu texels as painted, %llu not, %llu images "
              "missing; painted wrong it is told apart in %llu rounds (the other order), %llu (wider rectangles), %llu (both planes), %llu (every "
