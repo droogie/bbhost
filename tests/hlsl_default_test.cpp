@@ -7,9 +7,10 @@
 // own module) when it does not, for the stages keyed with their program's
 // salt (host/shader_overrides.h); and the files' stable names (bundle entry,
 // GX name, stage), which a lift with other words still finds; and GX's local
-// lights, which go on with their branches (gcn/range_guards.h). Synthetic
-// programs only: no game shader is read. Skips (77) without DXC (host/dxc.h:
-// BBHOST_HLSL_DXC, beside the executable, or the system's).
+// lights, which go on with their branches (gcn/range_guards.h); and a refusal
+// an older version left in the cache for a rule that has changed since.
+// Synthetic programs only: no game shader is read. Skips (77) without DXC
+// (host/dxc.h: BBHOST_HLSL_DXC, beside the executable, or the system's).
 #include "host/translation_cache.cpp"
 
 #include "gcn/isa.h"
@@ -317,6 +318,47 @@ int main() {
         const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         CHECK(text.find("[branch] if (") != std::string::npos);
     }
+
+    // 6. A cache an older version wrote: its refusal by the rule that has changed is compiled again, behind the game
+    // and once; any other refusal stands.
+    const Ps old = make_ps({2, 0, 3, 1});
+    const std::vector<std::uint32_t> old_lift = gcn::lift_pixel_shader(old.prog, old.o, old.ref).spirv;
+    const std::uint64_t done_old = g_hlsl_behind.done.load(), deferred_old = g_hlsl_behind.deferred.load();
+    std::vector<Key> met;
+    {
+        std::lock_guard<std::mutex> lk(g_hlsl_behind.mu);
+        for (const auto& [k, state] : g_hlsl_behind.seen) met.push_back(k);
+    }
+    CHECK(next_of("deadbee2", old) == old_lift);
+    CHECK(wait_done(done_old + 1));
+    const std::vector<std::uint32_t> module = next_of("deadbee2", old);
+    CHECK(module != old_lift);
+    Key key{};
+    {
+        std::lock_guard<std::mutex> lk(g_hlsl_behind.mu);
+        for (const auto& [k, state] : g_hlsl_behind.seen) {
+            if (std::find(met.begin(), met.end(), k) == met.end()) key = k;
+        }
+    }
+    const auto refused_for = [&](const std::string& why) {  // the entry as that version left it, at a later start
+        forget(key);
+        Writer w;
+        w.u8(0);
+        w.words({});
+        w.str(why);
+        store(key, w, kKindPrinter);
+        std::lock_guard<std::mutex> lk(g_hlsl_behind.mu);
+        g_hlsl_behind.seen.erase(key);
+    };
+    refused_for("another interface: specialization constant 112 added");
+    for (int i = 0; i < 2; ++i) CHECK(next_of("deadbee2", old) == old_lift);
+    CHECK(g_hlsl_behind.deferred.load() == deferred_old + 1);
+    refused_for(kHlslOldRefusal);
+    CHECK(next_of("deadbee2", old) == old_lift);  // this start still draws with the lift
+    CHECK(g_hlsl_behind.deferred.load() == deferred_old + 2);
+    CHECK(wait_done(done_old + 2));
+    CHECK(next_of("deadbee2", old) == module);
+    CHECK(g_tc.bad.load() == 0);
 
     translation_cache_report();
     std::filesystem::remove_all(dir, ec);

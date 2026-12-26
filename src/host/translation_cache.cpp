@@ -655,6 +655,16 @@ bool lookup(const Key& key, Parse&& parse) {
     return false;
 }
 
+// The entry under `key` no longer holds: made again by the caller, and left
+// out of the next write.
+void forget(const Key& key) {
+    std::lock_guard<std::mutex> lk(g_tc.mu);
+    const auto it = g_tc.slots.find(key);
+    if (it == g_tc.slots.end()) return;
+    it->second.bad = true;
+    g_tc.dirty = g_tc.rewrite = true;
+}
+
 thread_local bool t_bounded = false;  // translation_cache_bounded
 
 void store(const Key& key, const Writer& w, Kind kind = kKindTranslator) {
@@ -983,6 +993,10 @@ std::vector<std::uint32_t> hlsl_compile(const std::vector<std::uint32_t>& lifted
     }
     return spirv;
 }
+// Why versions up to v0.3.0 turned DXC's module of a constant colour down:
+// gcn::hlsl_interface_diff takes such a module now, so a cache's entry that
+// says this is compiled again, once.
+constexpr const char* kHlslOldRefusal = "another interface: specialization constant ids differ";
 void hlsl_keep(const std::string& why) {
     g_hlsl.kept.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(g_hlsl.mu);
@@ -1963,6 +1977,10 @@ void hlsl_stage(gcn::LiftResult& l, const Key* lift_key, const gcn::TranslateOpt
             if (ok == spirv.empty()) return false;
             return r.ok && r.p == r.end;
         });
+        if (found && spirv.empty() && why == kHlslOldRefusal) {
+            forget(key);
+            found = false;
+        }
     }
     if (found) {
         g_hlsl.cached.fetch_add(1, std::memory_order_relaxed);
