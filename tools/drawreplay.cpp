@@ -1545,12 +1545,21 @@ public:
             }
             if (qpool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 1);
             vkCmdEndRendering(cmd);
+            // The targets are read once the draw has written them. Without this an AMD GPU copied them while pixels were still being shaded: blocks
+            // of 8x4 with garbage, the more of them the longer the shader ran. (NVIDIA's driver waits there by itself.)
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
             for (Plane& p : planes) {
                 VkBufferImageCopy r{};
                 r.imageSubresource = {p.out.aspect, 0, 0, 1};
                 r.imageExtent = {p.out.width, p.out.height, 1};
                 vkCmdCopyImageToBuffer(cmd, p.image, VK_IMAGE_LAYOUT_GENERAL, p.staging.buffer, 1, &r);
             }
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         });
 
         RunResult result;
