@@ -507,7 +507,8 @@ struct GfxPipeline {
     // `merge`: with BBHOST_MERGE_DRAWS on, a draw of a pair that may be made one (merge_draw_named; 0: none), in order too;
     // the variants of the one whose stages draw for both - the one behind the scene's copy, and the mix - have a pipeline for
     // the pair in `tiles_pipeline`, made with `merge_input` (there once it is asked for), and the first of them the binding
-    // the copy's image goes to in `merge_binding` (there before the pipeline).
+    // the copy's image goes to in `merge_binding` (there before the pipeline); and all of it once more for a scene the copy
+    // brings to the picture's size through a filter (merge_draws::Filtered), with the binding its sampler goes to.
     // `grading`: the colour grading's pass with BBHOST_GRADING_TABLE on (host/grading_table.h), in order too.
     bool shadow_blur = false, grading = false;
     std::uint8_t glow = 0, merge = 0;
@@ -516,6 +517,9 @@ struct GfxPipeline {
     VkPipeline tiles_pipeline = VK_NULL_HANDLE, alpha_pipeline = VK_NULL_HANDLE;
     std::unique_ptr<MergeInput> merge_input;
     std::uint32_t merge_binding = 0;
+    bool filtered_asked = false;
+    VkPipeline filtered_pipeline = VK_NULL_HANDLE;
+    std::uint32_t filtered_binding = 0, filtered_sampler = 0;
     // A tessellated draw's control stage (made for the hull's constant factors,
     // or the game's hull lifted). The domain shader stays in `vs` - it binds
     // what a vertex stage binds, so every descriptor, prefetch and user-data
@@ -738,6 +742,9 @@ inline VkPipeline generic_of(const GfxPipeline& pl) {
 }
 inline VkPipeline tiles_pipeline_of(const GfxPipeline& pl) {
     return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.tiles_pipeline)).load(std::memory_order_acquire);
+}
+inline VkPipeline filtered_pipeline_of(const GfxPipeline& pl) {
+    return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.filtered_pipeline)).load(std::memory_order_acquire);
 }
 inline bool relink_pending_of(GfxPipeline& pl) { return std::atomic_ref<bool>(pl.relink_pending).load(std::memory_order_acquire); }
 std::map<std::uint64_t, std::vector<std::uint32_t>> g_program_cache;  // code va -> words (validated by hash on use)
@@ -9683,6 +9690,7 @@ struct PrecompileJob {
     std::shared_ptr<const void> shadow_parts;
     // Type 12: the shadow blur's variant whose pipeline for the tiles is wanted (make_tiles_pipeline).
     GfxPipeline* tiles = nullptr;
+    bool filtered = false;  // ... a pair's, for a scene brought to the picture's size (GfxPipeline::filtered_pipeline)
     // The load it was queued for (precompile_job_load): a loading screen's
     // number while one is up - the shaders that load made go ahead of the
     // older jobs, and so do their twins, and the loading screen's wait
@@ -9792,7 +9800,7 @@ void relink_pipeline(Precompiler& w, const PrecompileJob& job);
 void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& recipe);
 void shadow_recipe(const PrecompileJob& job);  // the hull prebuild's recipe shadow (job type 10)
 void hull_prebuild_job(Precompiler& w, const PrecompileJob& job);  // the hull prebuild (job type 11)
-void make_tiles_pipeline(GfxPipeline& v);                          // the shadow blur's for its tiles, and the like (job type 12)
+void make_tiles_pipeline(GfxPipeline& v, bool filtered = false);   // the shadow blur's for its tiles, and the like (job type 12)
 // A plugin's look made ahead (look_prewarm): its generation, and its twins
 // built, failed and skipped (a newer look's took over), with their worker time.
 std::atomic<std::uint32_t> g_look_gen{0};
@@ -9944,7 +9952,7 @@ Precompiler& precompiler() {
                     } else if (job.type == 11) {
                         hull_prebuild_job(*w, job);
                     } else if (job.type == 12) {
-                        make_tiles_pipeline(*job.tiles);
+                        make_tiles_pipeline(*job.tiles, job.filtered);
                     } else if (job.type == 9) {
                         const ComputeRecipe& c = *job.compute;
                         (precompile_compute_recorded(c.name, c.words, c.rsrc1, c.rsrc2, c.threads, c.dims, c.modes) ? g_pmanifest.compute_built
@@ -13499,7 +13507,9 @@ std::uint32_t input_locations(const std::vector<std::uint32_t>& spirv) {
     }
     return mask;
 }
-const char* tiles_suffix(const GfxPipeline& v) { return v.merge ? " (both draws)" : v.glow ? " (regions)" : " (tiles)"; }
+const char* tiles_suffix(const GfxPipeline& v, bool filtered) {
+    return filtered ? " (both draws, the scene filtered)" : v.merge ? " (both draws)" : v.glow ? " (regions)" : " (tiles)";
+}
 // How a pass of the glow is laid over its target: a blur by its alpha, the addition by its alpha over all of what is there.
 VkPipelineColorBlendAttachmentState glow_blend(std::uint8_t pass) {
     VkPipelineColorBlendAttachmentState b{};
@@ -13524,8 +13534,8 @@ VkPipelineColorBlendAttachmentState glow_blend(std::uint8_t pass) {
 // Or a pair of draws made one (host/merge_draws.h): the second draw's own vertex stage and triangle, all four channels
 // written, and its pixel shader with the copy's colour beside its alpha (merge_second_locked asks the draws for the rest);
 // or the first's, its pixel shader with the second's alpha beside its colour, in a layout with the second's set behind its
-// own (kMergeMix).
-void make_tiles_pipeline(GfxPipeline& v) {
+// own (kMergeMix). `filtered`: the first kind, for a scene the copy brings to the picture's size through a filter.
+void make_tiles_pipeline(GfxPipeline& v, bool filtered) {
     const PipelineBuildScope build_scope(v, v.merge ? "for a pair of draws" : v.glow ? "for the glow's regions" : "for the shadow blur's tiles");
     const auto t0 = std::chrono::steady_clock::now();
     VkPipeline made = VK_NULL_HANDLE, alpha = VK_NULL_HANDLE;
@@ -13545,7 +13555,10 @@ void make_tiles_pipeline(GfxPipeline& v) {
             fits = fits && v.merge_input->layout && merge_draws::with_alpha(words, from, gcn::kWideTargetSpecId, &why, aside);
         } else {
             std::uint32_t set = 0;
-            fits = fits && merge_draws::with_copy(words, set, v.merge_binding, &why, aside) && set == 1;
+            merge_draws::Filtered with{gcn::kWideTargetSpecId, 1};
+            fits = fits && merge_draws::with_copy(words, set, filtered ? v.filtered_binding : v.merge_binding, &why, aside, filtered ? &with : nullptr) &&
+                   set == 1 && with.set == 1;
+            if (filtered) v.filtered_sampler = with.binding;  // (the other one may be made at the same time)
         }
         fits = fits && make_module(words, merged);
     } else {
@@ -13659,12 +13672,13 @@ void make_tiles_pipeline(GfxPipeline& v) {
         v.alpha_pipeline = alpha;  // (published with the one below)
     }
     if (made) {
-        vk_debug_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(made), (v.name + tiles_suffix(v)).c_str());
+        vk_debug_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(made), (v.name + tiles_suffix(v, filtered)).c_str());
         g.gfx_pipelines.fetch_add(1);
-        std::atomic_ref<VkPipeline>(v.tiles_pipeline).store(made, std::memory_order_release);
+        std::atomic_ref<VkPipeline>(filtered ? v.filtered_pipeline : v.tiles_pipeline).store(made, std::memory_order_release);
     }
     host_log("render: pipeline %s%s for the %s: %s%s%s in %.1f ms on %s", v.name.c_str(), v.lean ? "" : " (fallback)",
              v.merge == kMergeMix ? "mix with the scene and its alpha in one draw"
+             : filtered           ? "scene's copy through a filter and itself in one draw"
              : v.merge            ? "scene's copy and itself in one draw"
              : v.glow             ? "glow's regions"
                                   : "shadow blur's tiles",
@@ -27717,18 +27731,18 @@ int shadow_blur_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipel
 
 // The blur's variant as it was bound, for its next draws, and its pipeline for
 // the tiles asked of a worker (a pass of the glow's, for the regions: glow_bound).
-void note_tiles_bound(GfxPipeline& pl, GfxPipeline& bound) {
+void note_tiles_bound(GfxPipeline& pl, GfxPipeline& bound, bool filtered = false) {
     pl.tiles_bound = &bound;
-    if (bound.tiles_asked) return;
-    bound.tiles_asked = true;
+    if (std::exchange(filtered ? bound.filtered_asked : bound.tiles_asked, true)) return;
     if (!g_async_pipelines) {
-        make_tiles_pipeline(bound);
+        make_tiles_pipeline(bound, filtered);
         return;
     }
     PrecompileJob job;
     job.type = 12;
-    job.name = bound.name + tiles_suffix(bound);
+    job.name = bound.name + tiles_suffix(bound, filtered);
     job.tiles = &bound;
+    job.filtered = filtered;
     Precompiler& w = precompiler();
     {
         std::lock_guard<std::mutex> lk(w.mu);
@@ -28073,15 +28087,18 @@ struct MergedDraws {
     const char* why = nullptr;
     std::string detail;
     // The scene's copy: the view it read the scene through, and the image of the second's pixel stage that goes in the place of.
+    // `filtered`: that brings a smaller scene to the picture's size, so its sampler goes in the place of that image's.
     VkImageView scene = VK_NULL_HANDLE;
-    std::size_t image_at = 0;
+    VkSampler sampler = VK_NULL_HANDLE;
+    bool filtered = false;
+    std::size_t image_at = 0, sampler_at = 0;
     // The mix: its pipeline, the variant it was bound with and its call, which the second's place takes; and the second's four
     // numbers (kMergeAlpha).
     GfxPipeline *first = nullptr, *bound = nullptr;
     DrawCall call;
     float number[4] = {};
     std::uint64_t hooked = 0;  // the last flip a plugin's draw hook was seen, and one
-    std::uint64_t pairs = 0, alone = 0, as_one = 0, not_compared = 0;
+    std::uint64_t pairs = 0, alone = 0, as_one = 0, as_one_filtered = 0, not_compared = 0;
     std::map<std::string, std::uint64_t> apart;  // by why
 
     bool drawn_apart(const char* reason, const std::string& about = {}) {
@@ -28096,7 +28113,14 @@ struct MergedDraws {
         if (draw_hooks::on() || (d.gx_objects && d.gx_objects->edited)) hooked = flip + 1;
         return hooked && flip + 1 - hooked < 8;  // (draws recorded before a hook went are still to come)
     }
+    VkPipeline pipeline_of(const GfxPipeline& v) const { return filtered ? filtered_pipeline_of(v) : tiles_pipeline_of(v); }
+    // Whether variant `v`, bound now, has the pipeline for both, and as the one before it had, what put_scene goes by.
+    bool made_like(const GfxPipeline& v, const GfxPipeline& before) const {
+        return pipeline_of(v) && (filtered ? v.filtered_binding == before.filtered_binding && v.filtered_sampler == before.filtered_sampler
+                                           : v.merge_binding == before.merge_binding);
+    }
     void put_scene(StageImages& pixel) const {
+        if (filtered) pixel.samplers[sampler_at] = sampler;
         StageImages::Image& im = pixel.images[image_at];
         im.view = scene;
         im.slot = 0;
@@ -28179,13 +28203,27 @@ const char* prim_of(const DrawState& s, full_write::Input& in) {
     return s.rect || s.gs || s.tess_hw || in.prim == full_write::kPrimOther ? "its primitive" : nullptr;
 }
 
+// Whether the device's linear filter takes a coordinate to 1/256 of a texel, as GPUs' do (full_write::filter_steady goes by
+// it): a software device weighs by the coordinate itself.
+bool filter_in_steps() {
+    static const bool so = [] {
+        VkPhysicalDeviceProperties p{};
+        vkGetPhysicalDeviceProperties(g.phys, &p);
+        return p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && p.limits.subTexelPrecisionBits == 8;
+    }();
+    return so;
+}
+
 // What keeps the scene's copy (0b0acf50+ccbf44a6: max(0, a sample of its image) in every channel, at the texture coordinates
 // v8 and v9 of the quad in v4..v7) from being drawn by the draw behind it, or null: anything but every pixel of one
 // RGBA16F target written with the texel at its own place, through a nearest filter, of an image that holds no value the
-// target does not. `scene`: that image's view.
-const char* merge_copy_refusal_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
-                                      VkImageView& scene, std::string& detail) {
-    scene = VK_NULL_HANDLE;
+// target does not; or, of a smaller image, with what a linear filter finds there (stretch_samplers), where any draw over the
+// target finds the same (full_write::filter_steady). m.scene, m.sampler: that image's view and, for the filter, its sampler.
+const char* merge_copy_refusal_locked(MergedDraws& m, const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi,
+                                      const StageImages* stages, std::string& detail) {
+    m.scene = VK_NULL_HANDLE;
+    m.sampler = VK_NULL_HANDLE;
+    m.filtered = false;
     if (const char* why = merge_target_refusal(s, detail)) return why;
     const RtImage* const target = s.color[0];
     if (merge_edited(pl)) return "its shaders edited";
@@ -28214,14 +28252,11 @@ const char* merge_copy_refusal_locked(const DrawState& s, const GpuDraw& d, cons
         detail = "format " + std::to_string(static_cast<int>(format));
         return "the scene's format";
     }
-    if (extent.width != target->width || extent.height != target->height) {
-        detail = std::to_string(extent.width) + "x" + std::to_string(extent.height) + " into " + std::to_string(target->width) + "x" +
-                 std::to_string(target->height);
-        return "the scene of another size";
-    }
+    const bool filtered = extent.width != target->width || extent.height != target->height;
+    const VkFilter filter = filtered ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     VkSamplerCreateInfo sci{};
-    if (!describe_sampler_locked(stages[1].samplers[0], sci) || sci.magFilter != VK_FILTER_NEAREST || sci.minFilter != VK_FILTER_NEAREST ||
-        sci.anisotropyEnable || sci.compareEnable || sci.unnormalizedCoordinates) {
+    if (!describe_sampler_locked(stages[1].samplers[0], sci) || sci.magFilter != filter || sci.minFilter != filter || sci.anisotropyEnable ||
+        sci.compareEnable || sci.unnormalizedCoordinates) {
         return "the copy's sampler";
     }
     full_write::Input in = full_write_input(s, 0, pl, d, vi, pl.name);
@@ -28251,8 +28286,15 @@ const char* merge_copy_refusal_locked(const DrawState& s, const GpuDraw& d, cons
         coords[v][1] = c[1];
     }
     if (!full_write::texel_exact(in, coords)) return "the copy's pixels not each its own texel";
+    if (filtered && (!filter_in_steps() || !full_write::filter_steady(in, coords, extent.width, extent.height))) {
+        detail = std::to_string(extent.width) + "x" + std::to_string(extent.height) + " into " + std::to_string(target->width) + "x" +
+                 std::to_string(target->height);
+        return "the scene of a size a filter may find otherwise";
+    }
     if (!occlusion_draw_plain()) return "an occlusion query";
-    scene = im.view;
+    m.scene = im.view;
+    m.sampler = stages[1].samplers[0];
+    m.filtered = filtered;
     return nullptr;
 }
 
@@ -28287,8 +28329,8 @@ bool merge_constants(const gcn::TranslateResult& meta, const std::uint32_t* user
 
 // The corners of a draw's triangle, as the middleware's vertex shaders here put them out (7d668276, 4c37ae6d and d3ca03f3) -
 // read from their code: x and y are v4 and v5, each times a constant (dwords 20 and 21 of the one buffer they read), z 0.1 and
-// w 1 - from bytes known to be the GPU's. `coords`: and the coordinates 4c37ae6d puts out with them, v8 and v9 each with a
-// constant added (dwords 136 and 137). False, with why.
+// w 1 - from bytes known to be the GPU's. `coords`: and the coordinates the first two put out with them, v8 and v9: 7d668276 as
+// they are, 4c37ae6d each with a constant added (dwords 136 and 137 - the other's buffer ends before them). False, with why.
 bool merge_corners(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const GxStageRecords* gx,
                    full_write::Input& in, std::string& detail, float (*coords)[2]) {
     const auto no = [&](const char* what) {
@@ -28298,7 +28340,8 @@ bool merge_corners(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, 
     if (!vi || s.vte_cntl != 0x43f || in.vertices != 3) return no("its input");
     float scale[2], offset[2] = {};
     if (!merge_constants(pl.vs.meta(), s.vs_user, gx, 20, 2, scale, detail)) return false;
-    if (coords && !merge_constants(pl.vs.meta(), s.vs_user, gx, 136, 2, offset, detail)) return false;
+    const bool moved = coords && pl.name.compare(0, 8, "4c37ae6d") == 0;
+    if (moved && !merge_constants(pl.vs.meta(), s.vs_user, gx, 136, 2, offset, detail)) return false;
     const gcn::VertexElement *const pos = merge_element(*vi, 4, 2), *const uv = coords ? merge_element(*vi, 8, 2) : nullptr;
     std::uint32_t ids[3];
     if (!pos || (coords && !uv) || draw_vertex_ids(d, 3, ids)) return no("its vertices");
@@ -28345,21 +28388,32 @@ const char* merge_leaves_pixels(const DrawState& s, const GpuDraw& d, const GfxP
 }
 
 // What keeps the draw behind the scene's copy from being drawn for both, or null: anything but the alpha of every pixel the
-// copy wrote, and no more, over it as it is. `image`: the image of its pixel stage the scene's view goes in the place of.
-const char* merge_second_refusal_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages,
-                                        const GxStageRecords* gx, std::size_t& image, std::string& detail) {
-    if (const char* why = merge_over_refusal(g_merge, s, detail)) return why;
+// copy wrote, and no more, over it as it is; and for a filtered scene, with the pixel's own place for its coordinates as well.
+// m.image_at, m.sampler_at: the image of its pixel stage the scene's view goes in the place of, and the sampler the copy's does.
+const char* merge_second_refusal_locked(MergedDraws& m, const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi,
+                                        const StageImages* stages, const GxStageRecords* gx, std::string& detail) {
+    if (const char* why = merge_over_refusal(m, s, detail)) return why;
     if (merge_edited(pl)) return "its shaders edited";
-    if (!pl.tiles_bound || !tiles_pipeline_of(*pl.tiles_bound)) return "its pipeline not made";
+    if (!pl.tiles_bound || !m.pipeline_of(*pl.tiles_bound)) return "its pipeline not made";
     const std::vector<gcn::ImageBinding>& images = pl.ps.meta().images;
+    const std::uint32_t binding = m.filtered ? pl.tiles_bound->filtered_binding : pl.tiles_bound->merge_binding;
+    std::size_t& image = m.image_at;
     image = 0;
-    while (image < images.size() && images[image].binding != pl.tiles_bound->merge_binding) ++image;
+    while (image < images.size() && images[image].binding != binding) ++image;
     if (image == images.size() || stages[1].images.size() != images.size() || images[image].storage || images[image].dim != 1 ||
         images[image].arrayed || images[image].depth || images[image].kind) {
         return "the second draw's images";
     }
+    if (m.filtered) {
+        const std::vector<gcn::SamplerBinding>& samplers = pl.ps.meta().samplers;
+        m.sampler_at = 0;
+        while (m.sampler_at < samplers.size() && samplers[m.sampler_at].binding != pl.tiles_bound->filtered_sampler) ++m.sampler_at;
+        if (m.sampler_at == samplers.size() || stages[1].samplers.size() != samplers.size()) return "the second draw's samplers";
+    }
     full_write::Input in;
-    if (const char* why = merge_leaves_pixels(s, d, pl, vi, gx, false, in, detail)) return why;
+    float coords[6][2];
+    if (const char* why = merge_leaves_pixels(s, d, pl, vi, gx, false, in, detail, m.filtered ? coords : nullptr)) return why;
+    if (m.filtered && !full_write::texel_exact(in, coords, 1e-7)) return "the second draw's coordinates";
     return occlusion_draw_plain() ? nullptr : "an occlusion query";
 }
 
@@ -28438,7 +28492,7 @@ bool merge_first_locked(MergedDraws& m, const DrawState& s, const GpuDraw& d, co
                         const GxStageRecords* const* gx) {
     const bool hooks = m.plugin_hooks(d);
     m.detail.clear();
-    m.why = m.mix ? merge_mix_refusal_locked(s, d, pl, vi, gx[0], m.detail) : merge_copy_refusal_locked(s, d, pl, vi, stages, m.scene, m.detail);
+    m.why = m.mix ? merge_mix_refusal_locked(s, d, pl, vi, gx[0], m.detail) : merge_copy_refusal_locked(m, s, d, pl, vi, stages, m.detail);
     if (!m.why && hooks) m.why = "a plugin hooks draws";
     m.next = draw_place() + 1;
     m.target = s.color[0] ? s.color[0]->base : 0;
@@ -28468,7 +28522,7 @@ bool merge_second_locked(MergedDraws& m, const DrawState& s, const GpuDraw& d, c
     if (hooks) return m.drawn_apart("a plugin hooks draws");
     std::string detail;
     const char* const why = m.mix ? merge_depth_refusal_locked(m, s, d, pl, vi, stages, gx, detail)
-                                  : merge_second_refusal_locked(s, d, pl, vi, stages, gx[0], m.image_at, detail);
+                                  : merge_second_refusal_locked(m, s, d, pl, vi, stages, gx[0], detail);
     if (why) return m.drawn_apart(why, detail);
     return DrawCmds::held(&m) || m.drawn_apart("something recorded between them", DrawCmds::held_counts().last_before);
 }
@@ -28476,7 +28530,7 @@ bool merge_second_locked(MergedDraws& m, const DrawState& s, const GpuDraw& d, c
 // The variant the draw whose stages draw for both is bound with, and what its pipeline for the pair is made with. That is asked
 // for here, for the next draws; the mix's, by the draw behind it (merge_depth_refusal_locked).
 void merge_bound(MergedDraws& m, GfxPipeline& pl, GfxPipeline& bound, const VertexInputPlan* vi, const DrawState& s) {
-    if (!bound.tiles_asked && !bound.merge_input && vi) {
+    if (!bound.tiles_asked && !bound.filtered_asked && !bound.merge_input && vi) {
         auto input = std::make_unique<MergeInput>();
         input->bindings = vi->bindings;
         input->attributes = vi->attributes;
@@ -28487,7 +28541,7 @@ void merge_bound(MergedDraws& m, GfxPipeline& pl, GfxPipeline& bound, const Vert
         m.first = &pl;
         m.bound = &bound;
     } else if (bound.merge_input) {
-        note_tiles_bound(pl, bound);
+        note_tiles_bound(pl, bound, m.filtered);
     }
 }
 }  // namespace
@@ -28578,6 +28632,7 @@ std::string host_gpu_merge_draws_report() {
         if (!m->pairs && !m->alone) continue;
         out += out.empty() ? std::string(m->picture) + " (BBHOST_MERGE_DRAWS=" + merge_draws::mode_name(merge_draws_mode()) + "): " : "; " + std::string(m->picture) + ": ";
         out += std::to_string(m->as_one) + " of " + std::to_string(m->pairs) + " drawn by one draw";
+        if (m->as_one_filtered) out += " (" + std::to_string(m->as_one_filtered) + " with the scene brought to its size)";
         const char* sep = ", in two: ";
         for (const auto& [why, n] : m->apart) {
             out += sep + why + " " + std::to_string(n);
@@ -31735,9 +31790,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (tiles_pass >= 0 && tiles_pass != post_tiles::kSecond && !tiles_pipeline_of(*bind_pl)) tiles_pass = g_blur.drawn_whole(kSbPipeline);
     if (by_regions && (!tiles_pipeline_of(*bind_pl) || (g_glow.alpha && !bind_pl->alpha_pipeline))) by_regions = g_glow.drawn_whole(kGrPipeline);
     if (by_regions && bind_pl->np_delta && nativeplus::delta_wanted()) by_regions = g_glow.drawn_whole(kGrHdr);
-    if (for_both && !mix && (!tiles_pipeline_of(*bind_pl) || bind_pl->merge_binding != pl.tiles_bound->merge_binding)) {
-        for_both = pair->drawn_apart("its pipeline not made");
-    }
+    if (for_both && !mix && !pair->made_like(*bind_pl, *pl.tiles_bound)) for_both = pair->drawn_apart("its pipeline not made");
     if ((for_both || keep_back) && bind_pl->np_delta && nativeplus::delta_wanted()) {
         if (for_both) for_both = pair->drawn_apart("drawn again for HDR");
         else pair->why = "drawn again for HDR";
@@ -32688,7 +32741,7 @@ static bool draw_impl(const GpuDraw& d) {
     // pipeline draws the alpha alone, and reads nothing of the scene's view in its image's place, nor the mix's numbers.)
     if (for_both && !DrawCmds::held(pair)) for_both = pair->drawn_apart("something recorded between them", DrawCmds::held_counts().last_before);
     const bool with_first = for_both && mix;
-    if (for_both) bind_vk = tiles_pipeline_of(with_first ? *pair->bound : *bind_pl);
+    if (for_both) bind_vk = with_first ? tiles_pipeline_of(*pair->bound) : pair->pipeline_of(*bind_pl);
     if (pl.merge == kMergeSecond || pl.merge == kMergeMix) merge_bound(*pair, pl, *bind_pl, vertex_plan, s);
     const bool our_quads = tiles_pass >= 0 || by_regions || for_both;
     if (rs.pipeline != bind_vk) {
@@ -33224,6 +33277,7 @@ static bool draw_impl(const GpuDraw& d) {
         } else if (for_both) {
             cmds.draw_over(with_first ? pair->call : call, pair);
             ++pair->as_one;
+            pair->as_one_filtered += pair->filtered;
             if (g_merge_compare) {
                 t_merge_drawn = s.color[0]->base;
                 t_merge_pair = pair;

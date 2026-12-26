@@ -4,7 +4,9 @@
 // by a hair, crossed, degenerate, behind the eye and past the depth range.
 #include "host/full_write.h"
 
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 
 namespace {
@@ -232,12 +234,64 @@ void texel_mapping() {
     CHECK_EQ(fits(1280, 800, 1280, 600), 1);
 }
 
+// Another size through a linear filter: where it is said to be steady, no coordinate as far off as an interpolation may end finds
+// another step of the filter, or another texel.
+void filtered_sizes() {
+    const float plain[4][2] = {{0, 1}, {1, 1}, {0, 0}, {1, 0}};
+    const auto over = [&](std::uint32_t W, std::uint32_t H) {
+        Input in = base();
+        in.width = W;
+        in.height = H;
+        in.vp_x = in.vp_y = 0;
+        in.vp_w = static_cast<float>(W);
+        in.vp_h = static_cast<float>(H);
+        verts(in, full_write::kPrimTriangleStrip, {{-1, 1}, {1, 1}, {-1, -1}, {1, -1}});
+        return in;
+    };
+    int steady = 0, not_steady = 0;
+    for (std::uint32_t size : {4u, 720u, 800u, 1080u, 1280u, 1440u, 1920u, 2560u, 3840u}) {
+        const Input in = over(size, size);
+        for (std::uint32_t texels = 1; texels <= size + size / 2; texels += size < 1000 ? 1 : 7) {
+            // (each way by itself, the other one's at the picture's own size, which is steady)
+            const bool across = full_write::filter_steady(in, plain, texels, size), down = full_write::filter_steady(in, plain, size, texels);
+            CHECK_EQ(across, down);
+            int moved = 0;
+            for (std::uint32_t x = 0; x < size; ++x) {
+                const double u = (x + 0.5) / size;
+                const auto step = [&](double v) { return std::floor((v * texels - 0.5) * 256 + 0.5); };
+                moved += step(u - 3.9e-7) != step(u + 3.9e-7);
+            }
+            if (across) CHECK_EQ(moved, 0);
+            across ? ++steady : ++not_steady;
+        }
+    }
+    CHECK_EQ(steady > 100 && not_steady > steady, 1);
+    const auto fits = [&](std::uint32_t W, std::uint32_t H, std::uint32_t w, std::uint32_t h) {
+        return full_write::filter_steady(over(W, H), plain, w, h) ? 1 : 0;
+    };
+    CHECK_EQ(fits(1280, 800, 960, 600), 1);
+    CHECK_EQ(fits(1280, 800, 640, 400), 1);
+    CHECK_EQ(fits(1280, 800, 1280, 800), 1);
+    CHECK_EQ(fits(3840, 2160, 2880, 1620), 1);
+    CHECK_EQ(fits(1920, 1080, 1280, 720), 1);
+    CHECK_EQ(fits(3840, 2160, 2560, 1440), 0);  // (two thirds: a sixth of a step from the middle, too near at that size)
+    CHECK_EQ(fits(1280, 800, 853, 533), 0);
+    CHECK_EQ(fits(1280, 800, 0, 600), 0);
+    // Coordinates that are not the pixel's own place to a ten-millionth.
+    float off[4][2];
+    std::memcpy(off, plain, sizeof(off));
+    off[1][0] += 5e-7f;
+    CHECK_EQ(full_write::texel_exact(over(1280, 800), off), 1);
+    CHECK_EQ(full_write::filter_steady(over(1280, 800), off, 960, 600), 0);
+}
+
 }  // namespace
 
 int main() {
     state_rules();
     geometry_cases();
     texel_mapping();
+    filtered_sizes();
     if (g_failures) {
         std::fprintf(stderr, "full_write_test: %d failures\n", g_failures);
         return 1;

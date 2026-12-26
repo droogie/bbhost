@@ -23,6 +23,14 @@
 // An image the second shader reads for its colour alone is free: the scene is bound in its place, so its descriptors keep
 // their shape. (The game's shader has one, read under a flag of its constants, and its colour goes nowhere either way.)
 //
+// Where the 3D is drawn smaller than the picture and no upscaler brings it up, the copy does (render.cpp, stretch_samplers): a
+// colour of the picture is four of the scene's then, weighed by a linear filter. The second draw samples the scene in the same
+// way (Filtered below): through the copy's sampler, at its own texture coordinates, and makes the colour a 16-bit float as the
+// copy's shader does, since it is no value of the scene's any more. The two draws' coordinates are the same numbers at the
+// target's corners; between them they are worked out across two triangles in the one and across a single large one in the other,
+// and may differ in their last digits. The filter takes a coordinate to 1/256 of a texel, the nearest one, so both find the same
+// colour unless a pixel's is nearly half way between two such steps: full_write::filter_steady says for which sizes none is.
+//
 // Later in the frame the blurred picture is laid over the scene in two draws again: the first mixes the two in all four
 // channels, the second writes the alpha alone, how far out of focus each pixel is, for what comes after. Here the work is in
 // the first one's shader, which is one of dozens, and the second's comes down to one line: a scale times the pixel's depth
@@ -67,7 +75,16 @@ inline const char* mode_name(int mode) {
 // (BBHOST_MERGE_DRAWS_MUTANT).
 // False, the module untouched and `why` set, where it cannot be shown to be so: a pixel it may leave out, an output not
 // written once on every path, another one, no such image, an instruction it does not know.
-bool with_copy(std::vector<std::uint32_t>& spirv, std::uint32_t& set, std::uint32_t& binding, std::string* why = nullptr, bool aside = false);
+// With `filtered` the colour is max(0, a sample of that image) at the coordinates the stage is given in x and y of the vec4 at
+// location 0, through the sampler the image alone is sampled with, which the draw then binds the copy's own to (`set` and
+// `binding` there name it); made a 16-bit float as the stage makes its others: by the device's conversion, or cut by the
+// specialization constant `wide_spec`. False too where the image has no sampler to itself, or there are no such coordinates.
+struct Filtered {
+    std::uint32_t wide_spec = 0;
+    std::uint32_t set = 0, binding = 0;
+};
+bool with_copy(std::vector<std::uint32_t>& spirv, std::uint32_t& set, std::uint32_t& binding, std::string* why = nullptr, bool aside = false,
+               Filtered* filtered = nullptr);
 
 // Where the second draw's descriptor set has what its alpha comes from: the depth, a sampled image, and a uniform block with
 // four floats at byte `offset`: the scale, the offset, and the depth's width and height over the target's (1 and 1, or the 3D

@@ -6,6 +6,12 @@
 // pictures come out the same to the bit; so do they where the scene is a size
 // that the texture coordinates do not divide evenly. One texel aside (the
 // control) they do not.
+// The same for a scene of another size, which the copy brings to the picture's
+// by a linear filter: at the sizes the renderer takes (full_write::filter_steady).
+// With MERGE_DRAWS_TEST_EVERY_SIZE=1 at the ones it does not take as well, and what
+// differs there is said and not counted. (On a software device, whose filter
+// weighs by the coordinate itself and which the renderer does not do it on, the two
+// come out near each other.)
 // Then the pair the other way about: a mix in all four channels, and a draw of
 // the alpha alone over it, beside the mix's shader rewritten to work that alpha
 // out itself, with the second draw's descriptor set beside its own. The same for
@@ -26,9 +32,12 @@
 #include "shaders/merge_draws_quad_vert.spv.h"
 #include "shaders/merge_draws_second_frag.spv.h"
 #include "shaders/merge_draws_second_half_frag.spv.h"
+#include "shaders/merge_draws_stretch_frag.spv.h"
+#include "shaders/merge_draws_stretch_half_frag.spv.h"
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -52,6 +61,7 @@ VkDevice g_device;
 VkQueue g_queue;
 std::uint32_t g_family;
 bool g_halves = false;  // the device makes 16-bit floats toward zero itself, small ones kept
+bool g_filter_steps = false;  // its linear filter takes a coordinate to 1/256 of a texel (render.cpp, filter_in_steps)
 
 // The first kind of memory with what is wanted, one that has the rest as well before the others.
 std::uint32_t memory_type(std::uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags rather = 0) {
@@ -155,6 +165,7 @@ bool init() {
             if (!(qs[k].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
             g_physical = p;
             g_family = k;
+            g_filter_steps = props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && props.limits.subTexelPrecisionBits == 8;
             std::printf("device: %s\n", props.deviceName);
         }
     }
@@ -423,6 +434,22 @@ void scene_texels(std::uint8_t* to, std::size_t n, bool half4, bool bits, std::m
         t[k] = bits ? v : ((v % 0x500) | ((v >> 11) % 0x500) << 11 | ((v >> 21) % 0x280) << 22);
     }
 }
+float half_value(std::uint16_t h) {
+    const int e = h >> 10 & 31;
+    const float m = static_cast<float>(h & 0x3ff);
+    const float v = e == 31 ? (h & 0x3ff ? NAN : INFINITY) : e ? std::ldexp(m + 1024.0f, e - 25) : std::ldexp(m, -24);
+    return h & 0x8000 ? -v : v;
+}
+// Whether two texels are the same: to the bit, or `near`, as a filter without steps leaves them (g_filter_steps): what a
+// coordinate some units off in its last place moves the weight of a value up to 32 by, and a step or two of a half.
+bool same_texel(const std::uint16_t* a, const std::uint16_t* b, bool near) {
+    if (!near) return !std::memcmp(a, b, 8);
+    for (int c = 0; c < 4; ++c) {
+        const float x = half_value(a[c]), y = half_value(b[c]);
+        if (!(std::fabs(x - y) <= 0.06f + std::max(std::fabs(x), std::fabs(y)) / 512)) return false;
+    }
+    return true;
+}
 constexpr VkImageUsageFlags kRead = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 constexpr VkImageUsageFlags kDrawn = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 VkDescriptorSetLayoutBinding pixel_binding(std::uint32_t at, VkDescriptorType type) { return {at, type, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; }
@@ -431,7 +458,8 @@ enum : int { kPair, kOne, kAside, kWays };
 enum : int { kCopy, kSecond, kBoth, kBothAside, kPipelines };
 
 struct Case {
-    std::uint32_t w, h;
+    std::uint32_t w, h, sw, sh;  // the picture's size and the scene's
+    bool taken;
     bool half4;  // the scene in RGBA16F (an upscaler's picture), else in 11_11_10F
     bool bits;   // any bit pattern, else a picture's values
     bool flag;   // the second shader works out its own colour too
@@ -439,20 +467,41 @@ struct Case {
 
 const char* made_by(bool halves) { return halves ? "the device" : "arithmetic"; }
 
-// The scene's copy, and the alpha over it, its halves made by the device or by arithmetic. The cases that failed.
-int copy_pairs(bool halves) {
+// A draw of one triangle over all of a target of w x h: its corners, and the coordinates tests/shaders/merge_draws_quad.vert
+// gives them.
+full_write::Input one_triangle(std::uint32_t w, std::uint32_t h, float (&uv)[3][2]) {
+    full_write::Input in;
+    in.width = w, in.height = h;
+    in.vp_y = static_cast<float>(h), in.vp_w = static_cast<float>(w), in.vp_h = -static_cast<float>(h);
+    in.vertices = 3;
+    for (std::uint32_t v = 0; v < 3; ++v) {
+        in.pos[v][0] = static_cast<float>(v >> 1) * 4.0f - 1.0f;
+        in.pos[v][1] = static_cast<float>(v & 1) * 4.0f - 1.0f;
+        in.pos[v][3] = 1.0f;
+        uv[v][0] = in.pos[v][0] * 0.5f + 0.5f;
+        uv[v][1] = 0.5f - in.pos[v][1] * 0.5f;
+    }
+    return in;
+}
+
+// The scene's copy, and the alpha over it, its halves made by the device or by arithmetic; `filtered`: of a scene of another
+// size, through a filter. The cases that failed.
+int copy_pairs(bool halves, bool filtered) {
+    static const bool every_size = std::getenv("MERGE_DRAWS_TEST_EVERY_SIZE") != nullptr;
     // The second shader rewritten, and the control.
     const Words second = halves ? Words(std::begin(k_merge_draws_second_half_frag_spv), std::end(k_merge_draws_second_half_frag_spv))
                                 : Words(std::begin(k_merge_draws_second_frag_spv), std::end(k_merge_draws_second_frag_spv));
     Words both = second, aside = second;
     std::uint32_t set = 0, scene_binding = 0, other = 0;
     std::string why;
-    if (!merge_draws::with_copy(both, set, scene_binding, &why) || !merge_draws::with_copy(aside, set, other, &why, true)) {
+    merge_draws::Filtered with{112, 9, 9};
+    if (!merge_draws::with_copy(both, set, scene_binding, &why, false, filtered ? &with : nullptr) ||
+        !merge_draws::with_copy(aside, set, other, &why, true, filtered ? &with : nullptr)) {
         std::fprintf(stderr, "FAIL: the second shader is not taken: %s\n", why.c_str());
         return 1;
     }
-    if (set != 0 || scene_binding != 16 || other != 16) {
-        std::fprintf(stderr, "FAIL: the scene goes to set %u, binding %u\n", set, scene_binding);
+    if (set != 0 || scene_binding != 16 || other != 16 || (filtered && (with.set != 0 || with.binding != 48))) {
+        std::fprintf(stderr, "FAIL: the scene goes to set %u, binding %u, its sampler to set %u, binding %u\n", set, scene_binding, with.set, with.binding);
         return 1;
     }
     std::vector<VkDescriptorSetLayoutBinding> binds = {pixel_binding(138, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)};
@@ -462,24 +511,42 @@ int copy_pairs(bool halves) {
     }
     const VkDescriptorSetLayout set_layout = make_set_layout(binds);
     const VkPipelineLayout layout = make_layout({set_layout});
+    const Words copy = !filtered ? Words(std::begin(k_merge_draws_copy_frag_spv), std::end(k_merge_draws_copy_frag_spv))
+                       : halves  ? Words(std::begin(k_merge_draws_stretch_half_frag_spv), std::end(k_merge_draws_stretch_half_frag_spv))
+                                 : Words(std::begin(k_merge_draws_stretch_frag_spv), std::end(k_merge_draws_stretch_frag_spv));
     const VkPipeline pipelines[kPipelines] = {
-        make_pipeline(layout, Words(std::begin(k_merge_draws_copy_frag_spv), std::end(k_merge_draws_copy_frag_spv)), false, 0xf),
+        make_pipeline(layout, copy, false, 0xf),
         make_pipeline(layout, second, true, VK_COLOR_COMPONENT_A_BIT), make_pipeline(layout, both, true, 0xf), make_pipeline(layout, aside, true, 0xf)};
     const VkSampler samplers[3] = {make_sampler(0), make_sampler(1), make_sampler(2)};
     const VkDescriptorPool pool = make_pool(3);
 
     std::vector<Case> cases;
+    int refused = 0;
     for (const auto& s : {std::array<std::uint32_t, 2>{8, 8}, {131, 77}, {300, 257}, {853, 480}, {960, 600}, {1280, 800}, {1706, 961}, {3440, 1440}}) {
+        if (filtered) break;
         for (const bool half4 : {false, true}) {
-            for (const bool bits : {false, true}) cases.push_back({s[0], s[1], half4, bits, cases.size() % 3 == 0});
+            for (const bool bits : {false, true}) cases.push_back({s[0], s[1], s[0], s[1], true, half4, bits, cases.size() % 3 == 0});
         }
+    }
+    // Another size: three quarters (the Steam Deck's at 60 fps), half, two thirds, five sixths, a third more, and the
+    // sizes FSR's settings make of a Deck's screen.
+    for (const auto& s : {std::array<std::uint32_t, 4>{1280, 800, 960, 600}, {1280, 800, 640, 400}, {1280, 720, 960, 540}, {1920, 1080, 1440, 810}, {1920, 1080, 1280, 720},
+                          {1920, 1080, 1600, 900}, {2560, 1440, 1920, 1080}, {2560, 1440, 1280, 720}, {3840, 2160, 2880, 1620}, {3840, 2160, 2560, 1440}, {960, 600, 1280, 800},
+                          {1280, 800, 853, 533}, {1280, 800, 852, 532}, {1280, 800, 752, 470}}) {
+        if (!filtered) break;
+        float uv[3][2];
+        const full_write::Input in = one_triangle(s[0], s[1], uv);
+        const bool taken = full_write::filter_steady(in, uv, s[2], s[3]);
+        refused += !taken;
+        if ((!taken && !every_size) || (!g_filter_steps && s[0] > 2560)) continue;  // (a software device takes seconds over the largest)
+        cases.push_back({s[0], s[1], s[2], s[3], taken, cases.size() % 2 == 1, g_filter_steps && cases.size() % 4 >= 2, cases.size() % 3 == 0});
     }
     std::mt19937_64 r(45);
     int failed = 0;
     std::uint64_t texels = 0;
     for (const Case& c : cases) {
-        const std::size_t n = static_cast<std::size_t>(c.w) * c.h, scene_bytes = n * (c.half4 ? 8 : 4);
-        Image scene = make_image(c.half4 ? kPicture : VK_FORMAT_B10G11R11_UFLOAT_PACK32, c.w, c.h, kRead);
+        const std::size_t n = static_cast<std::size_t>(c.w) * c.h, of_scene = static_cast<std::size_t>(c.sw) * c.sh, scene_bytes = of_scene * (c.half4 ? 8 : 4);
+        Image scene = make_image(c.half4 ? kPicture : VK_FORMAT_B10G11R11_UFLOAT_PACK32, c.sw, c.sh, kRead);
         Image unrelated = make_image(kPicture, 420, 394, kRead);  // what the second shader has there
         Image depth = make_image(VK_FORMAT_R32_SFLOAT, c.w, c.h, kRead);
         Image table = make_image(VK_FORMAT_R32_SFLOAT, kTableWidth, 2, kRead);
@@ -488,7 +555,7 @@ int copy_pairs(bool halves) {
         Buffer in = make_buffer(scene_bytes + n * 4 + kTableWidth * 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         Buffer out = make_buffer(kWays * n * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         Buffer constants = make_buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-        scene_texels(in.map, n, c.half4, c.bits, r);
+        scene_texels(in.map, of_scene, c.half4, c.bits, r);
         std::uniform_real_distribution<float> unit(0.0f, 1.0f);
         auto* d = reinterpret_cast<float*>(in.map + scene_bytes);
         for (std::size_t k = 0; k < n + kTableWidth * 2; ++k) d[k] = k < n ? 1000.0f * unit(r) * unit(r) : unit(r);
@@ -498,7 +565,8 @@ int copy_pairs(bool halves) {
         VK(vkResetDescriptorPool(g_device, pool, 0));
         VkDescriptorSet sets[3]{};  // the copy's, the second draw's as the game binds it, and the second's with the scene
         for (int k = 0; k < 3; ++k) {
-            sets[k] = make_set(pool, set_layout, {{16, k == 1 ? unrelated.view : scene.view}, {17, depth.view}, {18, table.view}, {48, {}, samplers[0]}, {49, {}, samplers[1]},
+            // (The sampler the copy's goes in the place of is another one of the second draw's own.)
+            sets[k] = make_set(pool, set_layout, {{16, k == 1 ? unrelated.view : scene.view}, {17, depth.view}, {18, table.view}, {48, {}, samplers[k == 1 ? 1 : 0]}, {49, {}, samplers[1]},
                                                   {50, {}, samplers[2]}, {138, {}, {}, constants.buffer, sizeof(values)}});
         }
         Frame frame;
@@ -527,10 +595,10 @@ int copy_pairs(bool halves) {
         std::uint64_t differ[kWays]{}, stained = 0, alphas = 0, colour = 0;
         for (std::size_t k = 0; k < n; ++k) {
             const std::uint16_t* p = t + k * 4;
-            for (const int way : {kOne, kAside}) differ[way] += std::memcmp(p, p + static_cast<std::size_t>(way) * n * 4, 8) != 0;
+            for (const int way : {kOne, kAside}) differ[way] += !same_texel(p, p + static_cast<std::size_t>(way) * n * 4, filtered && !g_filter_steps);
             stained += p[0] == 0x3a00 && p[1] == 0x3400 && p[2] == 0x3800;
             alphas += p[3] != t[3];
-            if (!c.half4) continue;
+            if (!c.half4 || filtered) continue;
             // What the pair itself leaves: the scene's own half where it is above 0, 0 for a negative one and for no number.
             const auto* s = reinterpret_cast<const std::uint16_t*>(in.map) + k * 4;
             for (int e = 0; e < 3; ++e) {
@@ -541,40 +609,27 @@ int copy_pairs(bool halves) {
         }
         texels += n;
         const bool ok = !differ[kOne] && differ[kAside] > n / 2 && !stained && alphas > n / 2 && !colour;
-        if (!ok) {
+        if (!c.taken) {
+            std::printf("  (not taken) %ux%u into %ux%u, %s: %llu of %llu texels differ\n", c.sw, c.sh, c.w, c.h, c.bits ? "any bits" : "noise",
+                        static_cast<unsigned long long>(differ[kOne]), static_cast<unsigned long long>(n));
+        } else if (!ok) {
             ++failed;
-            std::fprintf(stderr, "FAIL: %ux%u, a scene of %s in %s%s: %llu texels differ (one aside %llu of %llu), %llu left as they were, %llu of the pair's own not the scene's\n", c.w, c.h,
-                         c.bits ? "any bits" : "noise", c.half4 ? "RGBA16F" : "11_11_10F", c.flag ? ", its own colour worked out" : "", static_cast<unsigned long long>(differ[kOne]),
+            std::fprintf(stderr, "FAIL: %ux%u, a scene of %ux%u, %s in %s%s: %llu texels differ (one aside %llu of %llu), %llu left as they were, %llu of the pair's own not the scene's\n", c.w,
+                         c.h, c.sw, c.sh, c.bits ? "any bits" : "noise", c.half4 ? "RGBA16F" : "11_11_10F", c.flag ? ", its own colour worked out" : "", static_cast<unsigned long long>(differ[kOne]),
                          static_cast<unsigned long long>(differ[kAside]), static_cast<unsigned long long>(n), static_cast<unsigned long long>(stained), static_cast<unsigned long long>(colour));
         }
         for (Image* i : {&scene, &unrelated, &depth, &table, &picture[0], &picture[1], &picture[2]}) free_image(*i);
         for (Buffer* b : {&in, &out, &constants}) free_buffer(*b);
     }
-    std::printf("merge_draws_gpu_test: the copy and the alpha over it, halves made by %s: %zu cases, %d failed; %llu texels, drawn in two draws and in one\n", made_by(halves), cases.size(),
-                failed, static_cast<unsigned long long>(texels));
+    std::printf("merge_draws_gpu_test: the copy%s and the alpha over it, halves made by %s: %zu cases (%d sizes of the scene not taken), %d failed; %llu texels, drawn in two draws and in one\n",
+                filtered ? " through a filter" : "", made_by(halves), cases.size(), refused, failed, static_cast<unsigned long long>(texels));
     return failed;
 }
 
-float half_value(std::uint16_t h) {
-    const int e = h >> 10 & 31;
-    const float m = static_cast<float>(h & 0x3ff);
-    const float v = e == 31 ? (h & 0x3ff ? NAN : INFINITY) : e ? std::ldexp(m + 1024.0f, e - 25) : std::ldexp(m, -24);
-    return h & 0x8000 ? -v : v;
-}
 // Whether the renderer takes a depth of dw x dh for a target of w x h, both draws one triangle over all of it.
 bool depth_taken(std::uint32_t w, std::uint32_t h, std::uint32_t dw, std::uint32_t dh) {
-    full_write::Input in;
-    in.width = w, in.height = h;
-    in.vp_y = static_cast<float>(h), in.vp_w = static_cast<float>(w), in.vp_h = -static_cast<float>(h);
-    in.vertices = 3;
     float uv[3][2];
-    for (std::uint32_t v = 0; v < 3; ++v) {  // (tests/shaders/merge_draws_quad.vert)
-        in.pos[v][0] = static_cast<float>(v >> 1) * 4.0f - 1.0f;
-        in.pos[v][1] = static_cast<float>(v & 1) * 4.0f - 1.0f;
-        in.pos[v][3] = 1.0f;
-        uv[v][0] = in.pos[v][0] * 0.5f + 0.5f;
-        uv[v][1] = 0.5f - in.pos[v][1] * 0.5f;
-    }
+    const full_write::Input in = one_triangle(w, h, uv);
     return full_write::texel_known(in, uv, dw, dh);
 }
 
@@ -709,8 +764,8 @@ int main() {
         std::puts("SKIP: no Vulkan 1.3 device with a graphics queue");
         return 77;
     }
-    int failed = copy_pairs(false) + mix_pairs(false);
-    if (g_halves) failed += copy_pairs(true) + mix_pairs(true);
+    int failed = copy_pairs(false, false) + copy_pairs(false, true) + mix_pairs(false);
+    if (g_halves) failed += copy_pairs(true, false) + copy_pairs(true, true) + mix_pairs(true);
     else std::puts("merge_draws_gpu_test: this device does not make halves toward zero itself");
     return failed ? 1 : 0;
 }

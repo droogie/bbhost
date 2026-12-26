@@ -137,6 +137,7 @@ struct Fragment {
     std::size_t entry_ins = 0, first_fn = 0, last_annot = 0, first_global = 0, last_import = 0, memory_model = 0;  // (ins.size(): none)
     std::map<u32, std::pair<u32, u32>> vec, ptr;            // vector: component, count; pointer: storage class, pointee
     std::map<u32, u32> builtin, location, in_set, in_binding, spec_id;
+    std::set<u32> flat;                                     // not worked out across the triangle as the others are
     std::set<u32> plain_image;                              // OpTypeImage: 2D, float, one layer, one sample, sampled
     std::map<u32, std::pair<u32, u32>> var;                 // variable: storage class, pointee
     std::map<u32, u32> type_of;                             // a constant's or a value's type
@@ -177,6 +178,29 @@ struct Fragment {
         bool halved = false;  // made a 16-bit float on the way
     };
     std::string component(u32 id, u32 at, Component& c) const;  // empty, or what of it is not known
+    u32 loaded_from(u32 id) const {                             // the variable a value is loaded from (0: it is no such value)
+        const auto d = def.find(id);
+        if (d == def.end() || ins[d->second].op != spv::OpLoad) return 0;
+        const auto r = root.find(w[ins[d->second].at + 3]);
+        return r == root.end() ? 0 : r->second;
+    }
+    // The sampler `image` is sampled through, where there is one and it samples nothing else (0: not so). `both`: the type of
+    // the two together.
+    u32 own_sampler(u32 image, u32& both) const {
+        u32 own = 0;
+        for (const bool others : {false, true}) {
+            for (const Ins& x : ins) {
+                if (x.op != spv::OpSampledImage || x.n != 5) continue;
+                const u32* a = &w[x.at];
+                const u32 sampler = loaded_from(a[4]);
+                if ((loaded_from(a[3]) == image) == others) continue;
+                if (others ? sampler == own || !sampler : own && sampler != own) return 0;
+                if (!others) own = sampler, both = a[1];
+            }
+            if (!own) return 0;
+        }
+        return own;
+    }
     bool texel_or_constant(u32 id) const {                      // nothing the shader works out
         const auto d = def.find(id);
         return d == def.end() || (ins[d->second].op >= spv::OpImageSampleImplicitLod && ins[d->second].op <= spv::OpImageRead);
@@ -226,6 +250,7 @@ std::string Fragment::read() {
             break;
         case spv::OpMemoryModel: memory_model = k; break;
         case spv::OpDecorate:
+            if (x.n == 3 && (a[2] == spv::DecFlat || a[2] == spv::DecNoPerspective || a[2] == spv::DecCentroid)) flat.insert(a[1]);
             if (x.n < 4) break;
             if (a[2] == spv::DecBuiltIn) builtin[a[1]] = a[3];
             if (a[2] == spv::DecLocation) location[a[1]] = a[3];
@@ -438,6 +463,41 @@ struct Addition {
     // an operation (AMD's v_fma_mixhi_f16), so it depends on what stands beside the value, and that changes here. The bits
     // go off first, by an integer operation nothing is joined with; what the conversion is given then has no digit too many.
     u32 halved(u32 v) { return value(spv::OpFConvert, f.t_f32, {value(spv::OpFConvert, f16(), {cut(v)})}); }
+    // `v` as a stage puts it out to a 16-bit float target, the way the lift writes it (gcn/lift.cpp): made a half by the device;
+    // or its lower 13 bits off, with bit 0 of the word `wide` (its targets' formats) set a finite value brought into the
+    // target's range first.
+    u32 no_wide = 0;  // (its constants, once)
+    u32 least = 0, most = 0, inf = 0, one = 0;
+    u32 put_out(u32 v, bool device, u32 wide) {
+        if (device) return halved(v);
+        const u32 t_f = f.t_f32, t_u = u32_(), t_bool = boolean();
+        if (!least) {
+            least = constant(t_f, 0xc77fe000u), most = constant(t_f, 0x477fe000u), inf = constant(t_f, 0x7f800000u);
+            one = constant(t_u, 1), no_wide = constant(t_u, 0);
+        }
+        const u32 inside = value(spv::OpExtInst, t_f, {f.glsl, spv::GlslNMin, value(spv::OpExtInst, t_f, {f.glsl, spv::GlslNMax, v, least}), most});
+        const u32 finite = value(spv::OpFOrdLessThan, t_bool, {value(spv::OpExtInst, t_f, {f.glsl, spv::GlslFAbs, v}), inf});
+        const u32 ranged = value(spv::OpSelect, t_f, {finite, cut(inside), v}), plain = cut(v);
+        const u32 on = value(spv::OpINotEqual, t_bool, {value(spv::OpBitwiseAnd, t_u, {wide, one}), no_wide});
+        return value(spv::OpSelect, t_f, {on, ranged, plain});
+    }
+    // A sample of `image` through `sampler` (the two together of type `both`), at the texture coordinates in x and y of the
+    // input `uv`, of its first level (`aside`: one texel to the right).
+    u32 sampled(u32 image, u32 sampler, u32 both, u32 uv, bool aside) {
+        const u32 t_f = f.t_f32, v2f = vector(t_f, 2), level = constant(t_f, 0);
+        u32 right = 0;
+        if (aside) {
+            const u32 t_i = i32(), v2i = vector(t_i, 2), i1 = constant(t_i, 1), i0 = constant(t_i, 0);
+            right = bound++;
+            add(globals, mk(spv::OpConstantComposite, {v2i, right, i1, i0}));
+        }
+        const u32 at = value(spv::OpLoad, f.v4f, {uv});
+        const u32 st = value(spv::OpCompositeConstruct, v2f, {value(spv::OpCompositeExtract, t_f, {at, 0}), value(spv::OpCompositeExtract, t_f, {at, 1})});
+        for (const u32 v : {image, sampler, uv}) uses(v);
+        const u32 with = value(spv::OpSampledImage, both, {value(spv::OpLoad, f.var[image].second, {image}), value(spv::OpLoad, f.var[sampler].second, {sampler})});
+        return aside ? value(spv::OpImageSampleExplicitLod, f.v4f, {with, st, spv::IoLod | spv::IoConstOffset, level, right})
+                     : value(spv::OpImageSampleExplicitLod, f.v4f, {with, st, spv::IoLod, level});
+    }
     // The texel of `image` at the pixel's own place, times `scale` where one is given (`aside`: one to the right).
     u32 texel(u32 image, bool aside, const u32 (&scale)[2] = {}) {
         u32 frag = 0;
@@ -500,7 +560,7 @@ struct Addition {
 
 }  // namespace
 
-bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why, bool aside) {
+bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why, bool aside, Filtered* filtered) {
     const auto fail = [&](const std::string& w) {
         if (why) *why = w;
         return false;
@@ -552,14 +612,30 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
     }
     if (!image) return fail(images.empty() ? "no image of its own" : "every image reaches its alpha");
 
+    // The scene through a filter: the image's own sampler, the coordinates, and how the stage makes a 16-bit float.
+    u32 sampler = 0, both_type = 0, uv = 0, wide = 0;
+    if (filtered) {
+        sampler = f.own_sampler(image, both_type);
+        if (!sampler || !f.in_set.count(sampler) || !f.in_binding.count(sampler)) return fail("its image has no sampler to itself");
+        for (const u32 id : f.inputs) {
+            if (f.location.count(id) && f.location[id] == 0 && f.is_v4f(f.var[id].second) && !f.flat.count(id)) uv = id;
+        }
+        if (!uv) return fail("no texture coordinates in a vec4 at location 0");
+        for (const auto& [id, s] : f.spec_id) {
+            if (s == filtered->wide_spec) wide = id;
+        }
+        if (!device && (!wide || !f.t_u32 || f.type_of[wide] != f.t_u32)) return fail("no word of its targets' formats");
+    }
+
     // The rewrite.
     Addition more(f);
-    if (!more.frag_coord_known()) return fail("its FragCoord is not a vec4 of floats");
+    if (!filtered && !more.frag_coord_known()) return fail("its FragCoord is not a vec4 of floats");
     more.glsl();
-    const u32 zero = more.constant(f.t_f32, 0), texel = more.texel(image, aside);
+    const u32 zero = more.constant(f.t_f32, 0), texel = filtered ? more.sampled(image, sampler, both_type, uv, aside) : more.texel(image, aside);
     u32 rgb[3];
     for (u32 c = 0; c < 3; ++c) {
         rgb[c] = more.value(spv::OpExtInst, f.t_f32, {f.glsl, spv::GlslNMax, zero, more.value(spv::OpCompositeExtract, f.t_f32, {texel, c})});
+        if (filtered) rgb[c] = more.put_out(rgb[c], device, wide);
     }
     // (Its alpha as it is; where the device makes it a half, that is done anew: what it was made a half beside is gone.)
     const auto part = [&](u32 vector, u32 at) { return more.value(spv::OpCompositeExtract, f.t_f32, {vector, at}); };
@@ -568,6 +644,7 @@ bool with_copy(std::vector<u32>& spirv, u32& set, u32& binding, std::string* why
     std::vector<u32> out = more.stage(both);
     set = f.in_set[image];
     binding = f.in_binding[image];
+    if (filtered) filtered->set = f.in_set[sampler], filtered->binding = f.in_binding[sampler];
     spirv = std::move(out);
     return true;
 }
@@ -624,20 +701,7 @@ bool with_alpha(std::vector<u32>& spirv, const AlphaFrom& from, u32 wide_spec, s
     for (u32 c = 0; c < 4; ++c) number[c] = more.value(spv::OpCompositeExtract, t_f, {four, c});
     const u32 texel = more.texel(depth, aside, {number[2], number[3]});
     const u32 v = more.value(spv::OpExtInst, t_f, {f.glsl, spv::GlslFma, number[0], more.value(spv::OpCompositeExtract, t_f, {texel, 0}), number[1]});
-    // And how it is put out to a 16-bit float target, as the lift writes it (gcn/lift.cpp): made a half by the device; or its
-    // lower 13 bits off, with the word's bit 0 set a finite value brought into the target's range first.
-    const auto put_out = [&]() -> u32 {
-        if (device) return more.halved(v);
-        const u32 t_u = f.t_u32, t_bool = more.boolean();
-        const u32 least = more.constant(t_f, 0xc77fe000u), most = more.constant(t_f, 0x477fe000u);
-        const u32 inf = more.constant(t_f, 0x7f800000u), one = more.constant(t_u, 1), none = more.constant(t_u, 0);
-        const u32 inside = more.value(spv::OpExtInst, t_f, {f.glsl, spv::GlslNMin, more.value(spv::OpExtInst, t_f, {f.glsl, spv::GlslNMax, v, least}), most});
-        const u32 finite = more.value(spv::OpFOrdLessThan, t_bool, {more.value(spv::OpExtInst, t_f, {f.glsl, spv::GlslFAbs, v}), inf});
-        const u32 ranged = more.value(spv::OpSelect, t_f, {finite, more.cut(inside), v}), plain = more.cut(v);
-        const u32 on = more.value(spv::OpINotEqual, t_bool, {more.value(spv::OpBitwiseAnd, t_u, {wide, one}), none});
-        return more.value(spv::OpSelect, t_f, {on, ranged, plain});
-    };
-    const u32 alpha = put_out();
+    const u32 alpha = more.put_out(v, device, wide);
 
     u32 rgb[3];
     for (u32 c = 0; c < 3; ++c) rgb[c] = more.value(spv::OpCompositeExtract, t_f, {stored, c});

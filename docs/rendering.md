@@ -777,7 +777,16 @@ them, in the alpha. The game makes it in two draws over the whole screen: one
 copies the scene, the next writes the alpha over it and leaves the colours. Here
 the second draw writes both: its own pixel shader with the scene's colour, read
 as the first draw reads it, put beside the alpha it works out
-(`host/merge_draws.h` has what a shader has to be for that). Later the blurred
+(`host/merge_draws.h` has what a shader has to be for that). Where the 3D is
+drawn smaller than the screen and no upscaler brings it up, as at the Steam
+Deck's 60 fps setting, the first draw does so, through a linear filter, and the
+second then samples the scene as that one would. Each works a pixel's
+coordinates out across triangles of its own, so they may differ in their last
+digits; the filter takes them to 1/256 of a texel, and the two are made one only
+at sizes where no pixel lies so near the middle between two such steps that this
+could matter (three quarters and half of the screen's do:
+`full_write::filter_steady`). At that setting this takes 0.9 to 1.3% off a
+frame's work on the Deck's graphics chip, in four places. Later the blurred
 picture is mixed with the scene and an alpha written over the mix, in two draws
 again. There the first does both: it is one of dozens of shaders, and the
 second's comes down to a number times the pixel's depth and another, so that

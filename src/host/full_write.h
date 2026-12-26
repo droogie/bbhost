@@ -195,13 +195,13 @@ inline int geometry(const Input& in) {
 // (linear interpolation) and each vertex's coordinates its window position (the viewport transform) over the target's
 // size, so at the pixel centre (x + 0.5, y + 0.5) they are ((x + 0.5) / W, (y + 0.5) / H), a quarter texel and more from
 // any edge however the interpolation rounds.
-inline bool texel_exact(const Input& in, const float (*uv)[2]) {
+inline bool texel_exact(const Input& in, const float (*uv)[2], double off = 1e-6) {
     if (!in.vertices || !in.width || !in.height) return false;
     for (std::uint32_t v = 0; v < in.vertices; ++v) {
         if (in.pos[v][3] != 1.0f) return false;
         const double xw = in.vp_x + (static_cast<double>(in.pos[v][0]) + 1.0) * in.vp_w / 2.0;
         const double yw = in.vp_y + (static_cast<double>(in.pos[v][1]) + 1.0) * in.vp_h / 2.0;
-        if (std::fabs(uv[v][0] - xw / in.width) > 1e-6 || std::fabs(uv[v][1] - yw / in.height) > 1e-6) return false;
+        if (std::fabs(uv[v][0] - xw / in.width) > off || std::fabs(uv[v][1] - yw / in.height) > off) return false;
     }
     return true;
 }
@@ -221,6 +221,26 @@ inline bool texel_known(const Input& in, const float (*uv)[2], std::uint32_t w, 
         return true;
     };
     return inside(in.width, w) && inside(in.height, h);
+}
+
+// The same under a linear filter, for an image of `w` x `h` texels brought to the target's size: whether every draw over the
+// target with the pixel's own place for its coordinates finds the same four texels, weighed the same, at each pixel, whatever
+// triangles it is made of. The filter takes a coordinate to 1/256 of a texel, the nearest one; the interpolation across a
+// triangle ends some units in its last place off (up to kApart here, about seven of them near 1). So no pixel's own may be that
+// near the middle between two steps. True of three quarters and of half the size, as far as a screen goes; of two thirds up to
+// 1,600 texels.
+constexpr double kApart = 4e-7;
+inline bool filter_steady(const Input& in, const float (*uv)[2], std::uint32_t w, std::uint32_t h) {
+    if (!w || !h || !texel_exact(in, uv, 1e-7)) return false;
+    const auto steady = [](std::uint32_t size, std::uint32_t texels) {
+        const std::uint32_t period = size / std::gcd(size, texels);  // (from there on the same again)
+        for (std::uint32_t x = 0; x < period; ++x) {
+            const double at = ((x + 0.5) * texels / size - 0.5) * 256, part = at - std::floor(at);
+            if (std::fabs(part - 0.5) <= kApart * texels * 256) return false;
+        }
+        return true;
+    };
+    return steady(in.width, w) && steady(in.height, h);
 }
 
 // The state's part: whether anything but the geometry can keep a pixel of the target from being written, or make
