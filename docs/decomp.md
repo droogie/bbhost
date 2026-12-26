@@ -14,14 +14,14 @@ the game runs.
 ## Where it stands
 
 The 1.09 executable has about 169,000 functions. In a default run (30 fps, no
-plugin; counted on 2026-12-24 from the running game's code against the eboot):
+plugin; counted on 2026-12-25 from the running game's code against the eboot):
 
 | | Functions |
 |---|---|
 | Rewritten as source, on the decomp list (`src/decomp/`) | 226, of which a default run places 223 |
-| Others whose first instructions lead into bbhost (hooks of GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus; four functions replaced before the list existed) | 165 |
-| **Rewritten or hooked at the entry** | **388** |
-| With a byte changed further in only (redirected calls, byte patches) | 117; 197 at 60 fps |
+| Others whose first instructions lead into bbhost (hooks of GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus; four functions replaced before the list existed) | 166 |
+| **Rewritten or hooked at the entry** | **389** |
+| With a byte changed further in only (redirected calls, byte patches) | 116; 196 at 60 fps |
 | **With any code byte changed** | **505; 588 at 60 fps** |
 | The game's own code | everything else |
 
