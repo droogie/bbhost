@@ -181,6 +181,7 @@ int hle_save_writable_mounts();  // saves mounted for writing now (system.cpp)
 // the window shows (a live resolution change renders into buffers allocated
 // for the largest size). 0, 0 shows the whole buffer.
 void hle_video_set_picture(unsigned w, unsigned h);
+bool hle_video_picture(unsigned* w, unsigned* h);  // false while the whole buffer is shown
 // A pad press the game reads as the player's: `button` (the pad's bits) from
 // `delay_ms` on, held `hold_ms`. Any thread.
 void hle_pad_tap(std::uint32_t button, int delay_ms, int hold_ms);

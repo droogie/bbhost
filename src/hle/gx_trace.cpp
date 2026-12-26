@@ -33,6 +33,7 @@
 #include "host/gnm_usage.h"
 #include "host/gxvk_lists.h"
 #include "host/mw_native.h"
+#include "host/screen_pass.h"
 #include "host/vertex_recorded.h"
 #include "engine/gx_resources.h"
 #include "engine/hud_layout.h"
@@ -5626,6 +5627,20 @@ void wrapper_name_targets(GpuDrawInputs& in) {
     if (in.z_read_base) name(static_cast<std::uint64_t>(in.z_read_base) << 8, in.depth_gen);
 }
 
+// The gamma pass over the picture, not over the whole display buffer (host/screen_pass.h).
+// BBHOST_SCREEN_PASS=0: as the game draws it.
+void hold_to_picture(GpuDrawInputs& in) {
+    static const bool off = [] {
+        const char* e = std::getenv("BBHOST_SCREEN_PASS");
+        const bool is = e && e[0] == '0';
+        if (is) host_log("gx-wrapper: the last pass is drawn over the whole display buffer (BBHOST_SCREEN_PASS=0)");
+        return is;
+    }();
+    unsigned w = 0, h = 0;
+    if (off || !hle_video_picture(&w, &h) || !hle_video_is_display_buffer(static_cast<std::uint64_t>(in.color[0][0]) << 8)) return;
+    screen_pass::hold(in.vport_scissor, in.sc_mode_cntl_0, w, h);
+}
+
 // An emitter hook for a draw from a caller that is not a GX draw method (the
 // gamma pass, the present draw, whatever else emits through the wrapper): 0
 // not taken, 2 the token replaces the packet.
@@ -5679,6 +5694,7 @@ int wrapper_draw(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
     d.stage[1].named = w->set[1];
     wrapper_fill_state(*w, in);
     wrapper_name_targets(in);
+    if (caller == kGammaPassDraw) hold_to_picture(in);
     in.complete = true;
     d.obj = GxDrawObjects{};
     d.obj.geometry = true;

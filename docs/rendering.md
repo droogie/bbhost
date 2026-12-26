@@ -783,6 +783,16 @@ exit report counts those by reason. `BBHOST_MERGE_DRAWS=0` draws all as the game
 asks for them, `=copy` or `=mix` makes one of the two pairs alone, to measure
 what each is worth, and `=compare` draws them both ways and compares the
 pictures.
+**The last pass, where the picture is.** The game's last pass draws the finished
+picture, through the brightness's table, into the display buffer that is shown
+next. The display buffers are made once, for the largest size a change of
+Resolution in play may reach, and the picture lies in their top left corner: at
+1920x1080 the pass went over 5120x2160, eleven million pixels for two, and on a
+Steam Deck over 1920x1080 for 1280x800. It is held to the picture now and to 16
+pixels around it, which a presenter that scales the picture may read
+(`host/screen_pass.h`). On a Steam Deck it takes 0.13 to 0.16 ms instead of 0.23
+to 0.26 in four places, for the same picture. `BBHOST_SCREEN_PASS=0` draws it
+over the whole buffer, as before.
 **Scenery outside the view.** The game leaves out the objects its camera cannot
 see and draws every other one whole: of a street that is one mesh, the part
 behind the player and beside the screen goes through the vertex shader too. On a
@@ -2454,6 +2464,7 @@ another thread before the capture read it.
 | `BBHOST_MESH_RUNS=0`, `=1`, `=2` | the world's meshes drawn whole, or without what of them is off the screen (**Scenery outside the view**, above: the default on a smaller integrated GPU under Linux with `VK_EXT_multi_draw`; the others draw them whole). With `2` each draw is followed by what it left out, in an occlusion query of its own and in front of everything drawn so far: 0 draws with samples on the screen belong in the exit report's line, which names the pipelines of others. `BBHOST_MESH_RUNS_MUTANT=1` takes the screen for a fifth narrower and lower than it is and `=3` for a hundredth, which `2` must catch; `=2` does not ask at a draw's place whether the constants it was cut by are still the same |
 | `BBHOST_RANGE_GUARDS=0`, `=2` | the local lights' programs worked out in full for every pixel, or with each light's own branch and none round several (**Lights, where they reach**, above). A change of it makes the 84 programs' modules anew, once |
 | `BBHOST_MULTI_DRAW=0` | the runs a cut mesh is drawn as in a draw call each, as on a device without `VK_EXT_multi_draw` (with `BBHOST_MESH_RUNS=1`: such a device draws the meshes whole by default) |
+| `BBHOST_SCREEN_PASS=0` | the game's last pass over the whole display buffer instead of the picture and 16 pixels around it (**The last pass, where the picture is**, above) |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |
 | `BBHOST_CB_RANGE_CHECK=1` | a lifted shader checks each dword it reads from a uniform buffer against the buffer's range (0 at or past it), and a buffer shorter than what the shader reads is bound as a uniform buffer too. By default there is no check and such a buffer is copied with zeros after its bytes; one that cannot be copied is left a storage buffer, and its pipeline named once in the log. The exit report counts both. Translations and lifts made with it are kept apart in the cache |

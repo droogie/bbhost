@@ -1398,6 +1398,10 @@ if(UNIX)
   add_executable(rt_extent_test tests/rt_extent_test.cpp)
   target_include_directories(rt_extent_test PRIVATE src)
   add_test(NAME rt_extent_test COMMAND rt_extent_test)
+  # The game's last pass held to the picture (host/screen_pass.h).
+  add_executable(screen_pass_test tests/screen_pass_test.cpp)
+  target_include_directories(screen_pass_test PRIVATE src)
+  add_test(NAME screen_pass_test COMMAND screen_pass_test)
   # The copy watch: its granules, then its ranges searched in halves (host/gxvk_watch.h).
   add_executable(gxvk_arena_test tests/gxvk_arena_test.cpp src/host/gxvk_arena.cpp)
   target_include_directories(gxvk_arena_test PRIVATE src)
