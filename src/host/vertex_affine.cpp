@@ -34,7 +34,7 @@ struct Value {
         kNone,       // not a thing a recipe holds: `why` says what
         kKnown,      // 32 bits, or a truth value
         kField,      // bits of a dword of a vertex attribute, zero- or sign-extended
-        kWhole,      // a sum of constant-buffer dwords and the part, each times a number, and a number
+        kWhole,      // a sum of constant-buffer dwords, the part and the instance's number, each times a number, and a number
         kNumber,     // a float: a register of the recipe
         kComposite,  // several values
         kPointer,    // a variable, or a place in one
@@ -44,7 +44,7 @@ struct Value {
     u32 bits = 0;                         // kKnown; kWhole: the number added
     std::uint8_t location = 0, dword = 0, shift = 0, width = 0;  // kField
     bool sign = false;
-    u32 part_step = 0;                    // kWhole
+    u32 part_step = 0, instance_step = 0;  // kWhole (a dword not used yet: instance_step of its place)
     std::vector<std::pair<u32, u32>> of;  // kWhole: (Recipe::wholes' index, its factor)
     // A dword of a constant buffer not used yet: a load, a whole number or a float by what reads it (kWhole with `raw`).
     bool raw = false;
@@ -97,8 +97,8 @@ public:
             rounds[s.dst] = std::max(rounds[s.k] + rounds[s.a] + 1, rounds[s.c]) + 1 + m_more_rounds[k];
             if (rounds[s.dst] > kMostRounds) return fail(why, "too many steps one after another");
         }
-        for (const Recipe::Whole& x : m_out.wholes) m_out.buffers |= 1u << x.buffer;
-        for (const Recipe::Load& x : m_out.loads) m_out.buffers |= 1u << x.buffer;
+        for (const Recipe::Whole& x : m_out.wholes) m_out.buffers |= 1u << x.buffer, m_out.by_instance |= x.instance_step != 0;
+        for (const Recipe::Load& x : m_out.loads) m_out.buffers |= 1u << x.buffer, m_out.by_instance |= x.instance_step != 0;
         return true;
     }
 
@@ -478,7 +478,13 @@ private:
         if (p.kind != Value::kPointer) return none(p.kind == Value::kNone ? p.why : "a load through a value");
         const Variable& var = m_variables[p.variable];
         if (var.storage == 1 /* Input */) {
-            if (var.builtin != ~0u) return none("the vertex's or the instance's number");
+            if (var.builtin == 43 /* InstanceIndex */ && p.path.empty()) {
+                Value v;
+                v.kind = Value::kWhole;
+                v.instance_step = 1;
+                return v;
+            }
+            if (var.builtin != ~0u) return none("the vertex's number");
             if (var.location == ~0u || var.location > 31 || p.path.size() > 1) return none("an input without a location");
             const auto pt = m_types.find(var.type);
             const auto t = pt == m_types.end() ? m_types.end() : m_types.find(pt->second.b);
@@ -523,13 +529,14 @@ private:
         v.kind = Value::kWhole;
         v.raw = true;
         v.buffer = static_cast<u32>(k);
-        if (at.kind == Value::kKnown) {
+        if (at.kind == Value::kKnown || (!at.part_step && at.of.empty())) {
             v.at = at.bits;
+            v.instance_step = at.instance_step;
             return v;
         }
-        // At a place the draw or the part decides: only ever a float.
+        // At a place the draw's constants or the part decide: only ever a float.
         if (at.of.size() > 2) return none("a place of three numbers");
-        Recipe::Load l{v.buffer, at.bits, at.part_step, -1, -1, 0, 0};
+        Recipe::Load l{v.buffer, at.bits, at.part_step, at.instance_step, -1, -1, 0, 0};
         if (!at.of.empty()) l.a = static_cast<std::int32_t>(at.of[0].first), l.a_step = at.of[0].second;
         if (at.of.size() > 1) l.b = static_cast<std::int32_t>(at.of[1].first), l.b_step = at.of[1].second;
         return reg(loaded(l));
@@ -587,7 +594,7 @@ private:
         return v;
     }
 
-    // A value as a whole number: a sum the recipe can work out for a draw and a part.
+    // A value as a whole number: a sum the recipe can work out for a draw, a part and an instance.
     Value whole(const Value& x) {
         if (x.kind == Value::kKnown || x.kind == Value::kNone) return x;
         if (x.kind == Value::kField) {
@@ -608,8 +615,10 @@ private:
         Value v;
         v.kind = Value::kWhole;
         std::size_t k = 0;
-        while (k < m_out.wholes.size() && (m_out.wholes[k].buffer != x.buffer || m_out.wholes[k].at != x.at)) ++k;
-        if (k == m_out.wholes.size()) m_out.wholes.push_back({x.buffer, x.at});
+        while (k < m_out.wholes.size() &&
+               (m_out.wholes[k].buffer != x.buffer || m_out.wholes[k].at != x.at || m_out.wholes[k].instance_step != x.instance_step))
+            ++k;
+        if (k == m_out.wholes.size()) m_out.wholes.push_back({x.buffer, x.at, x.instance_step});
         v.of.push_back({static_cast<u32>(k), 1});
         return v;
     }
@@ -623,6 +632,7 @@ private:
         v.bits += o.bits;
         if (o.kind == Value::kKnown) return v;
         v.part_step += o.part_step;
+        v.instance_step += o.instance_step;
         for (const auto& [w, f] : o.of) {
             bool met = false;
             for (auto& t : v.of)
@@ -638,6 +648,7 @@ private:
         Value v = x;
         v.bits *= by;
         v.part_step *= by;
+        v.instance_step *= by;
         for (auto& t : v.of) t.second *= by;
         return v;
     }
@@ -653,7 +664,7 @@ private:
             m_out.position = x.location;
             return reg(static_cast<std::uint16_t>(Recipe::kX + x.dword));
         case Value::kWhole:
-            if (x.raw) return reg(loaded({x.buffer, x.at, 0, -1, -1, 0, 0}));
+            if (x.raw) return reg(loaded({x.buffer, x.at, 0, x.instance_step, -1, -1, 0, 0}));
             return none("a whole number's bits as a float");
         default: return none("several values where one is asked for");
         }
@@ -681,7 +692,8 @@ private:
         for (std::size_t k = 0; k < m_slots.size(); ++k) {
             if (m_slots[k].kind != Slot::kLoad) continue;
             const Recipe::Load& o = m_out.loads[m_slots[k].index];
-            if (o.buffer == l.buffer && o.at == l.at && o.part_step == l.part_step && o.a == l.a && o.b == l.b && o.a_step == l.a_step && o.b_step == l.b_step)
+            if (o.buffer == l.buffer && o.at == l.at && o.part_step == l.part_step && o.instance_step == l.instance_step && o.a == l.a && o.b == l.b &&
+                o.a_step == l.a_step && o.b_step == l.b_step)
                 return static_cast<std::uint16_t>(Recipe::kFirstFree + k);
         }
         m_out.loads.push_back(l);
@@ -734,7 +746,7 @@ bool read(const std::vector<std::uint32_t>& spirv, const std::vector<std::uint32
     return Reader(spirv, bindings, shape, out).run(why);
 }
 
-bool evaluate(const Recipe& r, const Buffer* buffers, std::uint32_t part, Matrix& out) {
+bool evaluate(const Recipe& r, const Buffer* buffers, std::uint32_t part, std::uint32_t instance, Matrix& out) {
     F4 at[Recipe::kMostRegisters], sum[Recipe::kMostRegisters];
     at[0] = sum[0] = F4{0, 0, 0, 0};
     at[1] = sum[1] = F4{0, 0, 0, 1};
@@ -750,12 +762,13 @@ bool evaluate(const Recipe& r, const Buffer* buffers, std::uint32_t part, Matrix
     if (r.wholes.size() > 8) return false;
     for (std::size_t k = 0; k < r.wholes.size(); ++k) {
         const Buffer& b = buffers[r.wholes[k].buffer];
-        if (r.wholes[k].at >= b.dwords) return false;
-        std::memcpy(&whole[k], static_cast<const std::uint32_t*>(b.bytes) + r.wholes[k].at, 4);
+        const std::uint32_t place = r.wholes[k].at + r.wholes[k].instance_step * instance;
+        if (place >= b.dwords) return false;
+        std::memcpy(&whole[k], static_cast<const std::uint32_t*>(b.bytes) + place, 4);
     }
     for (const Recipe::Load& l : r.loads) {
         const Buffer& b = buffers[l.buffer];
-        std::uint32_t place = l.at + l.part_step * part;
+        std::uint32_t place = l.at + l.part_step * part + l.instance_step * instance;
         if (l.a >= 0) place += whole[l.a] * l.a_step;
         if (l.b >= 0) place += whole[l.b] * l.b_step;
         if (place >= b.dwords) return false;

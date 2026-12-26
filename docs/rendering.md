@@ -798,7 +798,9 @@ position it puts out to the constants and the vertex that position is made of
 matrices - it bends a mesh over bones, or waves it in the wind, or writes to
 memory - has its meshes drawn whole. The matrices are worked out of the
 constants the draw itself is given, so it holds for a plugin's camera as for the
-game's. A triangle wholly past one side of the screen covers no pixel, so the
+game's. Of an object the game draws in several copies at once, each copy is
+looked at by itself: the shader finds a copy's matrix by the copy's number, and
+so does this. A triangle wholly past one side of the screen covers no pixel, so the
 picture stays the same and the GPU is spared vertices it would have thrown away.
 A draw recorded ahead of its place notes which constant buffers its choice rests
 on, and is drawn whole after all if one of them has been written since. Draws
@@ -811,7 +813,11 @@ Yharnam, 4.7% in the Nightmare of Mensis, 5.1% in the Forbidden Woods and 3.7%
 in the Cathedral Ward at 1280x800, and 1.6 to 2.4% more in the first three at
 960x600 with Model detail Low, the 60 fps profile's settings. The Deck is held
 by its 15 W there, so part of the work saved is saved as power: its GPU ran at a
-lower clock with it on. Other GPUs have not been measured yet.
+lower clock with it on. Objects drawn in several copies at once were still drawn
+whole then; cutting them too brought another 0.06 to 0.08 ms a frame in four
+places. In a run through twelve places with the camera turning,
+`BBHOST_MESH_RUNS=2` found none of 2.7 million cut draws to have lost anything
+that would have been seen. Other GPUs have not been measured yet.
 
 **Triangles the driver leaves out.** Mesa's driver for AMD cards goes on from
 there: from the RX 5000 series on, and on the Steam Deck, it has the vertex

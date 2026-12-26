@@ -79,12 +79,15 @@ void record_left_out(VkCommandBuffer cmd, const DrawCall& call, const VkViewport
         vkCmdSetViewport(cmd, 0, 1, &v);
         ++c.in_front;
     }
-    std::uint32_t at = 0;
-    for (std::uint32_t n = 0; n <= call.nranges; ++n) {
-        const std::uint32_t end = n < call.nranges ? call.ranges[n].first : call.count;
-        if (end > at) vkCmdDrawIndexed(cmd, end - at, call.instances, at, call.vertex_offset, 0);
-        c.triangles += (end - at) / 3;
-        if (n < call.nranges) at = end + call.ranges[n].count;
+    std::uint32_t n = 0;
+    for (std::uint32_t instance = 0; instance < call.instances; ++instance) {
+        for (std::uint32_t at = 0; at < call.count;) {
+            const bool drawn = n < call.nranges && call.ranges[n].instance == instance;
+            const std::uint32_t end = drawn ? call.ranges[n].first : call.count;
+            if (end > at) vkCmdDrawIndexed(cmd, end - at, 1, at, call.vertex_offset, instance);
+            c.triangles += (end - at) / 3;
+            at = drawn ? end + call.ranges[n++].count : end;
+        }
     }
     if (in_front) vkCmdSetViewport(cmd, 0, 1, viewport);
     if (c.pool) vkCmdEndQuery(cmd, c.pool, k);

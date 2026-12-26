@@ -3013,17 +3013,23 @@ const bool g_render_min = [] {
     return e && e[0] == '1';
 }();
 
-// A draw of some ranges of its index list, in the list's order: in one call where the device has VK_EXT_multi_draw.
+// A draw of some ranges of its index list, instance by instance and in the list's order: what is left of an instance in one
+// call where the device has VK_EXT_multi_draw.
 void record_draw_ranges(VkCommandBuffer cmd, const DrawCall& c) {
-    static_assert(sizeof(mesh_runs::Range) == sizeof(VkMultiDrawIndexedInfoEXT) && offsetof(mesh_runs::Range, first) == offsetof(VkMultiDrawIndexedInfoEXT, firstIndex) &&
-                  offsetof(mesh_runs::Range, count) == offsetof(VkMultiDrawIndexedInfoEXT, indexCount) &&
-                  offsetof(mesh_runs::Range, base) == offsetof(VkMultiDrawIndexedInfoEXT, vertexOffset));
-    if (c.nranges > 1 && g.cmd_draw_multi_indexed) {
-        g.cmd_draw_multi_indexed(cmd, c.nranges, reinterpret_cast<const VkMultiDrawIndexedInfoEXT*>(c.ranges), c.instances, 0, sizeof(VkMultiDrawIndexedInfoEXT),
-                                 nullptr);
-        return;
+    using mesh_runs::Range;
+    static_assert(offsetof(Range, first) == offsetof(VkMultiDrawIndexedInfoEXT, firstIndex) && offsetof(Range, count) == offsetof(VkMultiDrawIndexedInfoEXT, indexCount) &&
+                  offsetof(Range, base) == offsetof(VkMultiDrawIndexedInfoEXT, vertexOffset) && sizeof(Range) % 4 == 0);
+    for (const Range *r = c.ranges, *const end = r + c.nranges; r != end;) {
+        const Range* next = c.instances > 1 ? r + 1 : end;
+        while (next != end && next->instance == r->instance) ++next;
+        if (next - r > 1 && g.cmd_draw_multi_indexed) {
+            g.cmd_draw_multi_indexed(cmd, static_cast<std::uint32_t>(next - r), reinterpret_cast<const VkMultiDrawIndexedInfoEXT*>(r), 1, r->instance, sizeof(Range),
+                                     nullptr);
+        } else {
+            for (const Range* k = r; k != next; ++k) vkCmdDrawIndexed(cmd, k->count, 1, k->first, k->base, k->instance);
+        }
+        r = next;
     }
-    for (std::uint32_t k = 0; k < c.nranges; ++k) vkCmdDrawIndexed(cmd, c.ranges[k].count, c.instances, c.ranges[k].first, c.ranges[k].base, 0);
 }
 
 void record_draw_call(VkCommandBuffer cmd, const DrawCall& c, const VkViewport* viewport) {

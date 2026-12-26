@@ -239,14 +239,21 @@ void views(Rng& g, const Made& m, const Mesh& mesh, int rounds, Total& t) {
             matrices[mesh.parts[p]] = product(vp, place);
             CHECK(vertex_affine::planes(matrices[mesh.parts[p]], mesh.reach, planes[p]));
         }
-        std::vector<Range> kept = {{7, 7, 7}};
-        keep(mesh, planes.data(), m.s.base, kept);
+        const u32 instance = g.below(9);
+        std::vector<Range> kept;
+        keep(mesh, planes.data(), m.s.base, instance, kept);
         ++t.draws;
+        // Behind what is there already, and never joined to it, not even to a range that ends where the first begins.
+        std::vector<Range> more = {{5, (kept.empty() ? 0 : kept[0].first) - 5, m.s.base, instance}};
+        const Range there = more[0];
+        keep(mesh, planes.data(), m.s.base, instance, more);
+        CHECK(more.size() == kept.size() + 1 && !std::memcmp(&more[0], &there, sizeof there) &&
+              (kept.empty() || !std::memcmp(&more[1], kept.data(), kept.size() * sizeof there)));
         const u32 end = m.s.count / 3 * 3;
         std::vector<bool> drawn(end / 3);
         u32 after = 0;
         for (std::size_t r = 0; r < kept.size(); ++r) {
-            CHECK(kept[r].base == m.s.base && kept[r].count && kept[r].first % (3 * kRun) == 0 && kept[r].first + kept[r].count <= end);
+            CHECK(kept[r].base == m.s.base && kept[r].instance == instance && kept[r].count && kept[r].first % (3 * kRun) == 0 && kept[r].first + kept[r].count <= end);
             CHECK(kept[r].count % (3 * kRun) == 0 || kept[r].first + kept[r].count == end);
             CHECK(r == 0 || kept[r].first > after);  // (one that begins where the last ended would be part of it)
             after = kept[r].first + kept[r].count;
@@ -475,8 +482,9 @@ void cost() {
     const auto ns = [](auto a, auto b) { return std::chrono::duration<double, std::nano>(b - a).count(); };
     double best = 1e30;
     for (int k = 0; k < 400; ++k) {
+        kept.clear();
         const auto t2 = clock::now();
-        keep(mesh, planes.data(), 0, kept);
+        keep(mesh, planes.data(), 0, 0, kept);
         best = std::min(best, ns(t2, clock::now()));
     }
     std::printf("mesh_runs_test: %.1f ns a triangle to make, %.1f ns a piece to ask about (%zu pieces, %zu ranges)\n", ns(t0, t1) / mesh.triangles,
@@ -487,7 +495,7 @@ void cost() {
 }  // namespace
 
 int main() {
-    static_assert(sizeof(Piece) == 32 && sizeof(Range) == 12);
+    static_assert(sizeof(Piece) == 32 && sizeof(Range) == 16);
     fields();
     meshes();
     refusals();

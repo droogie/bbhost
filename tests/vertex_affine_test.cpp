@@ -61,6 +61,7 @@ public:
         std::map<u32, std::vector<u32>> buffers;   // by binding of set 2
         std::vector<u32> parameters;               // the parameters block, 128 dwords
         std::map<u32, std::vector<u32>> vertex;    // by location, the attribute's dwords
+        u32 instance = 0;                          // gl_InstanceIndex
     };
     explicit Direct(const Module& m) {
         for (std::size_t i = 5; i < m.size();) {
@@ -120,7 +121,7 @@ private:
         const auto [type, storage] = m_vars[p];
         const u32 pointee = m_defs[type][3];
         if (storage == 1) {
-            if (m_dec.count({p, 11})) return fail("a builtin");
+            if (m_dec.count({p, 11})) return m_dec[{p, 11}] == 43 ? std::vector<u32>{m_in->instance} : fail("a builtin");
             const auto a = m_in->vertex.find(m_dec[{p, 30}]);
             if (a == m_in->vertex.end()) return fail("an attribute that is not given");
             std::vector<u32> v = a->second;
@@ -230,7 +231,7 @@ const char* const kHead = R"(
                OpCapability PhysicalStorageBufferAddresses
           %1 = OpExtInstImport "GLSL.std.450"
                OpMemoryModel PhysicalStorageBuffer64 GLSL450
-               OpEntryPoint Vertex %main "main" %params %like_params %cb0 %cb2 %cb3 %word %in0 %in1 %gl_Position %gl_VertexIndex %other
+               OpEntryPoint Vertex %main "main" %params %like_params %cb0 %cb2 %cb3 %word %in0 %in1 %gl_Position %gl_VertexIndex %gl_InstanceIndex %other
                OpDecorate %arr4 ArrayStride 16
                OpDecorate %arrblock ArrayStride 16
                OpDecorate %P Block
@@ -266,6 +267,7 @@ const char* const kHead = R"(
                OpDecorate %fs1 SpecId 65
                OpDecorate %gl_Position BuiltIn Position
                OpDecorate %gl_VertexIndex BuiltIn VertexIndex
+               OpDecorate %gl_InstanceIndex BuiltIn InstanceIndex
                OpDecorate %other Location 0
        %void = OpTypeVoid
        %bool = OpTypeBool
@@ -330,6 +332,7 @@ const char* const kHead = R"(
         %in1 = OpVariable %pi_u4 Input
 %gl_Position = OpVariable %po_v4 Output
 %gl_VertexIndex = OpVariable %pi_u Input
+%gl_InstanceIndex = OpVariable %pi_u Input
       %other = OpVariable %po_v4 Output
        %main = OpFunction %void None %fn
       %entry = OpLabel
@@ -378,6 +381,19 @@ struct Text {
     std::string parameter(u32 member, u32 n) {
         return op("OpLoad %u " + op("OpAccessChain %pu_u %params " + constant(member) + " " + constant(n / 4) + " " + constant(n % 4)));
     }
+    std::string rows(const std::string& row) {  // the dword of cb2 where that row of it begins, by its stride and its bias
+        const std::string line = op("OpIMul %u " + row + " " + op("OpShiftRightLogical %u " + parameter(2, 1) + " %u2"));
+        return op("OpIAdd %u " + parameter(1, 1) + " " + line);
+    }
+    std::string storage(const std::string& dword) { return op("OpLoad %u " + op("OpAccessChain %ps_u %cb2 %u0 " + dword)); }
+    std::string instance() { return op("OpLoad %u %gl_InstanceIndex"); }
+    // What the game's stages of meshes drawn several times over begin with: the instance's record, `wide` rows long, says in
+    // the first dword of its row `row` where its parts begin. (The records lie behind the palette here, from row kRecords on.)
+    std::string record(u32 wide, u32 row) {
+        const std::string at = op("OpIAdd %u " + op("OpIMul %u " + instance() + " " + constant(wide)) + " " + constant(kRecords + row));
+        return storage(rows(at));
+    }
+    static constexpr u32 kRecords = 1024;
     std::string choose(const std::string& c, const std::string& a, const std::string& b, const char* type = "%u") {
         return op(std::string("OpSelect ") + type + " " + c + " " + a + " " + b);
     }
@@ -515,6 +531,8 @@ void view_stage(Text& t, const World& at, int pos_x_twice = 0) {
     t.position(clip[0], clip[1], clip[2], clip[3]);
 }
 
+constexpr u32 kInstances = 8;
+
 // The numbers a stage reads: every constant buffer 16,384 dwords.
 struct Numbers {
     Direct::Inputs direct;
@@ -528,7 +546,7 @@ Numbers numbers_of(const std::vector<u32>& bindings, const vertex_affine::Shape&
         std::vector<u32> b(16384);
         for (u32& x : b) x = as_bits(g.in(-2.0f, 2.0f));
         for (const auto& w : r.wholes)
-            if (w.buffer == k) b[w.at] = g.below(5);
+            for (u32 i = 0; w.buffer == k && i < kInstances; ++i) b[w.at + i * w.instance_step] = g.below(5);
         // A storage buffer is bound from where its bytes' block begins, the rest in its bias: the recipe is given the buffer
         // from its own first dword.
         if (shifted && k < 16 && bindings[k] < 122) bias[k] = pad[k] = 4 * g.below(16);
@@ -576,13 +594,14 @@ void compare(Direct& direct, Numbers& n, const vertex_affine::Recipe& r, Rng& g,
         for (u32 l = 0; l < 16; ++l) v[l] = {as_bits(g.in(-50, 50)), as_bits(g.in(-50, 50)), as_bits(g.in(-50, 50)), as_bits(g.in(-50, 50))};
         const u32 part = r.part < 0 ? 0 : g.below(1u << std::min<u32>(r.part_bits, 8));
         if (r.part >= 0) set_part(v[static_cast<u32>(r.part)], r, part);
+        const u32 instance = n.direct.instance = g.below(kInstances);
         float a[4];
         if (!direct.run(n.direct, a)) {
             if (++g_failures < 40) std::fprintf(stderr, "%s: the stage could not be followed: %s\n", name, direct.bad().c_str());
             return;
         }
         vertex_affine::Matrix m;
-        if (!vertex_affine::evaluate(r, n.buffers.data(), part, m)) {
+        if (!vertex_affine::evaluate(r, n.buffers.data(), part, instance, m)) {
             if (++g_failures < 40) std::fprintf(stderr, "%s: the recipe gives nothing\n", name);
             return;
         }
@@ -609,14 +628,15 @@ constexpr double kWide = 1 + 1.0 / 256;
 void boxes(Direct& direct, Numbers& n, const vertex_affine::Recipe& r, Rng& g, u32 parts, const float cam[3], int rounds, Totals& t) {
     for (int k = 0; k < rounds; ++k) {
         const u32 part = r.part < 0 ? 0 : g.below(parts);
+        const u32 instance = n.direct.instance = g.below(kInstances);
         vertex_affine::Box b;
         for (int a = 0; a < 3; ++a) {
-            b.middle[a] = (r.part < 0 ? cam[a] : 0.0f) + g.in(-60, 60);
+            b.middle[a] = (r.part < 0 && !r.by_instance ? cam[a] : 0.0f) + g.in(-60, 60);
             b.half[a] = std::pow(10.0f, g.in(-2, 1.5f));
         }
         vertex_affine::Matrix m;
         vertex_affine::Planes p;
-        CHECK(vertex_affine::evaluate(r, n.buffers.data(), part, m));
+        CHECK(vertex_affine::evaluate(r, n.buffers.data(), part, instance, m));
         if (k & 1) {  // one that all but touches a side: moved along its normal until its farthest corner lies there
             const int side = static_cast<int>(g.below(4));
             const double sign = side % 2 ? -1 : 1;
@@ -675,11 +695,12 @@ struct Expect {
     int part = -1;
     u32 dword = 0, shift = 0, bits = 0;
     u32 buffers = 0, words3 = 0;  // 0: cb3 alone, and cb0 and cb2 with a part
+    bool by_instance = false;
 };
 bool same(const vertex_affine::Recipe& a, const vertex_affine::Recipe& b) {
     const auto bytes = [](const auto& x, const auto& y) { return x.size() == y.size() && (x.empty() || std::memcmp(x.data(), y.data(), x.size() * sizeof(x[0])) == 0); };
     return a.position == b.position && a.part == b.part && a.part_dword == b.part_dword && a.part_shift == b.part_shift && a.part_bits == b.part_bits &&
-           a.buffers == b.buffers && bytes(a.constants, b.constants) && bytes(a.wholes, b.wholes) && bytes(a.loads, b.loads) && bytes(a.steps, b.steps) &&
+           a.buffers == b.buffers && a.by_instance == b.by_instance && bytes(a.constants, b.constants) && bytes(a.wholes, b.wholes) && bytes(a.loads, b.loads) && bytes(a.steps, b.steps) &&
            std::memcmp(a.out, b.out, sizeof a.out) == 0;
 }
 // A draw whose shape differs only in words the recipe did not say it read must get the same recipe.
@@ -707,7 +728,7 @@ void good(const char* name, const std::function<void(Text&)>& body, const vertex
         ++g_failures;
         return;
     }
-    CHECK(r.position == 0 && r.part == e.part);
+    CHECK(r.position == 0 && r.part == e.part && r.by_instance == e.by_instance);
     if (e.part >= 0) CHECK(r.part_dword == e.dword && r.part_shift == e.shift && r.part_bits == e.bits);
     if (r.formats_read != formats || r.strides_read != strides || r.w3_read != e.words3) {
         std::fprintf(stderr, "%s: it read formats %x, strides %x, words 3 %x\n", name, r.formats_read, r.strides_read, r.w3_read);
@@ -721,7 +742,7 @@ void good(const char* name, const std::function<void(Text&)>& body, const vertex
         Numbers n = numbers_of(kBindings, shape, r, g, true);
         compare(direct, n, r, g, 40, g_totals, name);
         float cam[3];
-        place_world(n, g, 40, cam);
+        place_world(n, g, 100, cam);
         boxes(direct, n, r, g, 30, cam, 60, g_totals);
     }
 }
@@ -803,6 +824,69 @@ void by_hand() {
         view_stage(t, w);
     }, bytes, {-1, 0, 0, 0, 5}, 1, 0);
 
+    // Drawn several times at once: which rows are read rests on the instance's number.
+    const auto placed = [](Text& t, const std::function<std::string(const std::string& base)>& place) { return world_stage(t, true, 3, "", place); };
+    const Expect many{1, 0, 24, 8, 6, 0, true}, alone{-1, 0, 0, 0, 6, 0, true};
+    good("an instance's record", [&](Text& t) {
+        view_stage(t, placed(t, [&](const std::string&) { return t.op("OpIAdd %u " + t.component(1, 3) + " " + t.record(13, 5)); }));
+    }, bytes, many, 3, 2);
+    good("rows of 32 bytes and an instance's record", [&](Text& t) {
+        view_stage(t, placed(t, [&](const std::string&) { return t.op("OpIAdd %u " + t.component(1, 3) + " " + t.record(13, 5)); }));
+    }, shape_of(kFloat3, kBytes, 32), many, 3, 2);
+    good("its number beside the part and the draw's", [&](Text& t) {
+        view_stage(t, placed(t, [&](const std::string& base) {
+            const std::string n = t.instance(), five = t.op("OpIAdd %u " + t.op("OpIMul %u " + n + " %u5") + " " + n);
+            return t.op("OpIAdd %u " + t.op("OpIAdd %u " + base + " " + t.component(1, 3)) + " " + t.op("OpISub %u " + five + " " + t.op("OpIMul %u " + n + " %u2")));
+        }));
+    }, bytes, {1, 0, 24, 8, 7, 0, true}, 3, 2);
+    good("its number alone", [&](Text& t) { view_stage(t, placed(t, [&](const std::string&) { return t.instance(); })); }, bytes, alone, 1, 2);
+    good("its own place, in floats", [&](Text& t) {
+        World w = world_stage(t, true);
+        w.x = t.op("OpFAdd %f " + w.x + " " + t.bits(t.record(4, 0)));
+        w.z = t.op("OpFAdd %f " + w.z + " " + t.bits(t.record(7, 0)));
+        view_stage(t, w);
+    }, bytes, {1, 0, 24, 8, 7, 0, true}, 3, 2);
+    good("two of its records", [&](Text& t) {  // (the first of either lies at the same place)
+        const auto by = [&](u32 wide) { return placed(t, [&](const std::string&) { return t.op("OpIAdd %u " + t.component(1, 3) + " " + t.record(wide, 5)); }); };
+        const World a = by(13), b = by(7);
+        view_stage(t, {a.x, b.x, a.z});
+    }, bytes, many, 3, 2);
+    good("two rows by its number", [&](Text& t) {
+        const auto by = [&](const char* times) { return placed(t, [&](const std::string&) { return t.op("OpIMul %u " + t.instance() + " " + times); }); };
+        const World a = by("%u2"), b = by("%u5");
+        view_stage(t, {a.x, b.x, a.z});
+    }, bytes, alone, 1, 2);
+    good("its number, of no use to the position", [&](Text& t) {
+        view_stage(t, world_stage(t, true));
+        t.put("OpStore %other " + t.op("OpCompositeConstruct %v4 " + t.bits(t.record(13, 5)) + " %f0 %f0 %f0"));
+    }, bytes, fourth, 3, 2);
+    good("its number times nothing", [&](Text& t) {
+        view_stage(t, placed(t, [&](const std::string& base) {
+            return t.op("OpIAdd %u " + t.op("OpIAdd %u " + base + " " + t.component(1, 3)) + " " + t.op("OpIMul %u " + t.instance() + " %u0"));
+        }));
+    }, bytes, fourth, 3, 2);
+    bad("the instance's number as a number", [](Text& t) {
+        World w = world_stage(t, true);
+        w.y = t.op("OpFAdd %f " + w.y + " " + t.op("OpConvertUToF %f " + t.instance()));
+        view_stage(t, w);
+    }, bytes, "a whole number made a float");
+    bad("its bits as a number", [](Text& t) {
+        World w = world_stage(t, true);
+        w.y = t.op("OpFAdd %f " + w.y + " " + t.bits(t.instance()));
+        view_stage(t, w);
+    }, bytes, "a whole number's bits as a float");
+    bad("every other instance", [&](Text& t) {
+        view_stage(t, placed(t, [&](const std::string& base) {
+            return t.op("OpIAdd %u " + t.op("OpIAdd %u " + base + " " + t.component(1, 3)) + " " + t.op("OpShiftRightLogical %u " + t.instance() + " %u1"));
+        }));
+    }, bytes, "bits of a number that is worked out");
+    bad("a record the part picks", [&](Text& t) {
+        view_stage(t, placed(t, [&](const std::string&) { return t.storage(t.rows(t.op("OpIAdd %u " + t.component(1, 3) + " " + t.constant(Text::kRecords)))); }));
+    }, bytes, "a float as a whole number");
+    bad("a record its record picks", [&](Text& t) {
+        view_stage(t, placed(t, [&](const std::string&) { return t.storage(t.rows(t.op("OpIAdd %u " + t.record(13, 5) + " " + t.constant(Text::kRecords)))); }));
+    }, bytes, "a float as a whole number");
+
     bad("the vertex times itself", [](Text& t) { view_stage(t, world_stage(t, true), 1); }, bytes, "the vertex times the vertex");
     bad("a wave", [](Text& t) {
         World w = world_stage(t, true);
@@ -813,7 +897,7 @@ void by_hand() {
         World w = world_stage(t, true);
         w.y = t.op("OpFAdd %f " + w.y + " " + t.op("OpConvertUToF %f " + t.op("OpLoad %u %gl_VertexIndex")));
         view_stage(t, w);
-    }, bytes, "the vertex's or the instance's number");
+    }, bytes, "the vertex's number");
     bad("the vertex chooses", [](Text& t) {
         World w = world_stage(t, true);
         w.y = t.choose(t.op("OpIEqual %bool " + t.component(1, 0) + " %u5"), w.y, w.x, "%f");
@@ -1064,26 +1148,26 @@ void short_buffers() {
     vertex_affine::Matrix out;
     std::vector<vertex_affine::Buffer> b = n.buffers;
     b[1].dwords = (2 + 7) * 12 + 12;
-    CHECK(vertex_affine::evaluate(r, b.data(), 7, out));
-    CHECK(!vertex_affine::evaluate(r, b.data(), 8, out));  // a part past the palette's end
+    CHECK(vertex_affine::evaluate(r, b.data(), 7, 0, out));
+    CHECK(!vertex_affine::evaluate(r, b.data(), 8, 0, out));  // a part past the palette's end
     b[1].dwords -= 1;
-    CHECK(!vertex_affine::evaluate(r, b.data(), 7, out));
+    CHECK(!vertex_affine::evaluate(r, b.data(), 7, 0, out));
     b = n.buffers;
     b[0].dwords = 20;
-    CHECK(!vertex_affine::evaluate(r, b.data(), 0, out));
+    CHECK(!vertex_affine::evaluate(r, b.data(), 0, 0, out));
     b = n.buffers;
     b[2] = {};
-    CHECK(!vertex_affine::evaluate(r, b.data(), 0, out));
+    CHECK(!vertex_affine::evaluate(r, b.data(), 0, 0, out));
     float* view = const_cast<float*>(static_cast<const float*>(n.buffers[2].bytes));
     const float reach[3] = {1, 1, 1};
     for (const float f : {INFINITY, -INFINITY, NAN, 1e36f}) {
         const float was = view[16];
         view[16] = f;
-        CHECK(!vertex_affine::evaluate(r, n.buffers.data(), 0, out));
+        CHECK(!vertex_affine::evaluate(r, n.buffers.data(), 0, 0, out));
         view[16] = was;
     }
     vertex_affine::Planes p;
-    CHECK(vertex_affine::evaluate(r, n.buffers.data(), 0, out) && vertex_affine::planes(out, reach, p));
+    CHECK(vertex_affine::evaluate(r, n.buffers.data(), 0, 0, out) && vertex_affine::planes(out, reach, p));
     for (const float f : {INFINITY, NAN, 1e36f}) {
         vertex_affine::Matrix m = out;
         m.sum[0][0] = f;
@@ -1095,6 +1179,49 @@ void short_buffers() {
     vertex_affine::planes(out, reach, p);
     const float lost[3] = {NAN, 0, 0}, here[3] = {0, 0, 0}, endless[3] = {INFINITY, INFINITY, INFINITY};
     CHECK(!vertex_affine::past(p, lost, reach) && !vertex_affine::past(p, here, endless));
+}
+
+// What each of the sums' numbers adds to a side's distance: those of a row weigh on the sides the row is in, the first three by the
+// mesh's reach.
+void shares() {
+    const float reach[3] = {2, 3, 5};
+    vertex_affine::Planes none;
+    CHECK(vertex_affine::planes(vertex_affine::Matrix{}, reach, none));
+    for (int row = 0; row < 4; ++row)
+        for (int k = 0; k < 4; ++k) {
+            vertex_affine::Matrix m{};
+            m.sum[row][k] = 4 / vertex_affine::kSlack;
+            vertex_affine::Planes p;
+            CHECK(vertex_affine::planes(m, reach, p));
+            for (int side = 0; side < 4; ++side) {
+                const double by = row == 3 ? 4 * kWide : row == side / 2 ? 4 : 0;
+                CHECK(std::fabs(p.d[side] - none.d[side] - by * (k < 3 ? reach[k] : 1)) < 1e-4);
+            }
+        }
+}
+
+// The same for what an instance reads: a record of its own, and rows by its number.
+void short_records() {
+    const vertex_affine::Shape shape = shape_of(kFloat3, kBytes);
+    vertex_affine::Matrix out;
+    Rng g;
+    for (const bool record : {true, false}) {
+        Text t;
+        view_stage(t, world_stage(t, true, 3, "", [&](const std::string&) { return record ? t.op("OpIAdd %u " + t.component(1, 3) + " " + t.record(13, 5)) : t.instance(); }));
+        vertex_affine::Recipe r;
+        CHECK(vertex_affine::read(assemble(t), kBindings, shape, r) && r.by_instance);
+        const Numbers n = numbers_of(kBindings, shape, r, g, false);
+        std::vector<vertex_affine::Buffer> b = n.buffers;
+        // The record: the first dword of row 13 x instance + 5 behind the palette; the rows: three to an instance, of four dwords.
+        const auto last = [&](u32 instance) { return record ? (Text::kRecords + 13 * instance + 5) * 4 : 12 * instance + 11; };
+        for (const u32 instance : {0u, 1u, 7u}) {
+            b[1].dwords = last(instance) + 1;
+            CHECK(vertex_affine::evaluate(r, b.data(), 0, instance, out));
+            CHECK(!vertex_affine::evaluate(r, b.data(), 0, instance + 1, out));
+            b[1].dwords -= 1;
+            CHECK(!vertex_affine::evaluate(r, b.data(), 0, instance, out));
+        }
+    }
 }
 
 // A folder of the game's own stages.
@@ -1199,6 +1326,8 @@ int main() {
     deepest();
     longest();
     short_buffers();
+    shares();
+    short_records();
     std::printf("vertex_affine_test: %d refused; %llu vertices the same both ways (worst %.3f of the slack), %llu boxes, %llu outside (%llu clearly)\n", g_refused,
                 static_cast<unsigned long long>(g_totals.vertices), g_totals.worst, static_cast<unsigned long long>(g_totals.boxes),
                 static_cast<unsigned long long>(g_totals.outside), static_cast<unsigned long long>(g_totals.clearly));

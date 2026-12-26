@@ -28472,13 +28472,14 @@ std::string host_gpu_merge_draws_report() {
 // ---- what of a world mesh is off the screen, left out of its draw (host/draw_runs.h) ----
 namespace {
 
-// Whether the draw is one to ask for: into the G-buffer, one instance of a list of enough triangles, and its vertex stage the
-// game's own and the last before the rasterizer. (Not with an edited shader: a mod's vertex stage may move a mesh as it likes,
+// Whether the draw is one to ask for: into the G-buffer, a list of enough triangles, and its vertex stage the game's own and
+// the last before the rasterizer. (Not with an edited shader: a mod's vertex stage may move a mesh as it likes,
 // and its pixel stage may count triangles. Not with a plugin's look, which moves the vertices after the stage has placed them.)
 bool runs_asked(const DrawState& s, const GpuDraw& d) {
-    return s.color[3] && s.depth && (s.depth_control & 6) == 6 && d.index_va && !d.indirect_va && d.instance_count == 1 &&
-           d.index_count >= 3 * mesh_table::kLeast && s.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && !s.rect && s.vte_cntl == 0x43f && !s.gs &&
-           !s.tess_hw && !t_tess && !hlsl_salted(s) && !look_twin(s.snap_cells);
+    return s.color[3] && s.depth && (s.depth_control & 6) == 6 && d.index_va && !d.indirect_va && d.instance_count &&
+           d.instance_count <= draw_runs::kMostInstances && d.index_count >= 3 * mesh_table::kLeast &&
+           s.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && !s.rect && s.vte_cntl == 0x43f && !s.gs && !s.tess_hw && !t_tess &&
+           !hlsl_salted(s) && !look_twin(s.snap_cells);
 }
 
 // At the splice of a draw whose mesh was cut: whether the buffer it rested on still holds the bytes it was cut by.
@@ -28537,6 +28538,7 @@ __attribute__((noinline)) void cut_draw(DrawCall& call, const GpuDraw& d, const 
     r.count = call.count;
     r.wide = d.index_type == 1;
     r.base = call.vertex_offset;
+    r.instances = call.instances;
     static thread_local draw_runs::Cut cut;
     if (!draw_runs::cut(r, cut)) return;
     call.cut = true;
