@@ -39,6 +39,7 @@
 #include "engine/gx_resources.h"
 #include "engine/hud_layout.h"
 #include "engine/live_resolution.h"
+#include "engine/scene_copy.h"
 #include "engine/gx_state.h"
 #include "log.h"
 
@@ -709,6 +710,14 @@ bool safe_read(std::uint64_t va, void* out, std::size_t n) {
                                  std::chrono::steady_clock::now() - t0).count()),
                              std::memory_order_relaxed);
     return ok;
+}
+
+// Something being recorded takes the texture of this descriptor (the scene's
+// copy is made where a draw of its view does: engine/scene_copy.h).
+inline void texture_taken(const void* words) {
+    std::uint32_t first;
+    std::memcpy(&first, words, 4);
+    scene_copy::read(first);
 }
 int tid() {
     static thread_local int t = static_cast<int>(host_thread_id());
@@ -1828,6 +1837,7 @@ GxRecordsPtr snapshot_records(const GxRec& r, bool scratch = false) {
             const int j = __builtin_ctzll(m);
             if (const std::uint64_t view = object(group + 0x80 + 8 * static_cast<std::uint64_t>(j), 0x30)) {
                 std::memcpy(s.obj_tex + j * 32, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(view + 0x10)), 32);
+                texture_taken(s.obj_tex + j * 32);
                 s.obj_tex_set |= 1ull << j;
                 s.obj_tex_id[j] = g_view_check ? check_object_words(view, s.obj_tex + j * 32, 0) : gx_object_id(view);
                 if (gxvk::census()) gxvk::census_view_bound(view, 3);
@@ -2581,6 +2591,7 @@ void apply_draw_swaps(const draw_hooks::Edits& e, const GxRec& r, GxDrawRecords&
             continue;
         }
         std::memcpy(s->obj_tex + w.slot * 32, words, sizeof words);
+        texture_taken(words);
         s->obj_tex_id[w.slot] = w.id;
         o.edited |= draw_hooks::kEditedSwap;
         draw_hooks::count_swapped(draw_hooks::kGx);
@@ -2757,7 +2768,8 @@ struct GuestCopy {
     // A whole texture copied (CopyResource): the generations of the textures
     // whose memory the copy starts at, 0 for anything else (host_gpu_copy_guest).
     std::uint64_t src_gen = 0, dst_gen = 0;
-    // BBHOST_GXVK_COPYBACK_CHECK: the upload heap's hand-outs so far as the GX thread recorded the copy-back.
+    // A copy-back (BBHOST_GXVK_COPYBACK_CHECK): the upload heap's hand-outs so far as the GX thread recorded it.
+    // CopyResource: whose view's copy of the scene it is (engine/scene_copy.h); 0: nobody's.
     std::uint64_t seq = 0;
     // Stage 4b.3a(i) (BBHOST_GXVK_HOMES, host/cb_capture.h): the copy-back's bytes captured at the resolve - its place in
     // the captures' ring and the piece the batch's captures are in (cb_capture::kNone: not captured).
@@ -2851,6 +2863,8 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
         }
     } else {
         GuestCopy one{f[4], f[2], ((f[0] >> 2) & 0xffffffffull) * 4};
+        scene_copy::read(static_cast<std::uint32_t>(one.src >> 8));
+        one.seq = scene_copy::copied(one.dst);
         // CopyResource of two textures reaches here as their memory: name both,
         // so the command processor copies their images by identity.
         if (const std::uint64_t sg = whole_texture_gen(one.src, one.bytes)) {
@@ -3380,6 +3394,7 @@ std::uint64_t native_copy_texture(const std::uint64_t* f) {
         g_icopy_format.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
+    texture_taken(c.src_tsharp);
     {
         GxResourceInfo ri;
         if (gx_resource_at(d.memory, 1, &ri) && ri.memory == d.memory) c.dst_gen = ri.gen;
@@ -3995,6 +4010,7 @@ Why stage(std::uint64_t ctx, std::uint64_t state, int k, int gnm, int d3d, std::
         const int t = __builtin_ctzll(m);
         const std::uint8_t* rec = tex_win ? tex_win + 32 * t : reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(arr + 4ull * (kTexDw + 8u * t)));
         std::memcpy(s.obj_tex + 32 * t, rec, 32);
+        texture_taken(rec);
         s.obj_tex_set |= 1ull << t;
         // The view's id where the view bound there still holds this T#: stage 2's entry by id (texture_view_by_id).
         std::uint32_t id = 0;
@@ -4770,6 +4786,7 @@ Why stage(ScaleformDraw& d, int k, std::uint64_t obj, std::uint64_t layout, GxSt
     for (int t = 0; t < 32; ++t) {
         if (const std::uint32_t* w = words(u16(0x22 + 2 * t), 8)) {
             std::memcpy(s.obj_tex + 32 * t, w, 32);
+            texture_taken(w);
             s.obj_tex_set |= 1ull << t;
             // A plane Scaleform made (Texture::Initialize) by its view's id while the T# is the one it was made with;
             // a T# over a live GX texture (the game's own) by the id its first binding made; others by their words.
@@ -5845,6 +5862,7 @@ bool snapshot_cs_records(std::uint64_t ctx, GxStageRecords& s, CsRecordsMiss* wh
         const int j = __builtin_ctzll(m);
         const std::uint64_t view = rd64(st + 0x1ef0 + 8 * static_cast<std::uint64_t>(j));
         if (view && safe_read(view + 0x10, s.obj_tex + j * 32, 32)) {
+            texture_taken(s.obj_tex + j * 32);
             s.obj_tex_set |= 1ull << j;
             s.obj_tex_id[j] = gx_object_id(view);
         }
@@ -6935,6 +6953,7 @@ void hle_gx_copy_token(std::uint64_t id) {
             refused = true;  // copies[i]: no version (or no renderer); not asked twice
         }
         const GuestCopy& c = copies[i++];
+        if (!c.back && !scene_copy::made(c.seq)) continue;  // the scene's copy, which no draw of its view reads
         ++ranges;
         bytes += c.bytes;
         if (!c.bytes ||

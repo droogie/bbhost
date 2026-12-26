@@ -4,6 +4,7 @@
 #include "core/portable.h"
 #include "core/host_clock.h"
 #include "engine/graphics_patch.h"
+#include "engine/scene_copy.h"
 #include "engine/rebirth.h"
 #include "engine/sound_wake.h"
 #include "engine/frame_rate.h"
@@ -862,6 +863,7 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
         if (const std::string r = rebirth_report(); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = graphics_glare_report(); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = unread_maps_report(); !r.empty()) host_log("  %s", r.c_str());
+        if (const std::string r = scene_copy::report(); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = host_gpu_post_tiles_report(false); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = host_gpu_glow_regions_report(false); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = host_gpu_merge_draws_report(); !r.empty()) host_log("  %s", r.c_str());

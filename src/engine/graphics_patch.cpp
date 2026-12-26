@@ -23,6 +23,7 @@
 #include "engine/font_handle_set.h"
 #include "engine/live_resolution.h"
 #include "engine/unread_maps.h"
+#include "engine/scene_copy.h"
 #include "engine/loading.h"
 #include "engine/menu_memory.h"
 #include "engine/sf_heap_probe.h"
@@ -2337,6 +2338,7 @@ bool unread_maps_comparing() {
 
 void unread_maps_draw(const char* pipeline, const std::uint64_t* colors, int ncolors, std::uint64_t depth, const std::uint64_t* sampled,
                       std::size_t nsampled) {
+    scene_copy::drawn(pipeline, sampled, nsampled);
     g_unread.draws.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(g_unread_mu);
     if (g_unread_images.empty()) return;
@@ -2490,6 +2492,46 @@ bool install_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t
     return true;
 }
 
+// ---- The scene's copy, for what bends the view (engine/scene_copy.h) -----------------
+//
+// sub_26b0c70(manager, context, _, renderer, items) runs a view. Its call at
+// 0x26b0e42 (sub_12c6f80) records the view's items, on this thread or by jobs
+// on GX's workers, and comes back once the last of them is done: behind it, all
+// the view draws is known. What they recorded is played at the frame's end.
+constexpr std::uint64_t kViewRun = 0x26b0c70;
+// push rbp; mov rbp, rsp; push r15..r12; push rbx; sub rsp, 0x3aa8
+constexpr std::uint8_t kViewRunPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+                                             0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0xa8, 0x3a, 0x00, 0x00};
+constexpr std::uint64_t kViewRecorded = 0x26b0e47;
+// mov rax, [r12+8]; mov rcx, [r13+0x160]; mov rdx, [r13+0x170]
+constexpr std::uint8_t kViewRecordedBytes[] = {0x49, 0x8b, 0x44, 0x24, 0x08, 0x49, 0x8b, 0x8d, 0x60, 0x01,
+                                               0x00, 0x00, 0x49, 0x8b, 0x95, 0x70, 0x01, 0x00, 0x00};
+constexpr std::uint64_t kSceneRenderer = 0x57b8450;  // the renderer's vtable (its constructor: sub_26c1050)
+std::uint64_t g_scene_renderer = 0;                  // and where it is loaded
+
+GUEST_ABI std::int64_t view_run_hook(std::uint64_t, const std::uint64_t* saved) {
+    const std::uint64_t renderer = saved[2];  // rcx
+    const bool known = renderer && guest_u64(renderer) == g_scene_renderer;
+    scene_copy::begin(known ? reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(renderer)) : nullptr);
+    return 0;
+}
+
+GUEST_ABI std::int64_t view_recorded_hook(std::uint64_t, const std::uint64_t*) {
+    scene_copy::recorded();
+    return 0;
+}
+
+void scene_copy_install(ElfImage* image) {
+    const auto at = [&](std::uint64_t bn) { return image->mem.slide + (bn - kPreferredGuestSlide); };
+    g_scene_renderer = at(kSceneRenderer);
+    const bool end = install_prologue_hook(image, at(kViewRecorded), kViewRecordedBytes, sizeof(kViewRecordedBytes),
+                                           reinterpret_cast<void*>(&view_recorded_hook), 0, nullptr, 0, false, true);
+    if (end && install_prologue_hook(image, at(kViewRun), kViewRunPrologue, sizeof(kViewRunPrologue), reinterpret_cast<void*>(&view_run_hook)))
+        return;
+    host_log("graphics: refused, 0x%llx is not %s (or no room for its hook); the scene's copy is made in every view",
+             static_cast<unsigned long long>(end ? kViewRun : kViewRecorded), end ? "the prologue of a view's run" : "what follows a view's recording");
+}
+
 // The small depths left out where nobody reads them: with the count of the
 // effects that do, or not at all.
 void small_depths_install(ElfImage* image) {
@@ -2609,7 +2651,10 @@ void live_install(ElfImage* image) {
                  "AO strength stays as the area has it",
                  static_cast<unsigned long long>(kSsaoDraw));
     }
-    if (unread_maps_mode() != unread_maps::kDrawn) small_depths_install(image);
+    if (unread_maps_mode() != unread_maps::kDrawn) {
+        small_depths_install(image);
+        scene_copy_install(image);
+    }
     if (post_tiles::mode_of(std::getenv("BBHOST_POST_TILES")) != post_tiles::kWhole) blur_count_install(image);
     if (!install_jump_hook(image, at(kFogUploadJump), at(kTableUpload), reinterpret_cast<void*>(&fog_upload_hook))) {
         host_log("graphics: refused, 0x%llx is not the fog table's jump to its upload (or no room for a stub); "

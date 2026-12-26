@@ -164,6 +164,7 @@ add_executable(bbhost
   src/engine/yebis.cpp
   src/engine/yebis_bind.cpp
   src/engine/graphics_patch.cpp
+  src/engine/scene_copy.cpp
   src/engine/font_handle_set.cpp
   src/engine/live_resolution.cpp
   src/engine/render_scale.cpp
@@ -1569,6 +1570,12 @@ if(UNIX)
   add_executable(unread_maps_test tests/unread_maps_test.cpp)
   target_include_directories(unread_maps_test PRIVATE src)
   add_test(NAME unread_maps_test COMMAND unread_maps_test)
+  # The scene's copy, left out of the views nobody reads it in (engine/scene_copy.h): the rule over views
+  # recorded and played in every order, against a model of the texture's contents.
+  add_executable(scene_copy_test tests/scene_copy_test.cpp src/engine/scene_copy.cpp)
+  target_include_directories(scene_copy_test PRIVATE src)
+  target_link_libraries(scene_copy_test PRIVATE Threads::Threads)
+  add_test(NAME scene_copy_test COMMAND scene_copy_test)
   # The sun shadow's blur by tiles (host/post_tiles.h): its rules, and the blur itself drawn both ways on the CPU.
   add_executable(post_tiles_test tests/post_tiles_test.cpp)
   target_include_directories(post_tiles_test PRIVATE src tests)

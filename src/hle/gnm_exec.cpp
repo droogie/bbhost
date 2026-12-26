@@ -10,6 +10,7 @@
 #include "core/portable.h"
 #include "engine/frame_rate.h"
 #include "engine/graphics_patch.h"
+#include "engine/scene_copy.h"
 #include "core/host_clock.h"
 #include "core/tally.h"
 #include "host/frame_stats.h"
@@ -2382,6 +2383,7 @@ void hle_gnm_exec_histogram() {
     }
     host_gpu_report();
     if (const std::string r = unread_maps_report(); !r.empty()) host_log("graphics: %s", r.c_str());
+    if (const std::string r = scene_copy::report(); !r.empty()) host_log("graphics: %s", r.c_str());
     if (const std::string r = host_gpu_post_tiles_report(true); !r.empty()) host_log("render: %s", r.c_str());
     if (const std::string r = host_gpu_glow_regions_report(true); !r.empty()) host_log("render: %s", r.c_str());
     if (const std::string r = host_gpu_merge_draws_report(); !r.empty()) host_log("render: %s", r.c_str());
