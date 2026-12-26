@@ -13,8 +13,11 @@
 // Why most pixels may be left out. The shader works out the pixel's motion from
 // the map first. Under a constant's length the pixel is still, and what the
 // shader writes is the picture's own texel: read at its middle, all four
-// channels, cut to the half precision it has anyway. Both passes judge by the
-// same map and the same constants, so a still pixel ends in A as it was in B.
+// channels, cut to the half precision it has anyway. (At its middle as far as
+// the filter can tell, which is so up to 3,900 texels across or down,
+// full_write::filter_steady: above that both passes are drawn whole.) Both
+// passes judge by the same map and the same constants, so a still pixel ends in
+// A as it was in B.
 // The renderer lets A and B exchange their images, which costs nothing, and
 // draws the second pass, from C, only into the tiles with a pixel that moves;
 // the first, from B into C, only into those and the tiles the second reads from.

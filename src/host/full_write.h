@@ -27,8 +27,10 @@
 // tests/full_write_test.cpp checks each rule and the geometry's edge cases.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 
 namespace full_write {
@@ -190,21 +192,42 @@ inline int geometry(const Input& in) {
     return detail::holds_square(q, 4) ? kNone : kGeometry;
 }
 
-// Copy elision's B1 (an exact point copy): whether texture coordinates uv[v] - vertex v's, interpolated across the
-// draw - put every pixel centre of the target on its own texel's centre under nearest sampling: w = 1 at every vertex
-// (linear interpolation) and each vertex's coordinates its window position (the viewport transform) over the target's
-// size, so at the pixel centre (x + 0.5, y + 0.5) they are ((x + 0.5) / W, (y + 0.5) / H), a quarter texel and more from
-// any edge however the interpolation rounds.
-inline bool texel_exact(const Input& in, const float (*uv)[2], double off = 1e-6) {
-    if (!in.vertices || !in.width || !in.height) return false;
+// How far texture coordinates uv[v] - vertex v's, interpolated across the draw - are from each pixel's own place over the
+// target, at most: its window position (the viewport transform) over the target's size. With w = 1 at every vertex both go
+// linearly across a triangle, so what they differ by does, and is largest at a corner. Of one triangle (or a rectangle
+// list's one rectangle) those are the target's four corners: its own lie far outside the picture, and the game's, made from
+// the size in floats, are a unit in the last place off at some sizes (3.00000024 for 3 at 1920 and at 3840 across), half of
+// which is left at the picture's edge. Of two triangles, their corners. Infinite for another w, or a triangle without an area.
+inline double off_over_target(const Input& in, const float (*uv)[2]) {
+    constexpr double kNever = std::numeric_limits<double>::infinity();
+    if (!in.vertices || in.vertices > 6 || !in.width || !in.height) return kNever;
+    double at[6][2], off[6][2], most = 0;
     for (std::uint32_t v = 0; v < in.vertices; ++v) {
-        if (in.pos[v][3] != 1.0f) return false;
-        const double xw = in.vp_x + (static_cast<double>(in.pos[v][0]) + 1.0) * in.vp_w / 2.0;
-        const double yw = in.vp_y + (static_cast<double>(in.pos[v][1]) + 1.0) * in.vp_h / 2.0;
-        if (std::fabs(uv[v][0] - xw / in.width) > off || std::fabs(uv[v][1] - yw / in.height) > off) return false;
+        if (in.pos[v][3] != 1.0f) return kNever;
+        at[v][0] = in.vp_x + (static_cast<double>(in.pos[v][0]) + 1.0) * in.vp_w / 2.0;
+        at[v][1] = in.vp_y + (static_cast<double>(in.pos[v][1]) + 1.0) * in.vp_h / 2.0;
+        off[v][0] = uv[v][0] - at[v][0] / in.width;
+        off[v][1] = uv[v][1] - at[v][1] / in.height;
+        if (!std::isfinite(off[v][0]) || !std::isfinite(off[v][1])) return kNever;
     }
-    return true;
+    if (in.vertices != 3) {
+        for (std::uint32_t v = 0; v < in.vertices; ++v) most = std::max({most, std::fabs(off[v][0]), std::fabs(off[v][1])});
+        return most;
+    }
+    const double area = detail::cross(at[0], at[1], at[2]);
+    if (area == 0) return kNever;
+    for (int k = 0; k < 4; ++k) {
+        const double q[2] = {k & 1 ? static_cast<double>(in.width) : 0.0, k & 2 ? static_cast<double>(in.height) : 0.0};
+        const double share[3] = {detail::cross(q, at[1], at[2]) / area, detail::cross(at[0], q, at[2]) / area, detail::cross(at[0], at[1], q) / area};
+        for (int axis = 0; axis < 2; ++axis) most = std::max(most, std::fabs(share[0] * off[0][axis] + share[1] * off[1][axis] + share[2] * off[2][axis]));
+    }
+    return most;
 }
+
+// Copy elision's B1 (an exact point copy): whether the coordinates put every pixel centre of the target on its own texel's
+// centre under nearest sampling: each its own place, `off` and less from it, so at the pixel centre (x + 0.5, y + 0.5) they
+// are ((x + 0.5) / W, (y + 0.5) / H), a quarter texel and more from any edge however the interpolation rounds.
+inline bool texel_exact(const Input& in, const float (*uv)[2], double off = 1e-6) { return off_over_target(in, uv) <= off; }
 
 // The same under a nearest filter for an image of another size, `w` x `h`: whether every pixel's centre falls well inside one
 // of its texels, floor((x + 0.5) * w / W) across and the like down, a thirty-second of a texel and more from its edges - so
@@ -225,11 +248,15 @@ inline bool texel_known(const Input& in, const float (*uv)[2], std::uint32_t w, 
 
 // The same under a linear filter, for an image of `w` x `h` texels brought to the target's size: whether every draw over the
 // target with the pixel's own place for its coordinates finds the same four texels, weighed the same, at each pixel, whatever
-// triangles it is made of. The filter takes a coordinate to 1/256 of a texel, the nearest one; the interpolation across a
-// triangle ends some units in its last place off (up to kApart here, about seven of them near 1). So no pixel's own may be that
-// near the middle between two steps. True of three quarters and of half the size, as far as a screen goes; of two thirds up to
-// 1,600 texels.
-constexpr double kApart = 4e-7;
+// triangles it is made of - at the target's own size the pixel's one texel, whole. The filter takes a coordinate to 1/256 of a
+// texel, the nearest one; the interpolation across a triangle ends some units in its last place off (up to kApart here, about
+// eight of them near 1). So no pixel's own may be that near the middle between two steps. True of the size itself, of three
+// quarters and of half of it up to 3,900 texels; of two thirds up to 1,300.
+//
+// How far off it ends is known from pictures compared on an RTX 4070 (the motion blur's, whose still pixels are read at their
+// own places twice): 3840 texels across, where 5.1e-7 would change one, none of 2,452 differed; 5120 across, where 3.8e-7
+// does, all 339 did, in a tenth of their pixels.
+constexpr double kApart = 5e-7;
 inline bool filter_steady(const Input& in, const float (*uv)[2], std::uint32_t w, std::uint32_t h) {
     if (!w || !h || !texel_exact(in, uv, 1e-7)) return false;
     const auto steady = [](std::uint32_t size, std::uint32_t texels) {

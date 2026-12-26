@@ -18061,6 +18061,17 @@ void copy_elide_undo_locked() {
 // and coordinates the bytes the GPU reads; no query on the draw. compare: drawn as well, its target compared
 // with its source after the draw, then left pending (copy_elide_canary_after_draw).
 bool copy_elide_defer_locked(RtImage& src, RtImage& dst, std::uint32_t width, std::uint32_t height);  // below
+// What full_write::texel_exact went by, for the log: each vertex's position and coordinates, the viewport, the target's size.
+std::string coords_text(const full_write::Input& in, const float (*uv)[2]) {
+    std::string out;
+    char b[200];
+    for (std::uint32_t v = 0; v < in.vertices; ++v) {
+        std::snprintf(b, sizeof(b), "(%.9g %.9g %.9g) uv (%.9g %.9g), ", in.pos[v][0], in.pos[v][1], in.pos[v][3], uv[v][0], uv[v][1]);
+        out += b;
+    }
+    std::snprintf(b, sizeof(b), "viewport %g,%g %gx%g, target %ux%u", in.vp_x, in.vp_y, in.vp_w, in.vp_h, in.width, in.height);
+    return out + b;
+}
 bool copy_elide_point_copy_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const VertexInputPlan* vi, const StageImages* stages) {
     if (!pl.point_copy) return false;
     // Drawn with another shader than the game's: a player's or a plugin's, or Native+'s own for the glow's source.
@@ -18152,12 +18163,7 @@ bool copy_elide_point_copy_locked(const DrawState& s, const GpuDraw& d, const Gf
         coords[v][0] = c[0];
         coords[v][1] = c[1];
     }
-    if (!full_write::texel_exact(in, coords)) {
-        char b[160];
-        std::snprintf(b, sizeof(b), "not each pixel's own texel: uv (%g %g) (%g %g) (%g %g) (%g %g), viewport %g,%g %gx%g", coords[0][0], coords[0][1],
-                      coords[1][0], coords[1][1], coords[2][0], coords[2][1], coords[3][0], coords[3][1], in.vp_x, in.vp_y, in.vp_w, in.vp_h);
-        return refuse(kPrCoords, b);
-    }
+    if (!full_write::texel_exact(in, coords)) return refuse(kPrCoords, ("not each pixel's own texel: " + coords_text(in, coords)).c_str());
     if (!occlusion_draw_plain()) return refuse(kPrQuery, "an occlusion query");
     if (g_copy_elide == 2) {
         if (t_elide_point_n < 2) t_elide_point[t_elide_point_n++] = {src->base, dst.base};
@@ -28816,7 +28822,14 @@ const char* motion_pass_of_locked(const DrawState& s, const GpuDraw& d, const Gf
     full_write::Input in;
     float coords[6][2];
     if (merge_leaves_pixels(s, d, pl, vi, gx[0], true, in, detail, coords)) return "it may leave pixels out";
-    if (!full_write::texel_exact(in, coords, 1e-7)) return "its pixels not each its own texel";
+    if (!full_write::texel_exact(in, coords, 1e-7)) {
+        detail = coords_text(in, coords);
+        return "its pixels not each its own texel";
+    }
+    if (!full_write::filter_steady(in, coords, in.width, in.height)) {
+        detail = std::to_string(in.width) + "x" + std::to_string(in.height);
+        return "a size at which the filter may miss a pixel's own texel";
+    }
     float numbers[motion_tiles::kWords];
     if (!merge_constants(pl.ps.meta(), s.ps_user, gx[1], motion_tiles::kFirst, motion_tiles::kWords, numbers, detail)) return "its constants";
     std::uint32_t words[motion_tiles::kWords];

@@ -831,17 +831,23 @@ and why it holds, down to how a sampler rounds). On a Steam Deck at 1280x800 the
 two take 0.12 to 0.13 ms instead of 0.49 to 0.56 while the player stands still,
 and there are 1.8 to 4.0% more frames then, in four places. The picture is the
 same bit for bit: 42,651 passes were compared with the same ones drawn whole, in
-twelve places, the camera turning, and none differed. Where almost everything
-moves, both are drawn whole, and one frame in eight is looked at to see whether
-that is over: 0.01 to 0.02 ms a frame there. They are also drawn whole until
-eight pairs in a row have gone through the same three images, on a device whose
-filter does not go in steps of 1/256 of a texel (a software one), while a plugin
-hooks draws, and wherever a draw is not what the rule was proved for; the exit
-report counts those by reason, and any other draw that would use one of the
-images the pair leaves unlike the game's. (A dump of every target shows one of
-them, the picture between the two draws, with an older frame's texels in the
-tiles that were left out.) `BBHOST_MOTION_TILES=0` draws both whole always,
-`=compare` draws them both ways and compares.
+twelve places, the camera turning, and none differed, and neither did any of
+21,566 on an RTX 4070 at 1920x1080, 2560x1440 and 3840x2160. Above some 3,900
+pixels across or down it would not be: a filter takes a coordinate to 1/256 of a
+texel, and half of such a step is no more there than what the interpolation
+rounds the coordinate by, so that a still pixel drawn whole takes a 256th of the
+one beside it here and there (at 5120x2160 all of 339 passes differed, in about
+a tenth of their pixels). Both draws stay whole at such a size. Where almost
+everything moves they are drawn whole as well, and one frame in eight is looked
+at to see whether that is over: 0.01 to 0.02 ms a frame there. They are also
+drawn whole until eight pairs in a row have gone through the same three images,
+on a device whose filter does not go in steps of 1/256 of a texel (a software
+one), while a plugin hooks draws, and wherever a draw is not what the rule was
+proved for; the exit report counts those by reason, and any other draw that
+would use one of the images the pair leaves unlike the game's. (A dump of every
+target shows one of them, the picture between the two draws, with an older
+frame's texels in the tiles that were left out.) `BBHOST_MOTION_TILES=0` draws
+both whole always, `=compare` draws them both ways and compares.
 **The colour grading's table.** The last pass over the scene looks every pixel's
 colour up in a table of 16x16x16 colours and mixes the eight around it. The game
 keeps that table in 32-bit floats, sixteen bytes a colour, the format GPUs take
