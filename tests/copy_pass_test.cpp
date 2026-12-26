@@ -4,6 +4,8 @@
 // and a draw with any of them is that pass. The others go by name (render.cpp),
 // which only holds for a program whose code no other name has: a pipeline is
 // found by the code, and goes by the name of the first program that drew with it.
+// The cloth's velocity shaders go by a list of names (host/velo_cloth.h), which has
+// to hold all of each program's.
 //
 // The rule on programs made up here always; the game's where the dump is there
 // (BBHOST_APP0), and the executable's with it (BBHOST_EBOOT, or
@@ -13,6 +15,7 @@
 #include "gcn/container.h"
 #include "host/copy_pass.h"
 #include "host/shader_bundles.h"
+#include "host/velo_cloth.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +56,15 @@ void code() {
     // Another program of that length is not the copy, nor is none.
     CHECK(!copy_pass::is(copy_pass::kVertexShader, Words(copy_pass::kWords, 0xbf800000u)));
     CHECK(!copy_pass::is(copy_pass::kVertexShader, Words()));
+    CHECK(!velo_cloth::is("8bc6ea3") && !velo_cloth::is("") && !velo_cloth::is("8bc6ea321"));
+    for (const std::string_view v : velo_cloth::kVertexShaders) {
+        CHECK(velo_cloth::is(v));
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            std::string other(v);
+            other[i] = 'x';
+            CHECK(!velo_cloth::is(other));
+        }
+    }
 }
 
 // What render.cpp asks for by name.
@@ -67,6 +79,7 @@ constexpr const char* kPixelNames[] = {
 struct Programs {
     std::map<Words, std::set<std::string>> names;  // of a code
     std::map<std::string, Words> codes;
+    std::map<std::string, std::string> files;  // a bundle's program: the entry it comes from
 };
 
 void add(const std::vector<gpu::BundleShader>& list, Programs& vertex, Programs& pixel) {
@@ -76,7 +89,25 @@ void add(const std::vector<gpu::BundleShader>& list, Programs& vertex, Programs&
         Programs& p = s.type == 1 ? vertex : pixel;
         p.names[c.words].insert(s.name);
         p.codes[s.name] = c.words;
+        p.files[s.name] = s.file;
     }
+}
+
+// Every velocity vertex shader of a cloth in the bundles is on the list, with every name of its code, and nothing else is.
+void cloth(const Programs& vertex) {
+    std::set<std::string> expected, listed;
+    std::size_t codes = 0;
+    for (const auto& [words, names] : vertex.names) {
+        bool any = false;
+        for (const std::string& n : names) any |= vertex.files.at(n).find("_Cloth_Velo") != std::string::npos;
+        if (any) expected.insert(names.begin(), names.end());
+        codes += any;
+    }
+    for (const std::string_view v : velo_cloth::kVertexShaders) listed.emplace(v);
+    CHECK(listed.size() == std::size(velo_cloth::kVertexShaders));
+    CHECK(listed == expected);
+    for (const auto& [name, words] : vertex.codes) CHECK(velo_cloth::is(name) == (expected.count(name) != 0));
+    std::printf("copy_pass_test: %zu names of the cloth's %zu velocity programs\n", expected.size(), codes);
 }
 
 // A name the renderer goes by is a program's, and the only one of its code.
@@ -126,6 +157,7 @@ void game() {
     longer.push_back(0);
     CHECK(!copy_pass::is(copy_pass::kVertexShader, longer));
 
+    cloth(vertex);
     for (const char* n : kVertexNames) alone(n, vertex, all);
     for (const char* n : kPixelNames) alone(n, pixel, all);
     std::printf("copy_pass_test: %zu vertex and %zu pixel programs%s; %zu pixel codes have more than one name, the plain copy's %zu\n",

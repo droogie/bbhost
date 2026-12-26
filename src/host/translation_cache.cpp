@@ -12,6 +12,7 @@
 #include "host/options.h"
 #include "host/shader_cache_files.h"
 #include "host/shader_overrides.h"
+#include "host/velo_cloth.h"
 
 #ifdef BBHOST_HAVE_SPIRV_TOOLS
 #include <spirv-tools/libspirv.hpp>
@@ -2001,13 +2002,7 @@ void hlsl_stage(gcn::LiftResult& l, const Key* lift_key, const gcn::TranslateOpt
 }
 }  // namespace
 
-bool velo_cloth_vs(const std::string& name) {
-    // GXFlver's cloth _Velo vertex shaders (their matrices in constant buffer 6).
-    static const char* const kCloth[] = {"8bc6ea32", "2b6c1d92", "6242b6f6", "40c7002a", "be79c622"};
-    for (const char* c : kCloth)
-        if (name == c) return true;
-    return false;
-}
+bool velo_cloth_vs(const std::string& name) { return velo_cloth::is(name); }
 
 void hlsl_counts(std::uint64_t& taken, std::uint64_t& compiled, std::uint64_t& kept, std::string& reasons) {
     taken = g_hlsl.taken.load();
