@@ -3297,7 +3297,7 @@ const char* const kHostFrameRateCustomNote =
     "Unticked, Frame rate's list is used. Changes at once between rates above 30; to or from 30 needs a restart.";
 const char* const kHostEffectTimingLabels[3] = {"30 fps", "60 fps", "Frame rate-dependent"};
 const char* const kHostEffectTimingNote =
-    "How fire, blood, magic and the flicker of lamps and candles keep time above 30 fps. Changes at once.";
+    "How fire and the flicker of its light, blood and magic keep time above 30 fps. Changes at once.";
 const char* const kHostEffectTimingTips[3] = {
     "Effects step 30 times a second, as the game at 30 fps, whatever your frame rate: above 30 fps their motion is less "
     "smooth.",

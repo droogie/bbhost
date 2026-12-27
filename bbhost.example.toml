@@ -75,8 +75,8 @@ height = 1080
 # when the game starts); what F10 saves wins over it.
 fps_cap = 30
 # The default of F10's Effect timing (the setup window's Game page has the
-# same row): how the effects - fire, blood, magic, the lamps' and candles'
-# flicker - keep time above 30 fps. 30 (30 fps): whole 1/30 s steps, the wind
+# same row): how the effects - fire and the flicker of its light, blood,
+# magic - keep time above 30 fps. 30 (30 fps): whole 1/30 s steps, the wind
 # on grass and trees too. auto (60 fps, the default): whole 1/60 s at every
 # frame rate above 30. fps (Frame rate-dependent): a whole step every frame
 # (1/120 s at 120). smooth: whole 1/30 s steps for what they count in updates

@@ -715,11 +715,12 @@ grass, the camera's easing, momentum, fades - follow it, so the game runs at
 the same speed at every rate (`engine/frame_rate.cpp`, from Kyo's FPS++ lists
 and yogesh1239's high-FPS fixes). The play time adds each frame's milliseconds
 with the fractions kept (the game drops them: its clock ran 4% slow at 60 and
-120). The effects - fire, lamps', candles' and braziers' flicker, blood,
-magic, every effect the game's effect manager runs - step in whole 1/60 s
-above 30 by default (every frame at 60, every other at 120), so their flicker
-runs twice as fast as the game's own at 30; the Effect timing setting, below,
-has that and others. The wind
+120). The effects - fire and the flicker of its light, blood, magic, every
+effect the game's effect manager runs - step in whole 1/60 s above 30 by
+default (every frame at 60, every other at 120), so their flicker runs twice
+as fast as the game's own at 30; the Effect timing setting, below, has that
+and others (the light of the map's lamps and candles blinks as at 30 at every
+one of them). The wind
 that sways grass and trees moves every frame at 30's pace: the game steps it a
 fixed 1/60 s each 1/30 s frame, so above 30 it takes half each frame's step,
 and its bend keeps the game's weight of 1/60 (`engine/wind_pace.h`;
