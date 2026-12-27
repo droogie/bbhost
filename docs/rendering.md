@@ -68,7 +68,7 @@ calls: a clear names its view, and is made as the next pass's load op, or as a
 transfer clear when something reads the image first. YEBIS's clears of its
 targets come the same way, the target's words and the colour in the token
 itself; the game fills those targets with a compute shader
-(`BBHOST_YEBIS_CLEAR_TOKEN=0` runs it), whose stores went to a texture over the
+(it still runs where a token finds no room), whose stores went to a texture over the
 target's memory: a dispatch a frame, and a target already drawn kept its old
 picture.
 
@@ -110,22 +110,27 @@ a copy on the GPU to clear it, which ended the render pass at every begin, and
 the culling tests are drawn in one pass (`BBHOST_OCCLUSION_LANDED=0`: written
 by the GPU, as where the labels are GPU fills; `=compare`: written by the GPU
 and checked against what the host would write). The thread waits in the
-driver, or polls on Windows (`BBHOST_LABEL_WAIT`), where NVIDIA's driver holds its lock
-through that wait; there the labels are still GPU fills at the end of their
-submission's command buffer unless `BBHOST_LABEL_LANDING=1` (`=0` keeps the
-fills anywhere). Measured on Windows on the Radeon 8060S (AMD's driver,
-2026-10-29, the run commit on, the GPU the limit at 640x360): fills 200.0
-and 200.8 fps, landed with the thread polling 199.6 and 200.9, waiting in
-the driver (`BBHOST_LABEL_WAIT=block`, no lock trouble on AMD's driver)
-201.2 and 201.0; 2.5 million writes from 146,000 submissions in a 100-s
-run, landed 5.4-5.6 ms after the submit (p99 7.4 ms), none into a reused
-command buffer, the frame pacing the same. A label meant for a command buffer the game has begun
-writing again since the label's submission - YEBIS cycles two command buffers
-and reuses one without waiting for the GPU, so a GPU running behind lands the
-old round's fences on the new round's packets - is counted and not written:
-what it was written for is gone (`BBHOST_LABEL_REUSED_DROP=0` writes it
-anyway). As GPU fills, only those found reused when the fill is recorded can
-be left out. The chunk rounds this needs come from the host command lists, and
+driver, or polls on Windows (`BBHOST_LABEL_WAIT`), where NVIDIA's driver holds
+its lock through that wait. `BBHOST_LABEL_LANDING=0` leaves the labels to the
+GPU, as fills at the end of their submission's command buffer: on Windows that
+was the default until v0.2.41. The two are as fast there: on the Radeon 8060S
+(AMD's driver, the GPU the limit at 640x360) fills 200.0 and 200.8 fps, landed
+with the thread polling 199.6 and 200.9, waiting in the driver
+(`BBHOST_LABEL_WAIT=block`, no lock trouble on AMD's driver) 201.2 and 201.0 -
+2.5 million writes from 146,000 submissions in a 100-s run, landed 5.4-5.6 ms
+after the submit (p99 7.4 ms); on a laptop's GeForce RTX 3070 Ti at 1080p,
+Old and Central Yharnam, 150.8 and 155.1 fps with the fills and 153.0 and
+156.0 landed; on its Radeon 680M at 960x540 within 0.6% in four places. A
+label meant for a command buffer the game has begun writing again since the
+label's submission - YEBIS cycles two command buffers and reuses one without
+waiting for the GPU, so a GPU running behind lands the old round's fences on
+the new round's packets - is counted and not written: what it was written for
+is gone (`BBHOST_LABEL_REUSED_DROP=0` writes it anyway). As GPU fills, only
+those found reused when the fill is recorded can be left out; one the GPU
+gets to late goes into the new round's packets, a few to 150 of them in five
+of eight players' runs on Windows, just after an area's or a setting's new
+textures were made - which is why the host writes them there too since
+v0.2.42. The chunk rounds this needs come from the host command lists, and
 the exit report counts what was found (and the CP what it lost: a wait no
 value could pass, a token without its magic).
 
@@ -140,8 +145,8 @@ three of the game's callers reach. With `=1` the release writes a token in the
 label's place; the command processor queues the record with the submission the
 work before the token is recorded into, and the reclaim, before each walk,
 stores the 4 of every record whose submission has run - reading the timeline's
-value, never waiting on it. No label is recorded, landed or, on Windows, filled
-into the game's memory by the GPU for them. `=2` writes both, and the command
+value, never waiting on it. No label is recorded, landed or filled into the
+game's memory by the GPU for them. `=2` writes both, and the command
 processor checks release by release that the token's submission is the label's
 (a label lands one submission later when another thread submits the recording
 between the token and the label). In every mode each token's submission is
@@ -184,21 +189,25 @@ after that store sets such a state back to the hand-out's, and the exit
 report's `gx pool held` line counts them: whether the game ever makes such a
 request (`BBHOST_GX_POOL_HELD=0` leaves the state as the game writes it).
 
-**Timeline waits by site (`BBHOST_TIMELINE_SITES`, off by default while it
-is measured).** Two of the host's waits for a submission - stage 0's
-catch-up step (the block reclaim's and the discard rename's, a submission at
-a time) and a command processor write that waits for a label - wait in the
-driver for a value the command processor has handed over, which the thread
-that submits may not have handed to the driver yet; NVIDIA's Windows driver
-holds its lock through such a wait, and the submit for that very value waits
-behind it until the wait runs out (50 ms, 2 s). `=1` gives both the GX
-catch-up's rule - read the value and sleep between reads where label waits
-poll (Windows) - and the driver's wait elsewhere. The exit report counts each
-site's waits whatever the switch says (`gpu: timeline waits by site`): how
-many, how many began before their value was with the driver, polled, ran out,
-their time and the longest. On an RTX 4070 under Linux (five places, 4.8 min)
+**Timeline waits by site.** Three of the host's waits for a submission - stage
+0's catch-up step (the block reclaim's and the discard rename's, a submission
+at a time), a command processor write that waits for a label, and a flip's for
+its frame - may begin before the thread that submits has handed that
+submission to the driver. NVIDIA's Windows driver was seen to hold its lock
+through a wait for a value still to be submitted, and the submit for that very
+value waits behind it until the wait runs out. So where label waits poll (on
+Windows), every wait for the timeline waits on the host's side until the
+submission is with the driver, and in the driver for the GPU alone: also while
+`bb-submit` keeps a picture's copy back for its image, with all that lies
+behind it. The exit report counts each site's waits (`gpu: timeline waits by
+site`): how many, how many began before their value was with the driver, ran
+out, their time and the longest; and how many of all waits went to the driver
+before their submission had. On an RTX 4070 under Linux (five places, 4.8 min)
 stage 0's step waited 6,356 times, 496 of them for a value not yet with the
-driver, 4.8 s in all, 28 ms at most; no command processor write waited.
+driver, 4.8 s in all, 28 ms at most; on an RTX 3070 Ti Laptop GPU under
+Windows, in three long runs, 54,350, 51,195 and 52,313 times, 15, 8 and 16 of
+them for a value not yet with the driver, none running out, the longest 17.8,
+21.8 and 18.8 ms. No command processor write waited in either.
 
 **Recording.** The command processor leaves the Vulkan calls to a thread of
 its own, `bb-record`. Each draw goes into a packet, and most of its other
@@ -271,7 +280,10 @@ about 80). Every pipeline a draw creates is recorded in
 all again on the precompile workers, its optimized link included, so what
 an earlier run has drawn is not compiled again when it comes into view
 (`tools/pipeline_list.py` makes a list of them that names the programs
-instead of holding them).
+instead of holding them). A record without its draw's three state
+descriptions - one made where the state came from register words, as
+YEBIS's, Scaleform's and the wrapper's draws did before v0.2.41 - is
+dropped at the start, the log counting them.
 
 **Loading screens wait for their shaders.** While a loading screen is up,
 the shaders that load queued - the pipeline libraries, pixel shaders and
@@ -362,10 +374,11 @@ shaders, whose one control point travels as stage attributes, and the game's
 own hull draws (the Forbidden Woods' meshes, every hull in the bundles), whose
 local, hull and domain shaders become one native pipeline - the LDS they pass
 patches through turned into stage inputs and outputs, the game's patch list
-drawn as it is, with no compute pass in front. `BBHOST_LIFT_TESS=0` keeps every
-tessellation stage translated. While a worker builds a game hull draw's native
-pipeline (`BBHOST_TESS_NATIVE_ASYNC=1`), its draws go through the LS pass
-instead, which leaves the Moonside Lake's water undrawn - a known gap.
+drawn as it is, with no compute pass in front. `BBHOST_LIFT_TESS=0` keeps the
+particles' tessellation stages translated (a game hull draw is always native).
+A game hull draw whose native pipeline is refused is not drawn, and counted;
+on the whole-game tours none was refused (a hull prebuild still compiling at
+a start is waited for, 3 s at most).
 
 An instanced model's vertex shader hands its instance's number to the pixel
 shader as a float, in a parameter's w, and the pixel shader takes it back as an
@@ -397,15 +410,15 @@ vertices, and a vertex's outputs what the copy shader exports of its dwords. A
 geometry shader that stores at an offset its compiler counts per lane (the
 standard particles') keeps that ring as an array in the invocation.
 
-Which stages then draw them is the GPU's (`host/particle_path.h`). RDNA under
-RADV - a Steam Deck - draws with the two as they are, a vertex and a geometry
-stage: each runs once a particle, and the hardware runs a geometry shader as
-part of its primitive shader. In Vicar Amelia's room, with 38,000 particles,
-that takes 1.2 ms of a Steam Deck's GPU a frame where the other way takes 8 to
-11: 61 fps against 38 to 43 at 1280x800. Every other GPU draws them the way a
-PC engine does, as one vertex stage, which was as fast on NVIDIA or faster and
-which AMD's own driver draws right on GCN too. `BBHOST_GX_PARTICLES=gs` or
-`=vs` takes one or the other on any GPU.
+Which stages then draw them is the GPU's (`host/particle_path.h`). An AMD GPU
+from RDNA on draws with the two as they are, a vertex and a geometry stage:
+each runs once a particle. In Vicar Amelia's room, with 38,000 particles, that
+takes 1.2 ms of a Steam Deck's GPU a frame where the other way takes 8 to 11:
+61 fps against 38 to 43 at 1280x800. A Radeon 680M under Windows spends 2.1 ms
+where the other way takes 13.8: 78 fps against 40 at 960x540. Every other GPU
+draws them the way a PC engine does, as one vertex stage, which was as fast on
+NVIDIA or faster and which AMD's own driver draws right on GCN too.
+`BBHOST_GX_PARTICLES=gs` or `=vs` takes one or the other on any GPU.
 
 For the one vertex stage the two lifts are spliced (`gcn/gs_vertex.h`). Each
 output vertex runs its particle's export shader, keeps the ring dwords in the
@@ -500,14 +513,12 @@ is built at the first dispatch that needs it where the program has the other
 one (`BBHOST_CS_WALKING_EAGER=1`: with the program, as to v0.2.40): none needs
 it at defaults, and a cold start built two pipelines a program. A game hull
 draw's native pipeline is built in order at the draw that first meets it, a
-wait there once, rather than on a worker while its draws went through the
-LS pass, whose translations walk the page table (`BBHOST_TESS_NATIVE_ASYNC=1`:
-on a worker, as to v0.2.40); the LS passes a recipe recorded for such a draw
-are no longer built at the start. The LS pass cost more than that wait: on
-an RTX 4070 with every cache cold, its own compute pipelines were compiled in
-the first frame after the Forbidden Woods' and Moonside Lake's loading
-screens, the worst of which took 1.45-1.85 s against 0.7-0.95 s in order;
-with the driver's cache from v0.2.40, 97-173 ms against 89-143 ms.
+wait there once. The LS pass it replaced (a compute pass in front of the draw,
+gone since v0.2.42) cost more than that wait: on an RTX 4070 with every cache
+cold, its own compute pipelines were compiled in the first frame after the
+Forbidden Woods' and Moonside Lake's loading screens, the worst of which took
+1.45-1.85 s against 0.7-0.95 s in order; with the driver's cache from v0.2.40,
+97-173 ms against 89-143 ms.
 
 **Textures and memory.** On a graphics card the GPU works from copies in its
 own memory: textures detiled as they are made, the game's vertex, index and
@@ -517,9 +528,18 @@ filled later, a label written in order - needs that memory imported into
 Vulkan. bbhost imports only what is used, a 16 MB window at a time when
 something first needs it or when the engine makes a resource there that will
 (on a thread of its own): 64-80 MB at the end of the 12-place tour on an RTX
-4070, against 5,288 MB imported whole (`BBHOST_IMPORT_WINDOWS=0`). An import
-over several windows replaces the ones it covers, so no page stays imported
-twice, and a dispatch imports what its shader reads and stores (an import a
+4070, against 5,288 MB imported whole (`BBHOST_IMPORT_WINDOWS=0`). A binding
+names one buffer, so one import must hold all of its range: a range across a
+window's border gets an import of its own beside the windows' - 4, 8 or 16 MB
+around the border, whichever holds it, or its own span - which stays for
+whatever lies across that border next (host/import_straddle.h). The thread
+that imports the engine's resources makes those too. Up to v0.2.41 such a
+range got one import of every window it touched, which replaced theirs, so
+their memory was pinned and mapped again each time (`BBHOST_IMPORT_STRADDLE=0`
+still does): at a Steam Deck's first arrival at Central Yharnam 38 of them
+came to 2 GB, and the submission behind them took 433 ms of a 512 ms frame,
+while the driver gave the new addresses their page tables. A dispatch imports
+what its shader reads and stores (an import a
 draw waits for is counted in the log's `frames:` and `stall:` lines, `imports
 waited for N in M ms`, and the exit report gives the driver's time by the
 thread that waited). The page table's entries of a window that named the
@@ -538,15 +558,15 @@ with it has run, and a later use imports it again (host/import_retire.h,
 NVIDIA's driver under Windows, whose import of a window wanted again took
 23-57 ms on the command processor, at the draw that wanted it). A retired
 import - let go, or replaced by a merge - is freed on a thread of its own, in
-the background and
-50 ms apart (`BBHOST_IMPORT_FREE_THREAD=0` frees it on the command processor,
+the background and 50 ms apart, or sooner while more than twenty wait
+(`BBHOST_IMPORT_FREE_THREAD=0` frees it on the command processor,
 `BBHOST_IMPORT_FREE_GAP_MS` sets the gap): the driver's free took up to 14 ms
-there. Window imports are on by default on a graphics card and on an
+there, but until it is done the import counts against what the driver can map.
+Window imports are on by default on a graphics card and on an
 integrated GPU under Windows, where whole spans kept about 1.5 GB more of the
-game's memory resident for the GPU. The memory is imported whole on a card
-with under 12 GB in all its memory heaps, which reads the game's buffers where
-they lie, and on an integrated GPU under Linux, where window imports have not
-been measured as a default yet (AMD's imports go through udmabuf there).
+game's memory resident for the GPU. The memory is imported whole on an
+integrated GPU under Linux, where window imports have not been measured as a
+default yet (AMD's imports go through udmabuf there).
 `gpu.import_windows`, true or false, decides it either way. The log's `gpu:
 memory:` line gives the decision with the others made for the device
 (host/memory_policy.h). The Steam Deck kit turns it on: there the
@@ -591,18 +611,31 @@ each one's tiled texels in order straight into upload staging - for most
 textures a fixed reorder of 8- or 16-byte compressed blocks inside 8x8 tiles
 (`host/detile.h`) - and the image is copied from there. A texture made at its
 resource's creation has that copy recorded once its detile is done, so
-nothing waits for it, and no texture needs untile scratch in video memory or
-an import of its memory to be read through (`BBHOST_TEX_DETILE`: `gpu`
-untiles each upload on the GPU through untile scratch, as up to v0.2.40;
-`compare` has the GPU untile the same bytes beside the CPU's and compares the
-two once the submission has run). Where a copy into a texture's memory has yet
-to run on the GPU - every frame of a movie, copied into its luma and chroma
-textures just before it is drawn - the GPU reads the memory after that copy,
-through its import. A texture made without data is not uploaded from the memory under it,
+nothing waits for it, and no texture needs scratch in video memory or an
+import of its memory to be read through (the GPU's untile, a compute pass
+over the tiled bytes, went in v0.2.42). A copy into a texture's whole memory from
+memory the CPU wrote - every frame of a movie, copied into its luma and chroma
+textures just before it is drawn - is made by the command processor itself,
+in stream order, as the dynamic buffers' copy-backs are, so the texture's
+upload reads it at once; so is one from a texture no shader, copy or fill has
+written, whose memory is its content (a loading screen copies a texture the
+game has yet to draw, every frame). One into the memory of a target the game
+draws stays a GPU copy: draws read the target's image, and no upload waits
+for it. Where another copy into a texture's own bytes has yet
+to run on the GPU - a target copied into a texture made without data, at a
+load - the upload waits for that copy's submission (submitted first if it is
+the one being recorded) and detiles on the CPU, and such a texture is not made
+ahead; the exit report counts those waits at loading screens and in play,
+with the longest of each, and the log names the first few. A write on the
+texture's pages alone - a neighbour's - is not waited for. A texture made without data is not uploaded from the memory under it,
 which holds nothing of its own - often an older target's pixels: its image is
-cleared to zero, or takes a target drawn there at its size and format
+cleared to zero, takes the colour of the fill its resource was cleared with
+before it had an image, or takes a target drawn there at its size and format
 (`BBHOST_TEX_NODATA=upload` reads the memory as before, `census` counts what
-not reading it would change). A texture known by its GX resource is not
+not reading it would change). A copy of a texture whose fill is still owed so -
+none of it in its memory - clears its destination the same way instead, where
+the fill is zeros and no target, twin or GPU work holds or reads the
+destination's memory; the exit report counts such copies by what they did. A texture known by its GX resource is not
 hashed: only GX's calls change it (`BBHOST_TEX_IDENTITY_HASH=1` hashes it, with
 the check one refresh in 64 makes that its memory has not changed otherwise).
 The textures the game loads keep the name of their entry in the texture pack
@@ -677,6 +710,75 @@ Such copies are left unmade by default (`BBHOST_COPY_ELIDE=0` makes each where
 the game asks for it): on a Radeon 680M at 1920x1080 that is 4-5% more frames, on
 an RTX 4070 2-3% at 2560x1600, and at 1920x1080, where the processor is the
 limit, about as many with 1-2% less GPU time.
+**Maps nobody reads.** For motion blur the game draws the meshes that move a
+second time each frame, about thirty draws, into a velocity map over a
+half-size copy of the depth. Upscaling, frame generation and a plugin that asks
+for motion read the map as well. A view leaves out the map, and the half- and
+quarter-size depths where nothing else reads them, while motion blur is off - by
+its setting or by a plugin's look - and none of the others runs
+(`engine/unread_maps.h`; `BBHOST_UNREAD_MAPS=0` draws them in every view).
+Performance mode has always left the map out that way.
+**The sun shadow's blur, at the shadows' edges.** The game draws the sun's
+shadow over the screen into an image of its own and softens it with two
+full-screen passes. Most of the screen is wholly lit or wholly in shadow, and
+there the passes put back what they read. So a compute pass sorts the image into
+tiles of 8x8 pixels, and the game's own pixel shader draws both passes over the
+tiles near a shadow's edge alone, to the same result (`host/post_tiles.h` has
+the rule and why it holds; `BBHOST_POST_TILES=0` draws both whole). Shade the
+game is fading
+out, from 15 m to 25 or 30 m away in the areas looked at, is a gradient and is
+drawn as an edge is, so a view with much of it saves less. Some areas (both
+Nightmares, the Hunter's Nightmare, Cainhurst, the chalice dungeons) blur once
+instead of twice, from the first image into the second: there the first is
+copied into the second and the one pass drawn over the copy by tiles. The passes
+are drawn whole, as the game asks for them, while a plugin hooks draws and
+wherever a pass is not what the rule was proved for; the exit report counts
+those by reason. In an F12 capture the image between two passes shows older
+contents in the tiles that were left out: nothing but the second pass reads it.
+**The glow, where something glows.** The game takes what shines in the scene
+into an image of the screen's size, black everywhere else, halves it, blurs it
+four times and adds the result to the picture. Nearly all of that image is black
+in most places, and there those five passes put black over black and add
+nothing. So a compute pass finds the regions - the screen is taken as 8x8 of
+them - that the light of any texel can reach, and each blur, and the addition,
+is drawn in those alone: the game's own pixel shader over the game's own
+full-screen quad, cut to the regions by scissors, to the same result
+(`host/glow_regions.h` has the rule and why it holds; `BBHOST_GLOW_REGIONS=0`
+draws each whole). The halving is known by its shader's code and not by a name:
+the game has that one, a plain copy, under thirteen names, and a pipeline goes by
+the name of whichever drew first (`host/copy_pass.h`). How far light
+reaches is taken from the glow before, so the first one through a set of images
+is drawn whole, as all are while a plugin hooks draws and wherever a pass is not
+what the rule was proved for. The addition also sets the picture's alpha to 1.
+The game's own anti-aliasing has done that already; behind TAA, FSR or DLSS the
+regions left out are given their alpha by a second draw that writes nothing
+else. The exit report counts the passes drawn whole by reason.
+**Two draws of the depth of field in one.** The picture the depth of field
+blurs is the scene's colours with how far out of focus each pixel is beside
+them, in the alpha. The game makes it in two draws over the whole screen: one
+copies the scene, the next writes the alpha over it and leaves the colours. Here
+the second draw writes both: its own pixel shader with the scene's colour, read
+as the first draw reads it, put beside the alpha it works out
+(`host/merge_draws.h` has what a shader has to be for that). Later the blurred
+picture is mixed with the scene and an alpha written over the mix, in two draws
+again. There the first does both: it is one of dozens of shaders, and the
+second's comes down to a number times the pixel's depth and another, so that
+line is put into the first's, and the second draw's descriptor set is bound
+beside the first's for it. The target holds 16-bit floats, and where the device
+makes them itself a driver may round a multiply-add and the conversion behind it
+in one step or in two, depending on what is converted beside it; so the alpha is
+cut to the digits it keeps before it is handed over, and comes out the same in
+one draw as in two. In both pairs the first draw is recorded as always except
+for the draw call itself, which is kept back until the next command: the second
+draw takes its place, anything else puts it in ahead of itself. So a pair is
+drawn as the game asks for it whenever something comes between the two (the
+GPU's progress markers do: with `BBHOST_GPU_CHECKPOINTS=markers`, and in a
+loading screen on an NVIDIA card under Windows, no pair is made one), while a
+plugin hooks draws, and wherever a draw is not what the rule was proved for; the
+exit report counts those by reason. `BBHOST_MERGE_DRAWS=0` draws all as the game
+asks for them, `=copy` or `=mix` makes one of the two pairs alone, to measure
+what each is worth, and `=compare` draws them both ways and compares the
+pictures.
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle
@@ -706,18 +808,17 @@ built from. The draws GX did not build - YEBIS's post-processing,
 Scaleform's menus and HUD, the gamma pass and the present - have only the
 register words their builders and the Gnm wrapper's setters wrote; at the
 draw's call, on the thread that records it, those words become the same
-descriptions, read exactly as the register path read them (a test holds the
-two readings to each other for every value of every field), so the command
-processor makes every pipeline's state one way. Where the words say what
+descriptions, read exactly as the command processor read the registers
+before (a test holds the two readings to each other for every value of every
+field), so it makes every pipeline's state one way. Where the words say what
 Direct3D 11 cannot - the constant-alpha blend factors, both faces culled,
 GL's clip space - the description has a value of the host's for it. A
 draw's colour targets are written through its blend description's write
 masks: those GX encoded CB_TARGET_MASK from, or a plugin's restyled copy of
-them, so a plugin's depth-only style writes no colour.
-`BBHOST_GX_STATE_WORDS=0` leaves those draws on the register path, as before
-v0.2.41; `BBHOST_GX_STATE=2` draws every draw from its registers and
-compares the state its descriptions give, field by field, the exit report
-counting the differences by field and by where the descriptions came from.
+them, so a plugin's depth-only style writes no colour. A draw without the
+three descriptions - an object the registry never saw whose words it could
+not take either, its tables full - is not drawn; the exit report counts the
+draws by where their descriptions came from, and those.
 Where z is not clipped - CLIP_DISABLE, ZCLIP_NEAR_DISABLE or
 ZCLIP_FAR_DISABLE in PA_CL_CLIP_CNTL, a description's depth clip off - the
 depth block clamps depth to the viewport's range, which is Vulkan's depth
@@ -780,14 +881,13 @@ path at all:
   the bytes it reads: Scaleform writes a mesh into its mesh cache on the CPU
   before the draw's call and uses that memory again only after the draw's
   fence, so the bytes at the call are the draw's, with no mirror of the mesh
-  cache and no write watch over it (`BBHOST_SF_KNOWN_VERTEX=0`: through the
-  mirror, as before; `=2`: that, with each copy checked). The bytes go into
-  the buffer YEBIS's go into, once by their contents. On an RTX 4070 at
-  1080p, uncapped, the menus ran level with the mirror path (221.6 against
-  222.3 fps, each side's runs inside the other's range) with the command
+  cache and no write watch over it. The bytes go into the buffer YEBIS's go
+  into, once by their contents. On an RTX 4070 at 1080p, uncapped, the menus
+  ran level with the mirror path of v0.2.41 and before (221.6 against 222.3
+  fps, each side's runs inside the other's range) with the command
   processor's two threads 4 to 5 points of a core less busy; copying the
-  bytes at each draw instead (`BBHOST_MW_COPIES=0`) cost those threads 4 to
-  5.5 points more, for frame rates within 1% either way. A draw the records
+  bytes at each draw instead cost those threads 4 to 5.5 points more, for
+  frame rates within 1% either way. A draw the records
   cannot express is drawn from the inputs built
   at its call, as the utility draws through the Gnm wrapper (the gamma pass,
   the present draw) are, counted by reason on the `gx-scaleform: by
@@ -795,8 +895,7 @@ path at all:
   (the `gx-scaleform census` lines). The wrapper's own draws' full-screen
   geometry - the vertex records of the table the wrapper wrote, and its
   indices - is written once and never again, and is copied as the draw
-  records too, not read in place (`BBHOST_WRAPPER_KNOWN=0`: read in place,
-  as before; `=2`: that, with each copy checked).
+  records too, not read in place.
   Every menu's stage is 1920x1080 and is shown whole and centred, so on a
   screen that is not 16:9 the layers made as large as the stage - the dark
   behind the Start menu, a menu's wall, the gradients under dialogue and an
@@ -846,18 +945,18 @@ path at all:
 |---|---|
 | Draws | native: built from the engine's objects at a token |
 | Tessellated draws | native: host tessellation stages; the game's hull draws one lifted pipeline each |
-| Geometry-shader draws (the GPU particles) | native: one vertex stage, or on RDNA under RADV the host's geometry stage, the game's two rings as stage inputs and outputs |
+| Geometry-shader draws (the GPU particles) | native: one vertex stage, or on an AMD GPU from RDNA on the host's geometry stage, the game's two rings as stage inputs and outputs |
 | Post-processing (YEBIS) | native resource building; the game's shaders |
 | Menus (Scaleform) | native draw building from the HAL |
-| Fills and copies without a shader | recognised and performed directly |
+| Fills and copies without a shader | recognised and performed directly; a copy into a texture's whole memory from memory the CPU wrote or from a texture the GPU never wrote is made by the command processor in stream order, one from a texture cleared to zero before it had an image clears its destination instead, and one into the memory of a target the game draws stays on the GPU (draws read the target's image, so no upload waits for it) |
 | Other compute dispatches | native: built at a token from the engine's objects (GX's compute stage, the particles' counters with it; YEBIS's state) or the user data its writers set (GX's own passes); the game's shaders |
 | Clears and target copies | native: tokens from GX's calls, in the view's terms; a whole copy is left unmade while its source keeps the picture |
 | Occlusion queries | native: tokens from GX's calls, measured by the renderer's own queries |
 | Pipeline drains | native: barrier tokens from GX's calls |
-| Labels and fences the game waits on | emulated: recorded by the command processor, written by the host once their submission has run (GPU fills on Windows for now) |
+| Labels and fences the game waits on | emulated: recorded by the command processor, written by the host once their submission has run |
 | Shaders | decompiled (lifted) to SPIR-V; a few refused programs translated (see below) |
 | The rings the CPU writes every draw (params, constant-buffer copies, rewritten vertex data, the middleware's geometry) | on a graphics card in video memory the CPU writes, each while its heap's budget has room (`BBHOST_RINGS_IN_VRAM=0`: host memory); `BBHOST_RINGS_STAGED=1` stages them instead - in video memory the CPU does not map, the ranges a submission's recording wrote copied across from host memory before its draws on a transfer queue of their own, its work waiting for them on a timeline (a card without a transfer-only queue family or timeline semaphores keeps them where they were; `=graphics` stages them with their copies on the graphics queue, a barrier after them, which cost an RTX 4070 2.4-4.3% of its frame rate at 2560x1600 where the GPU sets the pace); an integrated GPU's in its own memory |
-| Vertex and index data GX rewrites (its upload heap's renamed copies and ring, dynamic buffers) | copied once, as each draw records, into the vertex stream (`BBHOST_VERTEX_RECORDED`, below); a dynamic vertex or index buffer's copy-back made by the command processor in stream order |
+| Vertex and index data GX rewrites (its upload heap's renamed copies and ring, dynamic buffers) | copied once, as each draw records, into the vertex stream (below); a dynamic vertex or index buffer's copy-back made by the command processor in stream order |
 | Resource identity | GX's, YEBIS's and Scaleform's textures by their objects and generations; vertex and index copies told by GX's Map calls; memory no call tells of (YEBIS's buffers, the engine's own rings) by address, with write tracking |
 
 ## Shader lifting
@@ -874,7 +973,7 @@ Every shader the game creates goes through the lifter. One it refuses is transla
 
 A draw whose setup the lifter hasn't seen still falls back to the translator. The exit report counts those by reason, and `BBHOST_LIFT_TESS` and the other switches turn the lifted paths off for comparison.
 
-A lifted vertex or pixel shader reads each constant buffer it reads only at constant offsets (up to 64 KiB; at most 3 such buffers in a vertex stage and 9 in a pixel stage) as a uniform buffer, bound from its first byte; its other buffers, and every translated, geometry and tessellation stage, read storage buffers. The shader reads a uniform buffer with no check, so one is bound only where the buffer's range holds every dword the shader reads. A draw with a shorter one (one pipeline of Fishing Hamlet's, found so far), or whose uniform buffer starts off the device's uniform-offset alignment (64 bytes on NVIDIA; memory a GPU write is still to land on is bound where it lies, which happens when the game's constant buffers have no device-local homes, `BBHOST_GXVK_HOMES=0`), draws with the same lifts reading every constant buffer as a storage buffer, made at the first such draw, in which a dword at or past the range reads 0, as GCN's buffer loads return there; `BBHOST_CB_STORAGE_LEAN=0` draws it with the pipeline's translation instead, which reads whatever lies past the range. Where the GPU is the limit this gives 4-7% more frames a second on an RTX 4070 at 2560x1600 and 6-8% on an RTX 3070 Ti Laptop GPU at 1080p; where the command processor is the limit it is level. `BBHOST_CB_UNIFORM=0` binds them all as storage buffers.
+A lifted vertex or pixel shader reads each constant buffer it reads only at constant offsets (up to 64 KiB; at most 3 such buffers in a vertex stage and 9 in a pixel stage) as a uniform buffer, bound from its first byte; its other buffers, and every translated, geometry and tessellation stage, read storage buffers. The shader reads a uniform buffer with no check, so one is bound only where the buffer's range holds every dword the shader reads. A draw with a shorter one (one pipeline of Fishing Hamlet's, found so far), or whose uniform buffer starts off the device's uniform-offset alignment (64 bytes on NVIDIA; memory a GPU write is still to land on is bound where it lies, which happens when the game's constant buffers have no device-local homes, `BBHOST_GXVK_HOMES=0`), draws with the same lifts reading every constant buffer as a storage buffer, made at the first such draw, in which a dword at or past the range reads 0, as GCN's buffer loads return there; `BBHOST_CB_STORAGE_LEAN=0` draws it with the pipeline's translation instead, which reads whatever lies past the range. A pipeline whose other stage takes storage buffers alone (a translated one, or a shader of ours in the program's place) is built once more that way too, rather than refused; the log names it, and the game's own draws need none (`BBHOST_TEST_STORAGE_RETRY=1`, a test, builds every pipeline so). Where the GPU is the limit this gives 4-7% more frames a second on an RTX 4070 at 2560x1600 and 6-8% on an RTX 3070 Ti Laptop GPU at 1080p; where the command processor is the limit it is level. `BBHOST_CB_UNIFORM=0` binds them all as storage buffers.
 
 | Step | State |
 |---|---|
@@ -1124,8 +1223,7 @@ the default, and nothing waits on DXC:
   after which the PM4 command processor only orders work.
 - Guest memory off the GPU, the way the PC engine's resources are API objects
   filled by copies: a default buffer filled after its creation copied at each
-  fill, the labels landed by the host everywhere; the imports then go, the
-  windows with them.
+  fill; the imports then go, the windows with them.
 - Edited shaders with textures or samplers of their own (a descriptor set
   kept for them in every pipeline layout), and an edited shader for some draws
   of a program and not others.
@@ -1157,7 +1255,7 @@ gone from there now, or gone altogether:
 - The records and counters of the GPU's particles, and the arguments a count
   is copied into, have video memory of their own (`BBHOST_PARTICLE_TWINS`,
   `BBHOST_COUNTER_TWINS`), and the vertex data GX rewrites is copied as each
-  draw records (`BBHOST_VERTEX_RECORDED`): nothing imports a window for them.
+  draw records: nothing imports a window for them.
 
 Over the tour an RTX 4070 then imports 22 windows, 59 ms of the driver's time
 in all, against 1.4 s at the start for the whole; 14 idle ones were let go and
@@ -1236,18 +1334,25 @@ built yet; the reasoning, as measured on the development machine:
   after their GX call. The split, the runs (`BBHOST_LIST_RESOLVE=runs`) and
   the order to build it in are [list-resolve.md](list-resolve.md).
 
-**Draws committed ahead and spliced (`BBHOST_GXVK_LISTS=splice`, off by
-default while it is measured).** A first form of it is built: a pool of host
-threads (`bb-list0`, `bb-list1`) takes each GX-native draw a GX thread has
+**Draws committed ahead and spliced.** The segments below are built on
+this: a pool of host threads (`bb-list0`, `bb-list1`) takes each GX-native
+draw a GX thread has
 stored and commits it ahead of the command processor through the draw path
 itself, in a list mode - a run part's draw (as the run commit's parts make
 them) with its own packet, its params blocks kept as contents, its constant
 buffers' copies in an arena of its own, the targets the command processor last
-looked up for the same target names, and the caches read through their readers'
-paths under a lock their writers take exclusive (`src/host/cache_rw.h`).
+looked up for the same target names, and the caches - the GX buffers kept as
+twins too - read through their readers' paths under a lock their writers take
+exclusive (`src/host/cache_rw.h`). The table of the GPU writes still to land,
+asked at every binding, is one any thread reads without a lock
+(`src/host/page_serials.h`).
+A target let go leaves its map under that lock too, and its object stays
+readable for longer than a commit may use what was published of it. Memory the
+game keeps a table in is read by the command processor alone, which knows the
+writes still on their way to it: a draw that needs one is left to it.
 Whatever only the command processor's place in the walk answers - the pass,
 the barriers owed for what the draw samples, owed clears, a texture's refresh in
-the recording it lands in, occlusion queries and predicates, a cached set
+the recording it lands in, occlusion queries, a cached set
 still being the cache's, a home with a copy pending (one bound by its handle,
 or one a range is read inside by address, which must still be the home the
 command processor's own lookup would find there) - is noted, not read. At
@@ -1259,12 +1364,13 @@ checks fail, is drawn as before, counted by why. A draw that reads an answer of
 the walk's order (copy versions, GPU writes, the buffer shadow's mirrors,
 twins) is not committed, so the constant buffers' homes
 (`BBHOST_GXVK_HOMES=1`) are what give it most of its draws.
-`BBHOST_GXVK_LISTS=splice-compare` draws every draw as before and compares
-each draw the splice would have taken with the commit, field by field; the
-pool's threads keep cores of their own (`BBHOST_GXVK_LIST_CPUS=off`: anywhere).
-On lavapipe at Central Yharnam with the homes on, the pool committed 64% of
-the draws and the command processor spliced 55%; the compare found 0 of 52,269
-draws different, and the frames were within the noise of the homes alone.
+`BBHOST_GXVK_LISTS=segments-compare` (below) draws every draw as before and
+compares each draw the splice would have taken with the commit, field by
+field; the pool's threads keep cores of their own (`BBHOST_GXVK_LIST_CPUS=off`:
+anywhere). On lavapipe at Central Yharnam with the homes on, the splice alone,
+before the segments, committed 64% of the draws and the command processor
+spliced 55%; its compare found 0 of 52,269 draws different, and the frames were
+within the noise of the homes alone.
 
 **A draw belongs to its own frame, not to the one the command processor is in
 while the pool commits it.** The pool is often a frame ahead, so whatever a
@@ -1293,6 +1399,32 @@ was told one of the two: with TAA, DLSS or FSR 3 the static world's edges were
 softer than they had to be. `BBHOST_UPSCALE_JITTER=0` against the default, and
 `BBHOST_GXVK_LISTS=segments-compare` (its "dynamic state"), show it.
 
+**And it is made by the rules at its place.** Beside its records and the
+caches a draw is made by what every draw of a frame shares: the 3D scene and
+its depth as learned (whose draws are the camera's), the mip bias those take
+under an upscaler, whether the upscaler ran and the scene was drawn in the
+last eight flips, the settings and a few switches (`src/host/frame_rules.h`).
+The command processor learns and changes them draw by draw. A commit notes the
+rules it was made by - it is given up when they are others as it ends than
+before it began ("rules changed" among the pool's reasons) - and the splice
+asks for the same ("other rules"), else the draw is made in order. They are
+equal from one frame to the next, so nothing is given up where nothing
+changes. v0.2.41 asked only for the offset: where an upscaler was switched on
+or the resolution changed, one or two frames had draws of both kinds, with the
+mip bias and the characters' motion or without. With 43 settings changed in
+play and `BBHOST_GXVK_LISTS=segments-compare` that was 13,201 of 12.5 million
+draws on an RTX 4070 and 5,675 of 5.7 million on a Steam Deck.
+
+One thing is learned mesh by mesh: that the game moves it (its first draw in
+the velocity pass), from when on its G-buffer draws store their corners for
+the upscaler. A commit made before that notes the mesh it asked for in vain
+and how many were known; where more are known at its place the splice asks
+again, and a mesh that has become one of them is drawn in order
+(`src/host/moving_meshes.h`). Without it a character that had just come into
+view was without its own motion for a frame more. And the comparison leaves
+out a segment's draws whose settings changed after the segment was looked at:
+spliced, they are in the recording by then ("not compared" in its line).
+
 **Segments (`BBHOST_GXVK_LISTS=segments`).** A list a GX context finishes
 comes to the pool as the draws its context recorded, in order, and a pool
 thread cuts it into segments: draws one after another in the list's command
@@ -1304,32 +1436,35 @@ params buffer and merges what each noted for its splice. At the first of those
 draws the command processor checks that the stream holds the segment's tokens
 as recorded, checks the segment once as the splice checks a draw, and appends
 one op; the tokens of its other draws are given back as the walk meets them,
-without being read. By default the recorder replays the segment's packets
-into the command buffer from that op, chained. With
-`BBHOST_GXVK_SEGMENTS_REPLAY=secondary` the pool records them into a secondary
-command buffer instead - each draw under the caches' readers' lock, once the
-descriptor sets it binds are written - which the recorder executes: passes
-then begin able to hold secondaries where the device has
-`VK_KHR_maintenance7` (asked of the device only then), and are ended and begun
-again around them where it has not, at ~10 us of GPU time each. On an RTX
-4070 the two replays did as well as each other within noise, the inline one
-with a little less GPU time and a quarter of the pool's work a draw. A segment
+without being read. The recorder replays the segment's packets into the
+command buffer from that op, chained - on an RTX 4070 as well as the pool
+recording them into a secondary command buffer that the recorder executed,
+within noise, with a little less GPU time and a quarter of the pool's work a
+draw, and with no pass ended and begun again around them. A segment
 whose checks fail goes back to its draws' own splices, counted by why. The
 pool's constant-buffer copies take the last 16 MiB of the command processor's
 ring, which keeps the rest while the pool runs, so on a card with a small
 window of video memory the CPU writes both stay in video memory (in host
 memory the GPU read them across the bus: +11% GPU time on an RTX 4070).
 Their tables - the vertex and resource tables a draw's user data points at -
-take the last 16 MiB of GX's tables ring in the same way, in 1 MiB segments a
-pool thread owns while it places there, each taken again only once no commit
-placed in it can still be spliced and the recordings its commits went into
-have run; the command processor's part of that ring waits, at a lap, for the
+take 16 MiB of their own behind GX's tables ring in the same way. All three -
+copies, params blocks and tables - lie in segments (1 MiB; 1,024 params
+blocks) a pool thread owns from the moment it takes one until it takes the
+next, each taken again only once no commit made in it can still be spliced and
+the recordings its commits went into have run (`src/host/list_segments.h`,
+`src/host/gx_tables_ring.h`); the splice first marks the segments a commit
+used with the recording it goes into, then asks whether one was taken again;
+and the command processor's part of the tables' ring waits, at a lap, for the
 recording that last placed in a segment to have run. (Until 2026-11-13 a pool
 thread kept a chunk of the shared ring until it was full - across a rest at a
-frame cap too - and could write over tables the ring had handed out since.)
+frame cap too - and could write over tables the ring had handed out since.
+Until v0.2.42 a thread that stood still for more than a few flips in the
+middle of a copy could lose its segment to another, and the splice asked
+before it marked.)
 Unset, the switch follows the constant buffers' homes: segments where the
-homes bind by handle, off elsewhere (small video memory, an integrated GPU)
-with the reason in the log; the pool needs 8 hardware threads or more.
+homes bind by handle, off elsewhere (a graphics card with
+`BBHOST_TIGHT_MEMORY=1`) with the reason in the log;
+the pool needs 6 hardware threads or more.
 `BBHOST_GXVK_LISTS=segments-compare` draws everything in order and compares
 each draw of a segment that would have been spliced with its commit. On an RTX
 4070 with the homes on, uncapped, the command processor's time a flip fell
@@ -1342,23 +1477,32 @@ constant buffers' homes - and with them the segments and the copy-back
 captures they take - are on by default with a graphics card with room, or one
 with small video memory that has 5,000 MiB or more free at the start, and
 since v0.2.40 with less free too, the homes then in host memory
-(`BBHOST_GXVK_HOMES_SMALL`, below) - not on an integrated GPU, nor with tight
+(`BBHOST_GXVK_HOMES_SMALL`, below) - not with tight
 memory unless `BBHOST_GXVK_HOMES_SMALL=1` - at any frame rate since v0.2.40; before it, under Linux, only where the frame rate could
 gain from them, above 60 (a fixed rate above 60, or Display-Limited on a
 display above 60 Hz), which `BBHOST_GXVK_HOMES_RATE=0` keeps. Since v0.2.40
 the homes are also on by default on a smaller integrated GPU under Linux (a
-Steam Deck), without the segments (`BBHOST_GXVK_HOMES_APU`, below). The pool takes its threads from the CPUs the process may run on
-(its CPU affinity, so a `taskset` counts): two from 16 hardware threads, one
-from 8, none under 8, where the homes go on alone. With fewer threads the old
-path's command processor competes with the game's own, and the homes win
-more: with the game confined to 8, 6 and 4 hardware threads of an RTX 4070's
+Steam Deck; `BBHOST_GXVK_HOMES_APU`, below), and since v0.2.42 under Windows
+too, the segments with them (the pool on a smaller integrated GPU, below), as
+on an integrated GPU with 8 GiB of video memory or more under both. The pool
+takes its threads from the CPUs the process may run on (its CPU affinity, so a
+`taskset` counts): two from 16 hardware threads, one from 6 (from 8 until
+v0.2.42), none under 6, where the homes go on alone. With fewer threads the old path's command
+processor competes with the game's own, and the homes win more: with the game confined to 8, 6 and 4 hardware threads of an RTX 4070's
 Xeon (uncapped, alternating runs) they ran Old Yharnam 51%, 9.0% and 1.4%
 faster than the old path, Central Yharnam 5.1%, 5.5% and 2.8%, the sewer pit
 6.7%, 4.2% and 5.1%, the slowest frames no slower. Under
 Windows on an RTX 3070 Ti Laptop GPU with the game on 8 hardware threads
 (`start /affinity FF`) the default ran Old Yharnam 42% faster than the run
 commit and the other four places 3.2-6.3%, the process 19-51 points of CPU
-lower but at Old Yharnam. On Linux at 60 and below the frame
+lower but at Old Yharnam. With six (`/affinity 555`, six cores) one pool thread
+beside the homes, uncapped, against the homes alone: at 1080p, where the GPU
+was the limit, Old Yharnam, Central Yharnam and the Nightmare of Mensis within
+1.3% and the 99th percentile 9.7, 8.4 and 11.0 -> 8.0, 7.0 and 7.9 ms; at
+640x360, where the processor was, +15.9%, -5.5% and +6.1% and 9.5, 7.3 and 10.3
+-> 6.8, 6.9 and 7.8 ms. (At Central Yharnam the pool's duty found resting 3-6%
+faster and its frames less even, and kept working.) With four the pool thread
+ran 2.6-7.2% slower at 1080p with the same slowest frames, so none is started. On Linux at 60 and below the frame
 waits for its limit anyway: the pool rests at the cap, and the homes cost
 nothing measured there (`BBHOST_GXVK_HOMES_RATE`, below). On Windows, where the run commit is on by default, the
 homes take its place at any frame rate: the run commit gives way to them and
@@ -1382,17 +1526,18 @@ level, the GPU's time 2.6% longer), no image pushed to host memory.
 
 **The setups the rule left on the old path: one switch each
 (`BBHOST_GXVK_HOMES_RATE`, `_APU`, `_SMALL`).** Linux at 60 fps and below
-(until v0.2.40), a card under 5,000 MiB free (until v0.2.40), a card with
-tight memory and an integrated GPU (but a smaller one under Linux, since
-v0.2.40) keep the path before the homes by default: each of their
-constant buffers is resolved through copy versions, twins and pending GPU
-writes on the command processor (and under Windows the run commit is on
-there). Each has a switch: 0 the rule before, 1 its homes on by default
+(until v0.2.40), a card under 5,000 MiB free (until v0.2.40), a card taken as
+one with tight memory (none since v0.2.42, below) and an integrated GPU (a smaller one until v0.2.40
+under Linux and v0.2.42 under Windows, one with room until v0.2.42) kept the path before the homes by
+default: each of their constant buffers was resolved through copy versions,
+twins and pending GPU writes on the command processor (and under Windows the
+run commit is on there). Each has a switch: 0 the rule before, 1 its homes on by default
 there, 2 (or `compare`) its homes made there in compare mode - today's path
 bound, each binding checked against the home's mirror. Unset, the rate's is 1
 since v0.2.40, `_SMALL`'s 1 since v0.2.40 under 5,000 MiB free (0 with tight
-memory) and `_APU`'s 1 on a smaller integrated GPU under Linux (a Steam Deck)
-since v0.2.40, 0 elsewhere. Measured with alternating runs on an RTX 4070 (Linux) and the
+memory) and `_APU`'s 1 on an integrated GPU (a smaller one, such as a Steam
+Deck, since v0.2.40 under Linux and v0.2.42 under Windows; one with room since
+v0.2.42). Measured with alternating runs on an RTX 4070 (Linux) and the
 laptop's RTX 3070 Ti and Radeon 680M (Windows):
 - `BBHOST_GXVK_HOMES_RATE=1` (the default since v0.2.40), Linux at 60 fps
   and below, the pool resting at the cap: at a true 60 at Old Yharnam, the Nightmare of Mensis, Cainhurst's
@@ -1413,17 +1558,27 @@ laptop's RTX 3070 Ti and Radeon 680M (Windows):
   the runs at 30 in both orders), the frame rate, the slowest frames and the
   APU's power the same, the command processor's time the same but at Central
   Yharnam at 60 (+0.15-0.25 ms), for 112 MiB of host memory: on by default on
-  a smaller integrated GPU under Linux since v0.2.40. Under Windows an
-  integrated GPU keeps them off by default until they are measured there, and
-  under Linux so does one with 8 GiB of video memory or more;
-  `BBHOST_GXVK_HOMES_APU=1` turns them on, `=0` off.
+  a smaller integrated GPU under Linux since v0.2.40, and under Windows since
+  v0.2.42, with the pool (below). On an integrated GPU with 8 GiB of video
+  memory or more they are on by default since v0.2.42, with the pool, whose
+  draws bind GX's buffers' copies in video memory there: the 680M as it is
+  (10.8 GiB), against the run commit, ran the same at 960x540 uncapped, where
+  its GPU is the limit (Old Yharnam 75.1 and 74.9 fps, Central Yharnam 70.1 and
+  69.6, the Nightmare of Mensis 59.1 and 59.6), its slowest frames (the 99th
+  percentile) down from 17.4, 17.5 and 20.2 ms to 14.7, 15.4 and 18.1. At
+  640x360, its GPU still the limit, it ran 88.2, 80.7 and 67.6 fps instead of
+  88.5, 81.2 and 69.3, the slowest frames 12.5, 13.4 and 16.1 ms instead of
+  15.0, 14.9 and 17.8, and the command processor's thread was busy 41, 37 and
+  30% of the time instead of 70, 59 and 56. (In v0.2.35 a Radeon 8060S had run
+  Central Yharnam uncapped 2-6% slower with them.) `BBHOST_GXVK_HOMES_APU=0`
+  turns them off, `=1` on.
 - `BBHOST_GXVK_HOMES_SMALL=1`, a discrete card under 5,000 MiB free or with
   tight memory, its homes in host memory - unset, the same since v0.2.40 under
-  5,000 MiB free (`=0` the switch back), while a card with tight memory (all
-  its heaps under 12 GiB) keeps the path before the homes until it is
-  measured: there GX's buffers stay on today's path, and the pool's segments
-  with them, so under Windows the run commit would give way to the homes
-  alone. With a 4 GB card acted out (`BBHOST_TEST_VRAM_MB=2950`,
+  5,000 MiB free (`=0` the switch back). (Up to v0.2.41 a card with under 12
+  GiB in all its heaps - a 4 GB one in a PC with 16 GB of memory - was taken as
+  one with tight memory and kept the path before the homes, GX's buffers on
+  today's path and the pool's segments off with them; `BBHOST_TIGHT_MEMORY=1`
+  still takes a card so.) With a 4 GB card acted out (`BBHOST_TEST_VRAM_MB=2950`,
   1080p) the RTX 4070 under Linux ran Old Yharnam, Central Yharnam and the
   Nightmare of Mensis 1.9-2.7% faster than the old path uncapped and the same
   at 60 (59.9, the slowest frames the same), and the laptop's RTX 3070 Ti
@@ -1437,6 +1592,38 @@ laptop's RTX 3070 Ti and Radeon 680M (Windows):
   shows - and 15% at 60 at the Nightmare of Mensis, the pool resting there
   while the command processor held the frame back, gone with the pool's duty
   rule of v0.2.40 (`BBHOST_GXVK_LISTS_REST`, below).
+
+**The pool on a smaller integrated GPU (since v0.2.42).** A Steam Deck's
+draws read GX's vertex and index buffers where the game has them, so the pool,
+which commits no draw whose vertex records no GX buffer's handle binds, had
+nothing to commit there. Now a handle names the game's own memory there
+(`BBHOST_GXVK_IN_PLACE`, under "Buffers (the first stage)" below) and the pool
+runs by default, with one thread: it commits 84% of the draws, and two thirds
+of all draws are spliced. In alternating runs at Old Yharnam, Central Yharnam,
+Vicar Amelia and the Nightmare of Mensis, against the draws' own look-up of
+that memory, uncapped: at 1280x800 the slowest frames went from 29.2, 26.0,
+17.8 and 32.3 ms (the 99th percentile) to 22.7, 21.5, 17.5 and 24.8, the frame
+rate up 2.0, 0.8, 0.5 and 0.2%; at the 60 fps profile (960x600 shown at
+1280x800) from 24.0, 20.2, 13.8 and 27.4 ms to 18.9, 18.0, 14.5 and 21.0, the
+frame rate +4.8, +0.3, -1.2 and +0.9%. At a cap of 60 there the two are level
+(59.8 to 59.9 fps at three places either way), and at the Nightmare of Mensis,
+which does not hold 60, it runs 55.7 fps instead of 54.5. At the kit's own 30
+fps the two are level (30.05 fps at all four places, the GPU's time and the
+slowest frames the same). A first start's longest frame on arriving somewhere
+and the memory in use stayed as they were. (Handles that named copies of the
+buffers gained nothing over this, took up to 576 MiB and 192 MiB more for their
+uploads' staging, and made the first frame after a load 285 ms long at the
+Nightmare of Mensis where it is 164.) `BBHOST_GXVK_BUFFERS=0` goes back to the
+draws' own look-up, and the pool stays off with it (under Windows
+`BBHOST_GXVK_HOMES=0` beside it brings the run commit back, the whole path of
+before). Under Windows the pool takes the run commit's place: a Radeon 680M
+acted out as a smaller integrated GPU
+(`BBHOST_TIGHT_MEMORY=1`, with that class's memory rules), at 960x540 uncapped
+in alternating runs, went from 72.3, 68.4 and 57.4 fps to 74.5, 70.0 and 58.4
+at Old Yharnam, Central Yharnam and the Nightmare of Mensis (+3.0, +2.4 and
++1.7%, the GPU's time down 2-3%), its slowest frames (the 99th percentile)
+from 17.6, 17.7 and 20.7 ms to 14.7, 15.2 and 18.4; the pool commits 92% of
+its draws.
 
 **Homes in host memory (`BBHOST_GXVK_HOMES_MEMORY`, `BBHOST_GXVK_HOMES_FLUSH`).**
 Where the pool would take the video memory the images need, the homes' blocks
@@ -1470,7 +1657,7 @@ Where the homes lie in host memory and the GPU reads the same memory the CPU
 writes - an integrated GPU - a GPU copy of a copy-back into its home moves
 bytes the CPU could have put there, in a transfer batch with its barrier. With
 `cpu`, the default there, and the pool's
-segments off (as on a Steam Deck), a copy-back captured whole takes no GPU
+segments off (as on a Steam Deck until v0.2.42), a copy-back captured whole takes no GPU
 copy: the home's slot points at the capture, and every binding of the home -
 by handle or by address - binds the capture, until the command processor
 copies it into the home (a memcpy of about a kilobyte) at the retire of the
@@ -1512,13 +1699,12 @@ batches from 24.63 a frame to 9.95, the copies into homes from 171 a frame to
 15 (made in an uploads' command buffer at 1.4 submissions a frame), the buffer
 transfers' bytes from 457 to 120 KiB a frame; the pool committed 79.9% of the
 draws (78.7% before), and its spliced draws were 4% more a frame, in fewer,
-longer segments. `BBHOST_GXVK_HOMES_WAIT=0` puts the copy-backs in place as
-before; `=first` puts each into the uploads of its own submission without
-waiting; `=check` models on the CPU the copies as they are recorded and, at
-every read of a home, compares the bytes the GPU will hold there with those
+longer segments; the GPU's time a frame fell 2.5-3.3%.
+`BBHOST_GXVK_HOMES_WAIT=check` models on the CPU the copies as they are
+recorded and, at every read of a home, compares the bytes the GPU will hold there with those
 the order of the game's commands gives it - over the six places on lavapipe,
 312,968 reads, none different. Where the CPU settles the homes (above: an
-integrated GPU with the pool's segments off, as on a Steam Deck) it does
+integrated GPU with the pool's segments off, as on a Steam Deck until v0.2.42) it does
 nothing. Timed on the RTX 4070 (warm caches, two alternating runs each way),
 the GPU's time a frame was 2.5-3.3% lower at Central Yharnam, Cathedral Ward
 and the Forbidden Woods at 1080p uncapped and at Cathedral Ward at 3840x2160,
@@ -1711,19 +1897,14 @@ for 3 s (the title's menus meet an uncapped game's 960 cap).
 each in turn (a check); `BBHOST_GXVK_LISTS_REST_LOG=1`: every window of the
 rule in the log.
 
-**Tessellated draws and the upload heap's vertex records
-(`BBHOST_GXVK_LISTS_TESS`, `BBHOST_GXVK_LISTS_VERTEX`, off by default while
-they are measured).** The pool refused every tessellated draw - 10% of Old
-Yharnam's draws, 7-9% at Cainhurst's courtyard and the sewer pit - and the
-command processor drew them in order. Nearly all of them are the particles on
-the host's tessellator with the LS as the pipeline's vertex stage: nothing is
-recorded or made before their draw, so `BBHOST_GXVK_LISTS_TESS=1` has the pool
-commit them as it commits a plain draw, with the hull factors and the programs
-the command processor made (one not made yet stops the commit: the draw in
-order makes it). The game's own hull draws and the LS pass stay the command
-processor's, and a tessellated draw in order makes every clear owed before
-it, so its splice falls where one is owed. Their vertex records - and 52% of
-the plain draws' the pool left to the command processor ('mirrors') - lie in
+**The upload heap's vertex records (`BBHOST_GXVK_LISTS_VERTEX`, on since
+v0.2.41 where vertex data is copied as recorded, below).** The pool refuses every tessellated draw -
+10% of Old Yharnam's draws, 7-9% at Cainhurst's courtyard and the sewer pit -
+and the command processor draws them in order: committed too, the particles on
+the host's tessellator, with the hull factors and the programs the command
+processor made, gained nothing on an RTX 4070 (uncapped, four places: within
+1.2% either way, no gain in any), so that switch is gone. 52% of the plain draws' vertex
+records the pool left to the command processor ('mirrors') lie in
 GX's upload heap: renamed copies and ring allocations the game wrote before
 the GX call, handed out again only behind an end-of-pipe label after the
 draw's work. `BBHOST_GXVK_LISTS_VERTEX=1` has the pool copy them as it
@@ -1738,9 +1919,8 @@ a stream's elements read one copy laid out as guest memory, with the binding,
 the attribute offsets and the packing the draw in order has: the commits take
 the pipelines the draws in order build. Any other writer of the heap - a GPU
 write, a copy version, a twin, its unmap - trips stage 1d.1's guard, and a
-commit copied before a trip falls at its splice. `=2` for either draws every
-commit or segment that holds such a draw or copy in order too and compares
-it, and checks each record's bytes in the copy against the guest bytes its
+commit copied before a trip falls at its splice. `=2` draws every commit or
+segment that holds such a copy in order too and compares it, and checks each record's bytes in the copy against the guest bytes its
 draw in order reads; the splice compare leaves out where copies lie (which
 attributes share a binding at which offset, which elements arrive packed, a
 copy's or an import's buffer and offset), counts the draws that differ only
@@ -1748,10 +1928,11 @@ there apart and logs the first few. On an RTX 4070 (segments-compare, the
 pool never resting, Old Yharnam, Laurence's staircase and Central Yharnam)
 2,263,704 commits compared with 0 differences, 0 of 2,100,988 records' bytes
 different, 731,000 copies for 4.61 million records; on lavapipe 202,807 and
-0. With both on, 'kind' is left to the geometry-shader draws (0.1-1.2% of the
-draws) and 'mirrors' to the dynamic buffers' own memory (33-50 draws a flip),
-and the pool commits 76-93% of the draws at the census places (the Hunter's
-Dream 64 -> 84%, Laurence's staircase 53 -> 83%). The draws they free still
+0. With it and the tessellated commits on, 'kind' was left to the
+geometry-shader draws (0.1-1.2% of the draws) and 'mirrors' to the dynamic
+buffers' own memory (33-50 draws a flip), and the pool committed 76-93% of the
+draws at the census places (the Hunter's Dream 64 -> 84%, Laurence's
+staircase 53 -> 83%). The draws they free still
 wait: with the pool's duty rule (uncapped, alternating runs, the copies still
 made an element at a time) the frame rate stayed within -0.8% and +1.0% of the defaults and the command processor's time
 a flip within -0.07 and +0.22 ms - the freed draws arrive late at Central
@@ -1760,7 +1941,7 @@ first draw opens its run in order at Old Yharnam. At 60 the pool rests and
 they cost nothing: 1-5 points of CPU over the path before the homes, as the
 homes alone.
 
-**Vertex and index data copied as recorded (`BBHOST_VERTEX_RECORDED`).** The
+**Vertex and index data copied as recorded.** The
 vertex records and index ranges GX rewrites are of two kinds: those in its
 upload heap - a dynamic buffer's renamed copy from a Map discard, the ring of
 the user-primitive draws - which the game writes on the CPU before the GX call
@@ -1805,8 +1986,12 @@ the bytes before. A copy-back is left to the GPU as before when a draw that
 could not be copied (over 1 MiB, the ring full of the recording's copies, a
 vertex shader fetching its records itself) reads the buffer in place and has
 not run yet, when a GPU write over it is still to land, when an earlier
-copy-back's copy version over it is still to be put in place, or when the
-buffer is also bound another way; a draw's copy of a range under such a copy
+copy-back's copy version over it is still to be put in place, when a texture,
+target or twin is over it - a texture only while its GX resource is the live
+one there: a destroyed one's surface not retired yet over memory GX reused for
+the buffer is no reason (it sent a buffer's first copy-back after a load to the
+GPU, and each one after it waited on the one before) - or when the buffer is
+also bound another way; a draw's copy of a range under such a copy
 version is left to the old path too, which binds the version. The write comes before the GPU's would have; the CPU
 reaches a dynamic buffer's own memory only through a Map that waits for the
 GPU, and `BBHOST_COPYBACK_WATCH=1` checks that: each such range is closed to
@@ -1814,11 +1999,10 @@ the CPU until its copy's submission has run, and every access to it and every
 Map of it in that time is counted. With it on the copy-back captures' ring lies
 in host-cached memory, since the command processor makes those copy-backs from
 it: on an RTX 3070 Ti Laptop GPU its reads of the ring in video memory across a
-resizable BAR held the command processor at 99% in the Forbidden Woods. Unset,
-it is on, on every device; `=0` the old path; `=compare` the old path with each
-copy the switch would make checked against the bytes the old path gives the
-draw (at the draw where those are on the CPU, else once its submission has
-run). Measured uncapped, three rounds of each, against the old path: on the RTX
+resizable BAR held the command processor at 99% in the Forbidden Woods. It is
+on, on every device; a compare of each copy against the old path's bytes at
+the draw (`BBHOST_VERTEX_RECORDED=compare` up to v0.2.41) found none differing
+on the RTX (2.69 million). Measured uncapped, three rounds of each, against the old path: on the RTX
 3070 Ti Laptop GPU (resizable BAR) at 1920x1080 the Forbidden Woods at 131.8 fps
 against 130.0, Old Yharnam at 117.9 against 118.2 and Central Yharnam at 125.9
 against 125.8, the command processor's time a draw 10-14% lower at all three
@@ -1832,8 +2016,9 @@ processor there 3.8% against 7.4%); on a Steam Deck the same three places at
 share of the CPU 0.4-0.8 points higher.
 
 **The run commit's duty (`BBHOST_RUN_COMMIT_REST`).** Where Windows' default
-keeps the run commit - an integrated GPU, tight memory, and with
-`BBHOST_GXVK_HOMES_SMALL=0` a card under 5,000 MiB free - the same rule decides when it forks a run's parts, without the
+keeps the run commit - tight memory, and with `BBHOST_GXVK_HOMES_SMALL=0` a
+card under 5,000 MiB free, or with `BBHOST_GXVK_HOMES_APU=0` an integrated
+GPU - the same rule decides when it forks a run's parts, without the
 frame-rate experiments: it rests while a cap holds the frame and while the
 frame is the GPU's, and works anywhere else, as it did. Resting, no run is
 forked: the command processor draws every draw in order and the run commit's
@@ -1908,18 +2093,53 @@ buffer's bytes against their hash when copied, the device copy read back -
 and the exit report counts the bindings by handle, the fallbacks by reason
 and any disagreement.
 
-GX's buffers are bound by handle by default on a discrete GPU and on an
-integrated GPU with 8 GiB of video memory or more (`BBHOST_GXVK_BUFFERS=0`
-keeps today's path). With small video memory (under 7.5 GiB free at the
+GX's buffers are bound by handle by default on a discrete GPU, on an
+integrated GPU with 8 GiB of video memory or more and, since v0.2.42, on a
+smaller one, for the pool's sake (above; `BBHOST_GXVK_BUFFERS=0` keeps today's
+path). With small video memory (under 7.5 GiB free at the
 start) their copies have a budget - an eighth of what is free, 256-512 MiB
 (`BBHOST_GXVK_BUFFERS_BUDGET_MB`) - where the least recently bound goes
 first and the pool gives room back before the buffer shadow's mirrors are
 refused: without the copies the mirrors carried the meshes, and at a 4 GB
 card's budget they were refused room and the draws read their vertices
-across the bus. A smaller integrated GPU and tight memory keep today's path,
-where the draws read GX's buffers where they are - the buffer shadow in
-place, or no shadow - so a copy would hold memory the system needs, unless
-`BBHOST_GXVK_BUFFERS=1`. The log's `gpu: memory:` line says which
+across the bus.
+
+A graphics card's class goes by its video memory alone. Up to v0.2.41 one with
+under 12 GiB in all its heaps together was taken as one with tight memory, as a
+Steam Deck is - under Windows every 4 GB card in a PC with 16 GB of memory, half
+of which the GPU may share (a player's Radeon RX 570: 12,016 MiB in all). Such a
+card kept today's path with neither copies nor the buffer shadow:
+every draw read its vertices and indices across the bus, in every frame, while
+more than 1 GiB of the card's memory stayed unused. An RTX 4070 held to that
+card's 3,245 MiB free (`BBHOST_TEST_VRAM_MB`; 1080p, no frame cap) took 39.9,
+44.6, 17.1 and 73.5 ms of GPU time a frame so at Old Yharnam, Central Yharnam,
+Vicar Amelia's room and the Nightmare of Mensis, and takes 8.8, 10.1, 7.7 and
+8.7 as the card with small video memory it is, with 2.9 GB of it in use instead
+of 2.1. `BBHOST_TIGHT_MEMORY=1` still takes a card as one with tight memory. In
+a PC with 12 GB of memory or less a card with under 12 GiB in all its heaps
+keeps two of that class's limits, which spare the PC's memory rather than the
+card's: 256 MiB of upload staging made ready during loads instead of 768, and
+the render-target heap grown for live changes up to 1080p's pixels only.
+
+On a smaller integrated GPU a handle names no copy but the game's own memory
+(`BBHOST_GXVK_IN_PLACE`, 1 there and 0 elsewhere unless given): at its first
+binding a buffer's memory is looked up once, for exactly its bytes, and the
+entry keeps the import that holds it and the offset - what today's path binds
+there, looked up again for every draw. An import that goes (idle for a minute,
+or taken over by a larger one) sends its entries back first, each placed again
+at its next binding, and the last binding of its entries counts as its use, so
+one in use is never idle. A draw the pool committed names the import before it
+is in any recording, so with this on an import that went is freed only once no
+such draw can still be spliced and the recording open then has run
+(host/import_linger.h; `BBHOST_TEST_IMPORT_CHURN=<n>` lets one import in n go
+ten times a second, in use or not, and frees each at the first moment it may
+be, which a run checks this with). A buffer no
+import holds whole keeps today's path and is looked at again half a second
+later. `BBHOST_GXVK_BUFFERS=2` checks that
+today's path finds the bytes at the same place in direct memory; the exit
+report counts the entries placed, sent back and refused.
+
+The log's `gpu: memory:` line says which
 (host/memory_policy.h). On an RTX 4070, uncapped, the frame rate goes from
 83.6 to 94.6 at Old Yharnam and from 82.2 to 95.0 at the Nightmare of Mensis
 by handle, the command processor taking 1.4-1.6 ms a flip less; at 60 it
@@ -1943,8 +2163,7 @@ Yharnam, the Nightmare of Mensis and the Cainhurst courtyard (Old Yharnam
 92.8 to 98.3 fps), with the GPU's time, the frames and the frame pacing
 unchanged.
 
-**The upload heap (the stage's second part, off by default while it is
-measured).** GX's device gives its block pool one region - GX's upload heap,
+**The upload heap (the stage's second part, off by default).** GX's device gives its block pool one region - GX's upload heap,
 160 MiB, made by the pool's init, which is on the decomp list - and every
 renamed constant buffer, Map rename and ring allocation comes from it. The
 pool hands out from both ends of it: the deferred contexts from the heap's
@@ -1999,8 +2218,8 @@ heap too - bbhost's copies of GX's renamed buffers and the game's main
 thread - and the CPU reads video memory at about 30 MB/s. The heap stays in
 host memory, where `=1` binds it.
 
-**The heap's constant buffers, snapshotted with no lookups (on by default;
-`BBHOST_GXVK_HEAP_SNAP=0` keeps today's path).** On a discrete GPU, binding
+**The heap's constant buffers, snapshotted with no lookups (always, since
+v0.2.42).** On a discrete GPU, binding
 the heap in place has the shaders read those constant buffers from host
 memory across the bus, where today's copies sit in video memory, so the GPU
 took 0.2-0.3 ms a flip more uncapped at Old Yharnam and the Nightmare of
@@ -2022,47 +2241,23 @@ binding: a GPU write noted over the heap, a copy version made into it, a twin
 made over it, its memory unmapped. The first such event is said in the log,
 and from it on every binding of the heap asks the lookups again; in the
 command processor's order it comes before any binding that could see it.
-`BBHOST_GXVK_HEAP_SNAP=compare` keeps today's path and checks each binding's
-lookups against the answers. The exit report counts the bindings that took
-the answers, the ones that did not by reason (stored to, empty or over 1 MiB,
-past the heap's end, a draw with CPU-written windows, snapshots off, a check
-that needs the lookups, no ring yet, after a trip), each guard, and with
-compare each disagreement. On an RTX 4070, uncapped, the command processor
-takes 0.46-0.49 ms a flip less at Old Yharnam, the Nightmare of Mensis and
-Central Yharnam, and Old Yharnam goes from 90.6 to 95.1 fps; at 60 it takes
+The exit report counts the bindings that took the answers, the ones that did
+not by reason (stored to, empty or over 1 MiB, past the heap's end, a draw
+with CPU-written windows, snapshots off, a check that needs the lookups, no
+ring yet, after a trip), and each guard. On an RTX 4070, uncapped, the
+command processor takes 0.46-0.49 ms a flip less at Old Yharnam, the
+Nightmare of Mensis and Central Yharnam, and Old Yharnam goes from 90.6 to
+95.1 fps; at 60 it takes
 up to 0.55 ms a flip less, with the GPU's time, the frames and the frame
 pacing unchanged.
 
-**Copy-backs from the heap with no CPU copy (`BBHOST_GXVK_HEAP_COPY`, off by
-default while it is measured).** GX's map resolves copy each renamed buffer
-back to its own memory, its home - on the console a GPU copy in command
-order. bbhost makes each such copy-back a copy version: the source's bytes
-copied into staging as the command processor reaches it, bound for the home's
-draws until the batch's GPU copy puts them in place, so a draw of the home
-sees what the copy-back will write. Every such source is a renamed copy in
-GX's upload heap, which the game hands out again only after the work that
-read it has completed. With `BBHOST_GXVK_HEAP_COPY=1` the version is the
-source range itself: no staging and no CPU copy. The batch's GPU copy reads
-the heap; a draw that binds the home as a constant buffer takes the source
-through the heap's snapshot above, so no shader reads a renamed constant
-buffer in place (one over the snapshots' 1 MiB puts the copy-backs in place
-first); a vertex or index binding reads the heap. The release order
-is checked every run for these sources as for the arena: each source stamps
-the hand-out it lies in with its submission, and one source in 64 has its
-bytes hashed when it is taken and again when its submission has completed.
-GX can hand a source out again before its copy has run: it retires a
-context's blocks when UpdateSubresource kicks the context's command buffer,
-before the copy-backs that read renames in them are resolved, which on the
-console run right after the retire. So such a hand-out waits for the GPU
-first, as GX's own block reclaim does: what is recorded is submitted and
-run, and the copy has read the source before its new owner writes it.
-Changed bytes, or sixteen such waits within a minute, send every copy-back
-back to a CPU copy for the rest of the run. A source no hand-out
-holds, one an earlier version covers, one while the heap's
-snapshots are off or after their guards tripped, and any with window imports
-take today's copy, counted by reason. `BBHOST_GXVK_HEAP_COPY=compare` copies
-as today, runs the proof over the sources as 1 would, and compares each
-version with its source at its batch.
+**Copy-backs from the heap with no CPU copy** - each copy version the
+source range in GX's upload heap itself, held by the arena's release proof
+until its submission had completed - were measured on an RTX 4070 and
+parked: the copy tokens took 0.14-0.15 ms a flip less, but the command
+processor's time a flip did not move. Since v0.2.42 the switch
+(`BBHOST_GXVK_HEAP_COPY`) is gone: a copy-back's version is a CPU copy into
+staging, or the copy-back's capture with the homes below.
 
 **Constant buffers in device-local homes made at their creation, bound by
 handle (`BBHOST_GXVK_HOMES`, on by default with a card with room or 5,000
@@ -2094,16 +2289,16 @@ instead - the homes touching each 4 KiB page as an immutable list swapped by
 pointer, freed once no reader can hold it, a run of changes seen whole or not
 at all - and change nothing. A home ends with its buffer, and a buffer made past the
 pool's budget (128 MiB, `BBHOST_GXVK_HOMES_BUDGET_MB`) takes today's path for
-its life. Off on an integrated GPU (but a smaller one under Linux, since
-v0.2.40: `BBHOST_GXVK_HOMES_APU`); with small video memory under 5,000
+its life. On an integrated GPU by default too (a smaller one since v0.2.40
+under Linux and v0.2.42 under Windows, one with room since v0.2.42; off with
+`BBHOST_GXVK_HOMES_APU=0`); with small video memory under 5,000
 MiB free at the start, unless a budget is given, in host memory since v0.2.40
 (in video memory, on a 4 GB card the pool's ~80 MiB pushed images into host
 memory), off with `BBHOST_GXVK_HOMES_SMALL=0`; from 5,000 MiB free (a 6 GB card) the
 pool's budget is the same 128 MiB. `BBHOST_GXVK_HOMES=compare` keeps today's path bound, keeps
 the homes beside it with a CPU mirror of each, and checks each binding of a
 home against its mirror (and each capture against the bytes today's copy
-takes at the token); `=twins` keeps the homes as device-local twins
-(`BBHOST_GX_TWINS=2`), as measured before. With
+takes at the token). With
 `BBHOST_GXVK_COPYBACK_CHECK=1` each dynamic constant buffer's
 UpdateSubresource notes a hash of the bytes the rename gets, and each capture
 is compared with it and its source's block classed: the update's own block, a
@@ -2120,7 +2315,7 @@ another thread before the capture read it.
 | `tools/hlsl_verify.py` | captured draws and dispatches replayed with DXC's stage against the lift's |
 | `gcndis` | disassembles GCN programs |
 | F12 in game | dumps the frame, every render target and the draw list into a folder of its own (`tools/f12_check.py` reads it; `BBHOST_F12_PNG=1` for PNG) |
-| `BBHOST_CAPTURE_DRAW` + `drawreplay` | captures one draw with its inputs and replays it outside the game; `BBHOST_CAPTURE_DISPATCH` does the same for a compute dispatch. A capture whose shaders read constant buffers as uniform buffers replays them so; `--ps`/`--vs` may give a module that reads them as storage buffers, and `--zero-past-range` gives those 0 where a uniform buffer reads 0 (past its V#'s range). `BBHOST_CAPTURE_PAST_RANGE=1` captures only a draw whose constant reads pass a V#'s range; `BBHOST_CAPTURE_ONCE=1` takes each matching pipeline once, a tessellated draw's once for each pair of vertex and hull shaders it is drawn with |
+| `BBHOST_CAPTURE_DRAW` + `drawreplay` | captures one draw with its inputs and replays it outside the game; `BBHOST_CAPTURE_DISPATCH` does the same for a compute dispatch. A game-hull draw is captured on its native hull pipeline, as it was drawn - its LS's and hull's constant buffers' bytes as the draw bound them too - and replays so. A capture whose shaders read constant buffers as uniform buffers replays them so; `--ps`/`--vs` may give a module that reads them as storage buffers, and `--zero-past-range` gives those 0 where a uniform buffer reads 0 (past its V#'s range). `BBHOST_CAPTURE_PAST_RANGE=1` captures only a draw whose constant reads pass a V#'s range; `BBHOST_CAPTURE_ONCE=1` takes each matching pipeline once, a tessellated draw's once for each pair of vertex and hull shaders it is drawn with |
 | `BBHOST_CB_UNIFORM=compare` | with the constant buffers read only at constant offsets as uniform buffers (the default; `=0` storage buffers), checks every 16th such draw: each uniform binding the storage binding's bytes from their first, and in the copies' ring the game's bytes |
 | `BBHOST_UBO_ALIGN=<bytes>` | takes the uniform-offset step as that many bytes (a power of two up to 256, larger than the device's), so the draws whose uniform buffers start off NVIDIA's 64-byte step start off it on any GPU and draw as they draw there |
 | `BBHOST_CB_CENSUS=1` | with `BBHOST_TOOLING=1`, counts every constant-buffer binding by stage, by what reads it, by size, by where it is bound from and by its first byte's alignment, and the stages by their buffer count |
@@ -2133,6 +2328,8 @@ another thread before the capture read it.
 | `BBHOST_PREDICT_PS_CLIP` | the pixel shaders' clip twins built at the start (on on discrete GPUs, off on integrated ones, where the Steam Deck showed no gain; `0`/`1`) |
 | `BBHOST_HULL_PREBUILD=0`, `BBHOST_TESS_DYNAMIC_STRIDE=0`, `BBHOST_HULL_PREBUILD_CHECK=1`, `BBHOST_HULL_PREBUILD_ONLY` | tessellated meshes' pipelines built ahead of their draws: off (on by default); native hull pipelines with their meshes' strides fixed (dynamic by default), which turns the prebuild off too; the check against the in-order build; the sets to keep it to - see **Tessellated meshes' pipelines ahead of their draws** above. `BBHOST_TESS_NATIVE_LINKED=1` links a native hull pipeline from libraries where the driver has them (built whole by default); `BBHOST_LOG_TESS_CREATIONS=1` logs each tessellation stage GX creates, with its flip and its bundle entry |
 | `BBHOST_GX_HOLD_WRITTEN=0` | a buffer's or texture's memory goes back to the game's heap as soon as the game lets it go, even with a GPU write into it still to run (held until that write has run by default: a late one landed in whatever the game put there next) |
+| `BBHOST_TEST_UPLOAD_WAIT=<n>` | every n-th texture upload a bind makes waits as if a GPU write were still to land on its bytes in the recording being made: submitted in the middle of its draw, waited for, then detiled - the path a pending write takes, run where none asks for it (counted apart in the exit report) |
+| `BBHOST_TEST_NO_PUSH_DESCRIPTORS=1` | the graphics driver taken for one without push descriptors (`VK_KHR_push_descriptor`; AMD's older ones under Windows): each draw's constant buffers in its descriptor sets, and the drawing pool not started, as it commits no such draw |
 | `BBHOST_TEX_MODS_DELAY_S=<s>` | the first walk of the texture replacement folders waits that long, as on a slow disk: for a check of the textures made before it |
 | `BBHOST_TEX_MODS_PAUSE_MS=<ms>`, `BBHOST_TEX_MODS_RETRY_MS=<ms>` | the texture replacement folders' watcher: its pause between walks fixed at that (50 times the last walk's time otherwise, 2 to 30 s); how long after a failed read a file is read again (30 s, twice as long after each failure more, up to 32 minutes) - the unit test's |
 | `BBHOST_VA_TRACE=1` | logs every guest-memory import made, put in place, retired and freed, every window whose page-table entries move, every device buffer made through `create_dev_buffer` with its owner and every staging or scratch chunk freed (`va:` lines, the wall clock in seconds and microseconds, to match `journalctl -k -o short-unix`); a device fault report then looks its addresses up in them. `=2` adds the driver's own binds and unbinds where it reports them (VK_EXT_device_address_binding_report) |
@@ -2144,16 +2341,17 @@ another thread before the capture read it.
 | `BBHOST_TEST_LOSS_REPORT=<flip>` | with the markers on (`BBHOST_GPU_CHECKPOINTS=markers-dry` on lavapipe), once, at the first 300-flip report when that many flips have been shown: the report a lost device would make from the ops recorded and words made to fit them - the GPU stopped at the newest transfer barrier out of a batch of copies and fills after a draw, then at a submission's start - with nothing lost or hung |
 | `BBHOST_TRANSFER_CENSUS=1` | counts every buffer copy, fill and update and every buffer-image copy by whether it reads or writes host memory (a buffer outside the device-local heaps, or the game's own memory imported), with their bytes and the transfer batches holding any: a line every 120 flips, the same by call site every 1,200 flips, the whole run's at the exit (`gpu: transfer census ...`) |
 | `BBHOST_RINGS_STAGED=compare` | the rings the CPU writes staged as with `=1` (on a graphics card with a transfer queue; `=graphics-compare` staged with their copies on the graphics queue, on any card), and one copied span in 64 (its first 256 KiB) read back after its copy, by the submission that made it, and hashed against the bytes its staging held at the submission once that submission has run; the differing ones logged, the counts in the `gpu: staged rings:` line (the 300-flip report and the exit) |
-| `BBHOST_VERTEX_RECORDED=compare` | the old path for the vertex and index data GX rewrites, and each copy as recorded the switch would make checked against the bytes the old path gives the draw: at the draw where they are on the CPU (a copy version's, a snapshot's, guest memory with no GPU write over it still to land), else the copy kept and checked against guest memory once the draw's submission has run (not where a copy-back or a Map of the buffer came after the draw); a dynamic buffer's record under a GPU write still to land, which the switch reads in place, is not compared; the copy-backs it would make kept on the side as their model; the counts in the `vertex data as recorded, compare` line, the first differing ones logged |
 | `BBHOST_VERTEX_SHARE_CHECK=1` | each copy as recorded that a later draw of the same recording binds again checked against the memory it was copied from, at that draw: the counts at the end of the `vertex data as recorded` line, the first differing ones logged |
 | `BBHOST_COPYBACK_WATCH=1` | (Linux) each copy-back the command processor makes into a dynamic buffer closed to the CPU - every 4 KiB page of it in every view, inaccessible - until the copy's submission has run: a CPU access to it is counted (in the range or beside it, read or write, by which thread, the first few named) and let through one instruction at a time; a Map handing the buffer's memory out in that time is counted; a buffer the CPU reached keeps its later copy-backs on the old path; the counts in the `access watch` line |
 | `BBHOST_KNOWN_WATCH=1` | (Linux) the same watch over each vertex record of a middleware draw copied as known memory (YEBIS's, Scaleform's), from the copy until the draw's submission has run: an access in the range is the library touching bytes it keeps for the draw; the counts in the `access watch` line |
-| `BBHOST_SF_KNOWN_VERTEX=2`, `BBHOST_WRAPPER_KNOWN=2` | Scaleform's vertex records through the mirror of its mesh cache as before (the wrapper's own draws': read in place as before), each checked against the copy the default makes: its bytes against what the old way binds (a snapshot's copy, else guest memory), and its range against the draw's highest vertex read again from every index; the counts on the `render:` line after the middleware's, the first differences logged; with it, a vertex record bound from a copy version or a window is an error on the exit report's line |
 | `BBHOST_COPY_ELIDE=compare` | the copies left unmade are made as well, and at each one's end its source is compared with its destination on the GPU: a difference is a write that reached the source unnoticed (counted and logged; `=0` makes every copy where the game asks for it) |
+| `BBHOST_UNREAD_MAPS=0`, `=compare` | the velocity map and the half- and quarter-size depths drawn in every view, those nothing reads them in too (by default they are left out of those: **Maps nobody reads**, above). `compare` cannot draw both ways, since what differs is a map nothing reads: it draws them all and counts the draws that read one where the default would have left it out, and 0 belongs in the exit report's `unread maps` line. One rule rests on the game's code alone: the effects that draw over the half-size depth (type 10001 of the effect files, eleven of the game's effects) keep the depths while one lives, and no test run has met one |
+| `BBHOST_POST_TILES=0`, `=compare` | the sun shadow's blur drawn over the whole screen (by default over the tiles near a shadow's edge alone: **The sun shadow's blur, at the shadows' edges**, above). `compare` draws by tiles, and each pass whole as well, into images of its own, and compares the two results on the GPU: 0 differing, and 0 other draws at the second image, belong in the exit report's line, which has the share of the screen's tiles drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_POST_TILES_MUTANT=1` has the sort look at each tile alone and not around it, which `compare` must catch |
+| `BBHOST_GLOW_REGIONS=0`, `=compare` | the glow's blurs and its addition to the picture drawn over the whole screen (by default in the regions something glows in, or near, alone: **The glow, where something glows**, above). `compare` draws by regions, and each such pass whole as well, over a copy of what its target held, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_GLOW_REGIONS_MUTANT=1` takes light to reach no further than its own texel, which `compare` must catch |
+| `BBHOST_MERGE_DRAWS=0`, `=compare` | the depth of field's two pairs of draws over the whole screen drawn apart, as the game asks for them (by default each pair is made one draw: **Two draws of the depth of field in one**, above). `compare` makes each one, draws both as well, into another image, and compares the two on the GPU: 0 differing belongs in the exit report's line (with `BBHOST_TOOLING=1` as well). `copy` or `mix` makes one of the two pairs alone. `BBHOST_MERGE_DRAWS_MUTANT=1` reads the added texel one to the right, which `compare` must catch |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |
 | `BBHOST_CB_RANGE_CHECK=1` | a lifted shader checks each dword it reads from a uniform buffer against the buffer's range (0 at or past it), and a buffer shorter than what the shader reads is bound as a uniform buffer too. By default there is no check and such a buffer is left a storage buffer (each such pipeline named once in the log, and counted in the exit report). Translations and lifts made with it are kept apart in the cache |
-| `BBHOST_MW_COPIES=0` | the middleware's known vertex and index bytes copied at each draw that reads them, not once by their contents |
 | `BBHOST_RINGS_STAGED_TIME=1` | the staged rings' copies timed on the GPU where they run in a command buffer of their own on the graphics queue (`BBHOST_RINGS_STAGED=graphics`: a timestamp before and one after them); the average, the longest and the time a flip in the `gpu: staged rings:` line |
 | `BBHOST_UPSCALE_CHECK=4` + `tools/upscale_check.py` | the upscalers' reprojection check, with an upscaler on and `BBHOST_UPSCALE_JITTER=0`: in place of the upscaler's picture, green where the motion explains how the scene changed since the last frame, red where it does not, blue where a surface came from off the screen; every 30 frames the log has red's share of what changed, over the picture and in sixteen bands of its width, and the tool sums it over the windows where the picture moved |
 | `bbhost --stream-selftest[=N]` | checks the command stream headless against a CPU model, N rounds (16 by default), and exits with 0 when it matched; run it with `BBHOST_VK_VALIDATE=1` too |
@@ -2288,7 +2486,11 @@ the light, the splits or the atlas change. Cascades 0 and 1 (the hunter, the
 enemies near) are drawn every frame. Each drawn cascade clears its own
 quadrant of the atlas (a rectangle clear token) rather than cascade 0
 clearing all four, so a cascade left out keeps last time's shadows and the
-matrices they were drawn with (`engine/shadow_cadence.h`).
+matrices they were drawn with (`engine/shadow_cadence.h`). When all four are
+drawn, the renderer makes their clears one of the whole atlas again
+(`host/clear_parts.h`): a graphics chip can clear a whole depth image by its
+tile data alone, while a part is drawn, every texel of it.
+`BBHOST_GX_CLEAR_PARTS=0` clears each quadrant by itself.
 
 Performance mode draws them at 30 a second. `BBHOST_CSM_RATE=<Hz>` sets the
 rate (`0`: every frame, as the game); `BBHOST_CSM_TRACE=1` logs every 600
@@ -2300,4 +2502,4 @@ Measured headless in Central Yharnam on a Radeon 8060S, alternating runs
 without it against 125 and 124 with it (+6%, the lowest second 105-110
 against 113-119); at 1080p, where the GPU limits, no change (108 against
 104-108). Each far cascade was drawn about every other frame at 100-115 fps.
-At 60 fps or below nothing changes: every cascade is drawn every frame.
+At 60 fps or below every cascade is drawn every frame.

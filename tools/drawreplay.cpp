@@ -31,6 +31,17 @@
 // and the indexed loads' words 3 and strides from the stage params.
 // A draw that took Vulkan vertex input replays with the captured bindings'
 // bytes as vertex buffers and the captured bindings and attributes.
+// A game-hull draw captured on its native hull pipeline (the default;
+// tessellation.native) replays as it was drawn: the LS lifted onto stage I/O as
+// the vertex stage on the LS's captured vertex input, the hull lifted as the
+// control stage, their params in set 4 resolved from the captured user data
+// and memory as bbhost resolved them and their buffers' bytes as the capture
+// carries them (a capture that does not carry them cannot be replayed: zeros
+// for a constant buffer drew another draw), the domain shader as the
+// evaluation stage, and the game's own draw, whole. One captured on the LS pass
+// replays with its ring; --native DIR (gcnlift --native) draws it natively too.
+// A pass of the sun shadow's blur drawn by tiles (the manifest's "tiles") replays
+// with the host's vertex stage, as a direct draw of the list the capture holds.
 // Every run restores the guest pages and buffers from the blobs and checks
 // afterwards that the draw left them unchanged - except a storage buffer the
 // shaders store to (the manifest's "written": translate.cpp store_bound): its
@@ -742,8 +753,17 @@ public:
         if (const json::Value* t = tessellation()) {
             const json::Value* lvi = t->find("ls_vertex_input");
             if (lvi && lvi->type == json::Value::Type::Object) load_vertex_input(*lvi, ls_vertex_buffers_, ls_vertex_bindings_, ls_vertex_attributes_);
+            // A native hull pipeline's capture: the LS's and hull's set, resolved as the draw's - every run draws it so.
+            const json::Value* nj = t->find("native");
+            if (nj && nj->type == json::Value::Type::Object) {
+                if (ls_vertex_bindings_.empty()) fail("a native hull pipeline's capture without the LS's vertex input");
+                set4_from_capture_ = true;  // its set-4 buffers' bytes are the capture's (load_set4_stage)
+                load_native(*nj);
+                native_capture_ = true;
+            }
         }
     }
+    bool native_capture() const { return native_capture_; }
 
     ~Replayer() {
         vkDeviceWaitIdle(dev_.device);
@@ -791,10 +811,11 @@ public:
         return t && t->type == json::Value::Type::Object ? t : nullptr;
     }
 
-    // --native (gcnlift --native's native.json): the LS's and hull's own params
-    // and buffers, resolved from their captured user data and guest memory as
-    // bbhost resolves a binding (render.cpp resolve_resource_impl), each bound
-    // whole at its V#'s base; and the game's own draw.
+    // --native (gcnlift --native's native.json), or a native hull pipeline's
+    // capture (tessellation.native, the same layout): the LS's and hull's own
+    // params and buffers, resolved from their captured user data and guest
+    // memory as bbhost resolves a binding (render.cpp resolve_resource_impl),
+    // each bound whole at its V#'s base; and the game's own draw.
     std::vector<std::string> native_notes;
     void load_native(const json::Value& nj) {
         const json::Value* t = tessellation();
@@ -863,7 +884,22 @@ public:
                     }
                 }
                 std::vector<std::uint8_t> data(std::max<std::uint64_t>(bytes, 4), 0);
-                if (bytes && !guest_read(base, data.data(), bytes)) {
+                const json::Value* blob = b.find("blob");
+                if (blob && blob->type == json::Value::Type::String) {
+                    // The bytes as the draw bound them, carried by the capture (from the first byte the shader reads).
+                    const auto& got = cap_.blob(json::str(b, "blob"));
+                    if (got.size() < bytes) {
+                        fail(std::string(k ? "hull" : "LS") + " binding " + json::str(b, "path") + ": its blob holds " + std::to_string(got.size()) +
+                             " bytes, the shader reads " + std::to_string(bytes));
+                    }
+                    std::memcpy(data.data(), got.data(), std::min<std::size_t>(data.size(), got.size()));
+                } else if (bytes && !guest_read(base, data.data(), bytes)) {
+                    // A native capture made before its set 4's bytes were carried: what the shader reads is not all in
+                    // it, and zeros in its place would draw another draw.
+                    if (set4_from_capture_) {
+                        fail(std::string(k ? "hull" : "LS") + " binding " + json::str(b, "path") + ": " + std::to_string(bytes) + " bytes at " +
+                             json::hex(base) + " are not in the capture (one made before set 4's bytes were carried): it cannot be replayed");
+                    }
                     native_notes.push_back(std::string(k ? "hull" : "LS") + " binding " + json::str(b, "path") + ": " + std::to_string(bytes) +
                                            " bytes at " + json::hex(base) + " not all in the captured memory (zeros where missing)");
                     guest_read_partial(base, data.data(), bytes);
@@ -893,6 +929,7 @@ public:
         if (stages.size() != 2) fail("a capture has a vertex and a pixel stage entry");
         const json::Value* tess = tessellation();
         if (tess && library) fail("--library: tessellated pipelines are replayed whole");
+        if (native_capture_) native = true;  // its captured stages are the native pipeline's
         std::vector<VkPipelineShaderStageCreateInfo> infos;
         const auto add = [&](VkShaderStageFlagBits bit, const std::vector<std::uint32_t>& words, const std::string& label) {
             spirv_checks[label] = validate_spirv(words);
@@ -949,8 +986,8 @@ public:
             }
         }
 
-        // An LS variant takes the LS's elements as vertex input (gcnlift --ls).
-        const bool ls_input = tess && ls_override && !ls_vertex_bindings_.empty();
+        // An LS variant takes the LS's elements as vertex input (gcnlift --ls), and so does a native pipeline's LS.
+        const bool ls_input = tess && (ls_override || native) && !ls_vertex_bindings_.empty();
         // DRAWREPLAY_DYNAMIC_STRIDE=1 (a check of bbhost's BBHOST_TESS_DYNAMIC_STRIDE): the strides dynamic, the
         // pipeline's own zeroed - only the bind's (vkCmdBindVertexBuffers2) can draw the capture right.
         std::vector<VkVertexInputBindingDescription> zeroed = ls_input ? ls_vertex_bindings_ : vertex_bindings_;
@@ -1067,6 +1104,7 @@ public:
                 if (library) fail("--library: a module reads uniform constant buffers");
                 const auto made = cb_layout_for(cbs.decl[0], cbs.decl[1]);
                 cbs.set2 = made.first;
+                cbs.layout = made.second;
                 gpci.layout = made.second;
             }
         }
@@ -1162,7 +1200,10 @@ public:
         return pipeline;
     }
 
-    RunResult run(const RunOptions& ro) {
+    RunResult run(const RunOptions& given) {
+        RunOptions own = given;
+        if (native_capture_) own.native = true;  // set 4 bound and the game's draw, in every run
+        const RunOptions& ro = own;
         const json::Value& m = cap_.m;
         reset_inputs(ro.sentinel);
         // Targets from the captured initial contents.
@@ -1408,8 +1449,13 @@ public:
             vkCmdBeginRendering(cmd, &ri);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ro.pipeline);
             const bool set4 = ro.native || ro.ls_set4;
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, set4 ? native_layout_ : indep_layout_ && ro.library ? indep_layout_ : layout_, 0, 3,
-                                    sets, 0, nullptr);
+            // Through the layout the pipeline was made with: its own where its set 2 is laid out as its modules declare
+            // their constant buffers (cb_layout_for) - the general layout's set 2 is not compatible with that one.
+            const VkPipelineLayout bind_layout = set4                       ? native_layout_
+                                                 : cbs && cbs->layout       ? cbs->layout
+                                                 : indep_layout_ && ro.library ? indep_layout_
+                                                                              : layout_;
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, bind_layout, 0, 3, sets, 0, nullptr);
             if (set4) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, native_layout_, kNativeSet, 1, &sets[3], 0, nullptr);
             if (ro.library) {  // the state bbhost sets per draw for a pipeline linked from libraries
                 const json::Value& pj = json::member(m, "pipeline");
@@ -1809,6 +1855,14 @@ private:
                 lds_ = dev_.buffer(bytes.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
                 sp.lds_address = lds_.address;
             }
+            // The sun shadow's blur by tiles (src/host/post_tiles.h): its vertex stage reads its list there.
+            if (const json::Value* tiles = cap_.m.find("tiles"); st == 0 && tiles && tiles->type == json::Value::Type::Object) {
+                lds_blob_ = json::str(*tiles, "blob");
+                const auto& bytes = cap_.blob(lds_blob_);
+                if (bytes.size() < 16 || bytes.size() != json::u64(*tiles, "bytes")) fail("the tiles' blob has the wrong size");
+                lds_ = dev_.buffer(bytes.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+                sp.lds_address = lds_.address;
+            }
             if (st == 0) {  // the conversions a vertex shader built with vertex_formats_from_params reads
                 const json::Value* vi = cap_.m.find("vertex_input");
                 if (vi && vi->type == json::Value::Type::Object) {
@@ -1945,6 +1999,8 @@ private:
     NativeStage native_[2];  // --native: the LS, the hull
     Buffer native_index_;
     bool native_ready_ = false, ls_set4_ready_ = false;
+    bool native_capture_ = false;  // a native hull pipeline's capture (tessellation.native)
+    bool set4_from_capture_ = false;  // set 4 loaded from such a capture: its buffers' bytes are the capture's, or it fails
     std::map<std::uint64_t, std::size_t> page_index_;  // guest page -> its block in the memory blob
     // Guest memory as the capture holds it; false when a byte lies outside its pages.
     bool guest_read(std::uint64_t va, void* out, std::uint64_t n) const {
@@ -2000,6 +2056,7 @@ private:
     struct PipelineCbs {
         std::vector<CbDecl> decl[2];
         VkDescriptorSetLayout set2 = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;  // the pipeline's own, with set2 as its set 2: what its sets bind through
     };
     std::map<VkPipeline, PipelineCbs> pipeline_cbs_;
     std::map<std::string, std::pair<VkDescriptorSetLayout, VkPipelineLayout>> cb_layouts_;
@@ -3143,6 +3200,10 @@ int replay_main(const Options& o) {
     Replayer r(cap, dev);
     r.specialize = o.specialize;
     r.zero_past_range = o.zero_past_range;
+    if (r.native_capture()) {
+        if (!o.native.empty()) fail("--native: the capture is of the native hull pipeline, which every run replays already");
+        std::printf("  a native hull pipeline's draw: the LS and hull lifted, their set and the game's draw, as drawn\n");
+    }
     const VkPipeline captured = r.pipeline(nullptr);
 
     json::Value report = json::Value::make_object();
@@ -3156,6 +3217,7 @@ int replay_main(const Options& o) {
     tol.set("rtol", o.tol.rtol);
     report.set("tolerance", tol);
     report.set("specialized", o.specialize);
+    report.set("native_hull", r.native_capture());
     json::Value comparisons = json::Value::make_object();
     json::Value runs = json::Value::make_object();
     const replay::Tolerance exact;

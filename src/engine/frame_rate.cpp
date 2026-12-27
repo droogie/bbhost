@@ -2395,10 +2395,9 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
 
 // The Frame rate option as the game started with it: 30, a rate of
 // the list or the Custom limit's (10 to 960), or 0 for Uncapped (frame_rate_install makes that the display's
-// refresh rate). BBHOST_GAME_FPS=30, 60, ... 960 or 0 (also "uncapped": atoi
-// reads 0) overrides it.
+// refresh rate). BBHOST_GAME_FPS (frame_rate_override) overrides it.
 int wanted_fps() {
-    if (const char* e = std::getenv("BBHOST_GAME_FPS"); e && *e) return mode_of(std::atoi(e));
+    if (const char* e = frame_rate_override()) return mode_of(std::atoi(e));
     return mode_of(host_settings().frame_cap);
 }
 
@@ -3073,6 +3072,11 @@ extern "C" void* g_frame_after_thunk = nullptr;
 asm(".text\n.globl frame_ret\n" FR_TYPE_(frame_ret) "frame_ret:\n"
     "push %rax\n push %rdx\n call *g_frame_after_thunk(%rip)\n"
     "mov %rax, %r11\n pop %rdx\n pop %rax\n jmp *%r11\n");
+
+const char* frame_rate_override() {
+    const char* e = std::getenv("BBHOST_GAME_FPS");
+    return e && *e ? e : nullptr;
+}
 
 int frame_rate_game_fps() { return g_game_fps; }
 

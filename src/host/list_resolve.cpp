@@ -73,12 +73,12 @@ int run_commit_from_env() {
 }  // namespace
 
 namespace {
-// Whether stage 4b's pool may commit draws ahead (BBHOST_GXVK_LISTS=splice*,
-// segments*, or unset with the homes asked for: the segments follow them),
-// read from the environment as g_parts is.
+// Whether stage 4b's pool may commit draws ahead (BBHOST_GXVK_LISTS=segments*,
+// or unset with the homes asked for: the segments follow them), read from the
+// environment as g_parts is.
 bool lists_may_splice_from_env() {
     const char* l = std::getenv("BBHOST_GXVK_LISTS");
-    if (l && *l) return std::strncmp(l, "splice", 6) == 0 || std::strncmp(l, "segments", 8) == 0;
+    if (l && *l) return std::strncmp(l, "segments", 8) == 0;
     const char* h = std::getenv("BBHOST_GXVK_HOMES");
     return h && h[0] == '1' && !h[1];
 }

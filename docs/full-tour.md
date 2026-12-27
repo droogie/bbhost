@@ -102,10 +102,9 @@ with the world's time moving where the story moves it, The Old Hunters, the
 chalice dungeons by depth. bbhost builds a list in that order, behind the
 player's own manifest. The records keep the fetch shaders' words where they
 need them (the engine's, made at run time; `--no-fetch-words` leaves those
-records out), so tessellated pipelines are in it too, with the host
-tessellator's LS passes: a tessellated recipe records the LS compute
-pipeline of every pass its draws ran (recipe file version 3), and the start
-builds those as well. Compute pipelines are recorded too (version 4): each
+records out), so tessellated pipelines are in it too (an older file's LS
+passes, recipe file version 3, are read and dropped: the LS pass is gone).
+Compute pipelines are recorded too (version 4): each
 one a dispatch used, with the images and samplers its key was made from, so
 the start builds them first - the title's own compute shaders among them,
 which the game never creates through the hook bbhost compiles at, so nothing
@@ -144,11 +143,10 @@ python3 tools/full_tour.py compare --plan PLAN --a RUNS_A --b RUNS_B
 
 Per item: the command processor's pipeline builds over 5 ms and their time,
 its translations, new recipes, flip stalls and first-seen pixel shaders; then
-the tessellated draws apart - new tessellated recipes, the host tessellator's
-LS passes the command processor built at first sight, and the compute
-pipelines' share of the stalls' pipeline time (the LS passes are in it), with
-the exit report's count of LS passes built from recipes at the start. The
-two reports' crashes, hangs, deaths, draw failures and missing files are the
+the tessellated draws apart - new tessellated recipes, and the compute
+pipelines' share of the stalls' pipeline time (for a build before v0.2.42,
+the LS passes the command processor built at first sight too, and the exit
+report's count of those built from recipes at the start). The two reports' crashes, hangs, deaths, draw failures and missing files are the
 rest of the check. For a first start with and without a list, `--list` on one
 arm and `--cold --no-chain` on both.
 
@@ -208,4 +206,7 @@ a plan hash over a grown struct) looks every such pipeline up under another
 key unless its start plans the recorded input again the way its draws do. So
 the first-start check runs on the build that ships the list, and a list
 whose records it does not take (its new recipes with the list as many as
-without) is made again on that build.
+without) is made again on that build. A game hull draw's record of the LS
+pass's form, which no build makes since v0.2.42, is left out by `merge` and
+`list`, and `pipeline_list.py check` counts it and fails, so none comes over
+from an older list or a seed's manifest.

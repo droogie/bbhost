@@ -17,8 +17,9 @@ int menu_steps_watch(std::uint64_t type, const char16_t* name);
 // Hooks the constructor (once; later calls report the first's result). False
 // on another eboot or unexpected bytes.
 bool menu_steps_install(ElfImage* image);
-// The step made under a watch since the last take, or 0. The hook runs before
-// the constructor does: take it on the next frame, on the game's main thread.
+// The step made under a watch since the last take, or 0 - also when it has
+// gone again since. The hook runs before the constructor does: take it on the
+// next frame, on the game's main thread, and hold it then or not at all.
 std::uint64_t menu_steps_take(int watch);
 
 // References, on the main thread.

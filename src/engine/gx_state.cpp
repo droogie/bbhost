@@ -32,24 +32,23 @@ std::uint64_t g_default[4] = {};  // the same, slid
 constexpr std::size_t kObjectBytes[4] = {0, 0x128, 0x38, 0x24};
 constexpr std::size_t kFingerprintBytes[4] = {0, 0x26, 0x10, 0x24};
 
-const int g_mode = [] {
-    const char* e = std::getenv("BBHOST_GX_STATE");
-    return e ? std::atoi(e) : 1;
-}();
-// BBHOST_GX_STATE_WORDS, on unless 0: register words made into descriptions (gx_state_ids_from_words).
-const bool g_words = [] {
-    const char* e = std::getenv("BBHOST_GX_STATE_WORDS");
-    return !(e && e[0] == '0');
-}();
-
 // Ids: the kind in the top two bits, an index into the kind's descriptions
 // below it. Descriptions are never freed, so an id's pointer stays good.
 constexpr std::uint32_t kIndexBits = 30, kIndexMask = (1u << kIndexBits) - 1;
 constexpr std::size_t kMaxDescs = 1 << 14;
+// What plugins make - draw_state_make's descriptions, the styled copies of a
+// draw's (gx_draw_style, an on_draw edit's style) and a G-buffer draw's merged
+// stencil - stops at this many of a kind (a depth bias a plugin animates each
+// frame fills a kind in minutes): the game's own states keep the rest, since a
+// draw without its descriptions is not drawn. A twelve-place run makes 14
+// rasterizer descriptions of the game's and a handful of the others.
+constexpr std::size_t kPluginDescs = 12288;
 std::atomic<const void*> g_descs[4][kMaxDescs];
 std::mutex g_intern_mu;
 std::unordered_map<std::string, std::uint32_t> g_interned[4];  // description bytes -> id, under g_intern_mu
 std::atomic<std::uint64_t> g_parsed[4] = {}, g_distinct[4] = {}, g_refused[4] = {}, g_table_full{0};
+std::atomic<std::uint64_t> g_plugin_made[4] = {}, g_plugin_refused[4] = {};  // what plugins made, and what their share refused
+std::atomic<bool> g_plugin_full_said[4] = {};
 std::atomic<std::uint64_t> g_biased{0};  // rasterizer descriptions with a depth bias
 
 // Object address -> {fingerprint, id}, open-addressed and never shrunk,
@@ -191,16 +190,19 @@ bool parse_raster(const std::uint8_t* o, GxRasterDesc& d) {
     return true;
 }
 
+// A description's id, interned; 0 when the kind's table holds `limit` (the
+// game's: all of it; a plugin's: kPluginDescs).
 template <typename D>
-std::uint32_t intern(Kind kind, const D& d, bool* made) {
+std::uint32_t intern(Kind kind, const D& d, bool* made, std::size_t limit = kMaxDescs) {
     const std::string key(reinterpret_cast<const char*>(&d), sizeof(d));
     std::lock_guard<std::mutex> lk(g_intern_mu);
     auto [it, fresh] = g_interned[kind].emplace(key, 0u);
     *made = fresh;
     if (fresh) {
         const std::uint64_t index = g_distinct[kind].load(std::memory_order_relaxed) + 1;
-        if (index >= kMaxDescs) {
+        if (index >= limit) {
             g_interned[kind].erase(it);
+            *made = false;
             return 0;
         }
         g_descs[kind][index].store(new D(d), std::memory_order_release);
@@ -234,7 +236,6 @@ std::uint32_t parse_object(Kind kind, const std::uint8_t* o) {
 // At the draw call: the object is alive and bound, so it is read directly,
 // as the draw's own inputs are (gx_trace.cpp).
 std::uint32_t lookup(Kind kind, std::uint64_t object) {
-    if (!g_mode) return 0;
     if (!object) object = g_default[kind];
     if (!object) return 0;
     const auto* o = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(object));
@@ -294,11 +295,9 @@ std::uint32_t intern_words(Kind kind, const D& d, WordsMemo<D>& m) {
 
 }  // namespace
 
-bool gx_state_words_on() { return g_mode != 0 && g_words; }
 
 void gx_state_ids_from_words(const GxStateWords& w, GxStateFrom from, std::uint32_t ids[3]) {
     ids[0] = ids[1] = ids[2] = 0;
-    if (!gx_state_words_on()) return;
     GxBlendDesc b;
     GxDepthStencilDesc ds;
     GxRasterDesc r;
@@ -308,7 +307,7 @@ void gx_state_ids_from_words(const GxStateWords& w, GxStateFrom from, std::uint3
     ids[0] = intern_words(kBlend, b, t_words_blend);
     ids[1] = intern_words(kDepthStencil, ds, t_words_ds);
     ids[2] = intern_words(kRaster, r, t_words_raster);
-    if (!ids[0] || !ids[1] || !ids[2]) {  // a table full: the registers, as before
+    if (!ids[0] || !ids[1] || !ids[2]) {  // a table full: the draw is not drawn (render.cpp)
         ids[0] = ids[1] = ids[2] = 0;
         g_words_refused.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -317,15 +316,8 @@ void gx_state_ids_from_words(const GxStateWords& w, GxStateFrom from, std::uint3
 }
 
 void gx_state_install(ElfImage* image) {
-    if (!g_mode) {
-        host_log("gx-state: off (BBHOST_GX_STATE=0)");
-        return;
-    }
     for (int k = kBlend; k <= kRaster; ++k) g_default[k] = image->mem.slide + (kDefaults[k] - kPreferredGuestSlide);
-    host_log("gx-state: on%s", g_mode == 2 ? "; compare mode (render.cpp checks every draw)" : "");
 }
-
-int gx_state_mode() { return g_mode; }
 
 namespace {
 // A plugin's own draws restyled (gx_draw_style): each state's copy, made once
@@ -336,6 +328,23 @@ struct Restyled {
     int style = 0;
 };
 thread_local Restyled t_restyled[4];
+
+const char* kind_name(Kind kind) { return kind == kBlend ? "blend" : kind == kDepthStencil ? "depth-stencil" : "rasterizer"; }
+// A description a plugin asks for: within the plugins' share of its kind (kPluginDescs), the first refusal logged.
+template <typename D>
+std::uint32_t plugin_intern(Kind kind, const D& d, bool* made, const char* what) {
+    const std::uint32_t id = intern(kind, d, made, kPluginDescs);
+    if (*made) g_plugin_made[kind].fetch_add(1, std::memory_order_relaxed);
+    if (!id) {
+        g_plugin_refused[kind].fetch_add(1, std::memory_order_relaxed);
+        if (!g_plugin_full_said[kind].exchange(true)) {
+            host_log("gx-state: the plugins' share of the %s descriptions is full (%zu of %zu; %s refused): what plugins make of the "
+                     "kind from now on is refused - draw_state_make returns 0, a style leaves a draw's own state - and the game's own "
+                     "states keep the rest", kind_name(kind), kPluginDescs, kMaxDescs, what);
+        }
+    }
+    return id;
+}
 
 // BBHOST_WIREFRAME_BIAS / BBHOST_WIREFRAME_SLOPE: the lines' constant and
 // slope-scaled depth bias (D3D11 units; negative is toward the viewer with the
@@ -357,9 +366,9 @@ template <typename D, typename F> std::uint32_t restyled(Kind kind, std::uint32_
     D c = *d;
     change(c);
     bool made = false;
-    const std::uint32_t to = intern(kind, c, &made);
+    const std::uint32_t to = plugin_intern(kind, c, &made, "a style's copy");
     if (made) host_log("gx-state: %s %08x restyled (%d): %08x", what, id, t_style, to);
-    if (!to) return id;
+    if (!to) return id;  // (the plugins' share full: the draw keeps its own state)
     r = {id, to, t_style};
     return to;
 }
@@ -447,23 +456,26 @@ int gx_state_copy(std::uint32_t id, void* out, std::size_t size) {
 }
 
 std::uint32_t gx_state_make(int kind, const void* desc, std::size_t size) {
-    if (!desc || !g_mode) return 0;
+    if (!desc) return 0;
     bool made = false;
     std::uint32_t id = 0;
     if (kind == kBlend && size == sizeof(GxBlendDesc)) {
         GxBlendDesc d;
         std::memcpy(&d, desc, sizeof d);
-        id = intern(kBlend, d, &made);
+        id = plugin_intern(kBlend, d, &made, "draw_state_make");
     } else if (kind == kDepthStencil && size == sizeof(GxDepthStencilDesc)) {
         GxDepthStencilDesc d;
         std::memcpy(&d, desc, sizeof d);
-        id = intern(kDepthStencil, d, &made);
+        id = plugin_intern(kDepthStencil, d, &made, "draw_state_make");
     } else if (kind == kRaster && size == sizeof(GxRasterDesc)) {
         GxRasterDesc d;
         std::memcpy(&d, desc, sizeof d);
-        id = intern(kRaster, d, &made);
+        id = plugin_intern(kRaster, d, &made, "draw_state_make");
     }
-    if (made) host_log("gx-state: a plugin's %s description: %08x", kind == kBlend ? "blend" : kind == kDepthStencil ? "depth-stencil" : "rasterizer", id);
+    // (the first few of each kind: one animated each frame would fill the log)
+    static std::atomic<int> said[4] = {};
+    if (made && kind >= static_cast<int>(kBlend) && kind <= static_cast<int>(kRaster) && said[kind].fetch_add(1, std::memory_order_relaxed) < 16)
+        host_log("gx-state: a plugin's %s description: %08x", kind_name(static_cast<Kind>(kind)), id);
     return id;
 }
 
@@ -484,7 +496,7 @@ std::uint32_t gx_depth_stencil_merged(std::uint32_t depth_id, std::uint32_t sten
     c.front = st->front;
     c.back = st->back;
     bool made = false;
-    const std::uint32_t id = intern(kDepthStencil, c, &made);
+    const std::uint32_t id = plugin_intern(kDepthStencil, c, &made, "a G-buffer draw's merged stencil");
     if (made) host_log("gx-state: depth-stencil %08x with %08x's stencil: %08x", depth_id, stencil_id, id);
     return id;
 }
@@ -520,14 +532,14 @@ std::string gx_state_report() {
     const auto u = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
     std::snprintf(buf, sizeof(buf),
                   "gx-state: objects parsed at first sight (distinct descriptions, refused): blend %llu (%llu, %llu), depth-stencil "
-                  "%llu (%llu, %llu), rasterizer %llu (%llu, %llu; %llu with a depth bias); address table full %llu",
+                  "%llu (%llu, %llu), rasterizer %llu (%llu, %llu; %llu with a depth bias); address table full %llu; made for plugins "
+                  "(refused past their share of %zu): blend %llu (%llu), depth-stencil %llu (%llu), rasterizer %llu (%llu)",
                   u(g_parsed[kBlend]), u(g_distinct[kBlend]), u(g_refused[kBlend]), u(g_parsed[kDepthStencil]),
                   u(g_distinct[kDepthStencil]), u(g_refused[kDepthStencil]), u(g_parsed[kRaster]), u(g_distinct[kRaster]),
-                  u(g_refused[kRaster]), u(g_biased), u(g_table_full));
+                  u(g_refused[kRaster]), u(g_biased), u(g_table_full), kPluginDescs, u(g_plugin_made[kBlend]), u(g_plugin_refused[kBlend]),
+                  u(g_plugin_made[kDepthStencil]), u(g_plugin_refused[kDepthStencil]), u(g_plugin_made[kRaster]), u(g_plugin_refused[kRaster]));
     std::string words;
-    if (!gx_state_words_on()) {
-        words = "\ngx-state: register words made into descriptions: off (BBHOST_GX_STATE_WORDS=0 or BBHOST_GX_STATE=0)";
-    } else {
+    {
         char line[400];
         std::snprintf(line, sizeof(line),
                       "\ngx-state: draws given descriptions from their register words: YEBIS %llu, Scaleform %llu, the wrapper's own %llu, "

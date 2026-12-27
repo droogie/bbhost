@@ -37,8 +37,8 @@ extern const char* const kMethodNames[9];
 bool hand_to_trace(std::uint64_t kind, std::uint64_t rdi, std::uint64_t rsi, std::uint64_t rdx, std::uint64_t rcx, std::uint64_t r8,
                    std::uint64_t r9, std::uint64_t ret);
 // The trace's kinds for YEBIS's Gnm draw and dispatch wrappers
-// (decomp/yebis/gnm.cpp), and whether it hooks the dispatch at all
-// (BBHOST_GX_YEBIS_DISPATCH): set by hle_gx_trace_arm.
+// (decomp/yebis/gnm.cpp), and whether it hooks the dispatch (it always does;
+// the decomp tests run the wrapper unhooked): set by hle_gx_trace_arm.
 extern std::uint64_t g_yebis_draw_kind, g_yebis_dispatch_kind;
 extern bool g_yebis_dispatch_hooked;
 

@@ -9,8 +9,7 @@
 // and the packet's address returned (the refill's result when it gives
 // nothing).
 //
-// With the GPU particles' counters in the dispatch tokens
-// (BBHOST_GX_TOKEN_COUNTERS=2, the default with native dispatches and their
+// With the GPU particles' counters in the dispatch tokens (with their
 // records), the two moves through GDS around a counting dispatch - the
 // compute commit's load, whose call returns to 0x2acc314, and the post's
 // store (0x2acd091) - write nothing, and return the write pointer: nothing
@@ -26,8 +25,7 @@
 //
 // A leaf: entered straight from the game's code, it touches only the game's
 // memory and its own globals. BBHOST_DECOMP_COMPARE=1 runs the game's version
-// in its place on every call and checks ours against it (hosted); with the
-// writers' census (BBHOST_CP_WRITERS=1) the game's version stays.
+// in its place on every call and checks ours against it (hosted).
 #include "decomp/gx/dma.h"
 
 #include "core/thunk.h"
@@ -214,7 +212,6 @@ void gnm_dma_configure(bool gds_moves_dead) {
 bool gnm_dma_placed() { return decomp_placed("gnm_dma_data") == 1; }
 
 void decomp_gx_dma_add() {
-    if (const char* e = std::getenv("BBHOST_CP_WRITERS"); e && e[0] == '1') return;
     DecompFunction fn{"gnm_dma_data", "gx", kEntry, kEntryBytes, sizeof(kEntryBytes), reinterpret_cast<void*>(&gnm_dma_data), DecompKind::Leaf};
     fn.original = &g_original;
     fn.compare = reinterpret_cast<void*>(&compare_dma);

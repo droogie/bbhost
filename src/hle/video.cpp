@@ -749,7 +749,8 @@ void vblank_tick(std::uint64_t vcount) {
 
 // Completes the at-once flips (FlipReq::at_once) whose frame the GPU has run,
 // in order, and hands the newest of them to the presenter - a loading
-// screen's only when one is due (loading_show_due).
+// screen's only when one is due (loading_show_due), and none the presenter was
+// handed as its flip was queued (hle_video_finish_flip).
 void flip_waiter() {
     host_thread_set_name("bb-flip-wait");
     // With the presenter it hands each frame to: a frame's flip completes, and the game's next one begins, when this
@@ -796,7 +797,10 @@ void flip_waiter() {
                     g_screen_holds.note(now - req.present.arrived_ns);
                     const std::uint64_t va = (req.buffer >= 0 && req.buffer < 16) ? p.buffers[req.buffer] : 0;
                     const bool newer = !p.flip_queue.empty() && p.flip_queue.front().at_once && p.flip_queue.front().gpu_need <= gpu_done;
-                    present.push_back({req.buffer, va, p.display_w, p.display_h, static_cast<unsigned>(p.flip_count), req.mark, newer, req.present});
+                    // The presenter has it already, or a later one (hle_video_finish_flip): it only completes.
+                    bool leave = newer || req.shown;
+                    for (const VideoPort::FlipReq& later : p.flip_queue) leave = leave || later.shown;
+                    present.push_back({req.buffer, va, p.display_w, p.display_h, static_cast<unsigned>(p.flip_count), req.mark, leave, req.present});
                 }
                 if (p.open && !p.flip_queue.empty() && p.flip_queue.front().at_once) {
                     still = true;
@@ -1418,6 +1422,8 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
     flip.display_copy = recorded ? host_gpu_display_copy_serial() : 0;
     flip.arrived_ns = steady_ns();
     flip.called_ns = called_ns;
+    static std::atomic<std::uint64_t> flips{0};
+    flip.serial = flips.fetch_add(1, std::memory_order_relaxed) + 1;
     if (!g_flip_uncapped.load() && !g_flip_loading.load(std::memory_order_relaxed)) {
         std::uint64_t display_va = 0;
         unsigned dw = 0, dh = 0;
@@ -1460,7 +1466,11 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
         // order, and flip_waiter completes it once the GPU has run the frame.
         // (Asked before the port's lock, as the vblank does.)
         const std::uint64_t gpu_done = host_gpu_submissions_completed();
-        std::lock_guard<std::mutex> lock(g_vo_mu);
+        // The presenter has it now all the same where its copy goes right behind it on the GPU and its present waits for
+        // that (host/present_turns.h). BBHOST_PRESENT_ON_ARRIVAL=0: once the GPU has run it.
+        const bool show = g_present_on_arrival && recorded && g_flip_uncapped.load() && !g_flip_loading.load(std::memory_order_relaxed) &&
+                          host_present_behind_frames();
+        std::unique_lock<std::mutex> lock(g_vo_mu);
         VideoPort* p = vo_get(handle);
         if (!p) {
             return;
@@ -1468,7 +1478,8 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
         g_holds.flips.fetch_add(1, std::memory_order_relaxed);
         g_screen_holds.flips.fetch_add(1, std::memory_order_relaxed);
         if (gpu_done < gpu_need || !p->flip_queue.empty()) {
-            VideoPort::FlipReq req{buffer, arg, mark, gpu_need, flip, false};
+            flip.after_copy = show;
+            VideoPort::FlipReq req{buffer, arg, mark, gpu_need, flip, show};
             req.at_once = true;
             p->flip_queue.push_back(req);
             p->pending = static_cast<int>(p->flip_queue.size());
@@ -1483,6 +1494,16 @@ void hle_video_finish_flip(int handle, int buffer, std::int64_t arg, bool record
                          g_holds.longest_ns.load() / 1e6);
             }
             wake_flip_waiter();
+            if (!show) return;
+            const std::uint64_t va = buffer >= 0 && buffer < 16 ? p->buffers[buffer] : 0;
+            const unsigned w = p->display_w, h = p->display_h;
+            lock.unlock();
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true)) {
+                host_log("video: above 60 and uncapped too a frame goes to the presenter when its flip is queued, its copy right behind "
+                         "it on the GPU (BBHOST_PRESENT_ON_ARRIVAL=0: once the GPU has run it)");
+            }
+            show_frame(buffer, va, w, h, flip);
             return;
         }
     }

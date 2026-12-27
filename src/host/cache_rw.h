@@ -2,8 +2,9 @@
 // the command processor (the pool that reads them: host/gxvk_lists.h).
 //
 // The command processor stays the caches' only writer (every write is under
-// g.mu, as before). While a stage 4b pool reads them (BBHOST_GXVK_LISTS=1 or
-// 2), a writer takes this lock exclusive around every change a reader could
+// g.mu, as before). While a stage 4b pool reads them (the pool on: by
+// default where it runs, or BBHOST_GXVK_LISTS=segments), a writer takes this
+// lock exclusive around every change a reader could
 // see - an insert into one of the maps, an entry made, rewritten or let go, an
 // epoch moved - and a reader holds it shared for the lookups of a draw. The
 // command processor's own finds take nothing: nobody else writes. A reader
@@ -15,11 +16,11 @@
 // for it, so the command processor waits at most for the draws' lookups under
 // way (a few microseconds), never for a stream of them. Each write moves
 // gen(), which a reader notes with its answers: the command processor's
-// compare (BBHOST_GXVK_LISTS=2) tells an answer that changed since apart from
-// a reader's wrong one.
+// compare (BBHOST_GXVK_LISTS=segments-compare) tells an answer that changed
+// since apart from a reader's wrong one.
 //
-// With the pool off (BBHOST_GXVK_LISTS unset, 0 or census) nothing is taken:
-// the writer's guard is one predictable branch.
+// With the pool off (BBHOST_GXVK_LISTS=0 or census, or where it does not run)
+// nothing is taken: the writer's guard is one predictable branch.
 #pragma once
 
 #include <atomic>
@@ -43,11 +44,14 @@ void unlock_slow();
 void lock_shared_slow();
 void unlock_shared_slow();
 
-// The caches, as the writes name them (gxvk_lists::LookKind's order).
+// The caches, as the writes name them.
 enum Cache : int { kPrograms, kFetch, kPaths, kPlans, kViews, kSamplers, kCaches,
                    // Stage 4b.1b's list mode reads these too: the render targets (g_rts), the
                    // pipelines (g_gfx), the descriptor set cache.
-                   kTargets = kCaches, kPipelines, kSets, kKinds };
+                   kTargets = kCaches, kPipelines, kSets,
+                   kBuffers,  // GX's buffers by handle: where a placed one's copy or import range goes (gxvk_vk.cpp)
+                   kTwins,    // GX's buffers kept as twins: their maps and the filter before them (gpu.cpp)
+                   kKinds };
 
 // Each cache's writes so far (moved under the exclusive lock; a reader reads
 // them under the shared one).

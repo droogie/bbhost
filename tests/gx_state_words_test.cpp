@@ -1,15 +1,18 @@
 // GX's state descriptions made from register words (engine/gx_state_words.h)
-// against the register path. For every value of every field of the words a
-// draw's state comes from - CB_BLENDn_CONTROL with CB_COLORn_INFO's
-// BLEND_BYPASS and CB_TARGET_MASK, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL and
-// DB_STENCILREFMASK, PA_SU_SC_MODE_CNTL and PA_CL_CLIP_CNTL, with the clip
-// control's switch and VK_EXT_depth_clip_control either way - the Vulkan
-// state the description gives through render.cpp's description branch is
-// the state the words give through its register branch (both forms' enums
-// from host/state_vk.h; the two branches' few lines restated below). Then
+// against a reading of the words themselves. For every value of every field
+// of the words a draw's state comes from - CB_BLENDn_CONTROL with
+// CB_COLORn_INFO's BLEND_BYPASS and CB_TARGET_MASK, DB_DEPTH_CONTROL,
+// DB_STENCIL_CONTROL and DB_STENCILREFMASK, PA_SU_SC_MODE_CNTL and
+// PA_CL_CLIP_CNTL, with the clip control's switch and
+// VK_EXT_depth_clip_control either way - the Vulkan state the description
+// gives through render.cpp's fixed state is the state the words give as the
+// command processor read them before every draw had descriptions (v0.2.41's
+// register branch, restated below with its enums; the descriptions' enums
+// from host/state_vk.h). Then
 // mutants of the conversion, each of which a check here must catch. And the
-// registry (engine/gx_state.cpp): words interned, and the colour write masks a
-// draw is written through - none for a plugin's depth-only style.
+// registry (engine/gx_state.cpp): words interned, the colour write masks a
+// draw is written through - none for a plugin's depth-only style - and the
+// plugins' share of a kind, past which the game's own states still get ids.
 #include "engine/gx_state_words.h"
 #include "host/clip_control.h"
 #include "host/state_vk.h"
@@ -21,6 +24,64 @@
 #include <utility>
 
 namespace {
+
+// ---- the register words' fields as Vulkan's enums (the register branch's, render.cpp until v0.2.42)
+namespace words {
+inline VkCompareOp compare_op(std::uint32_t f) {
+    static const VkCompareOp ops[8] = {VK_COMPARE_OP_NEVER, VK_COMPARE_OP_LESS, VK_COMPARE_OP_EQUAL, VK_COMPARE_OP_LESS_OR_EQUAL,
+                                       VK_COMPARE_OP_GREATER, VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_ALWAYS};
+    return ops[f & 7];
+}
+inline VkStencilOp stencil_op(std::uint32_t o) {
+    switch (o & 0xf) {
+    case 0: return VK_STENCIL_OP_KEEP;
+    case 1: return VK_STENCIL_OP_ZERO;
+    case 2: return VK_STENCIL_OP_KEEP;         // ONES: handled as replace with 0xff would need ref; keep
+    case 3: return VK_STENCIL_OP_REPLACE;      // REPLACE_TEST
+    case 4: return VK_STENCIL_OP_REPLACE;      // REPLACE_OP
+    case 5: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+    case 6: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+    case 7: return VK_STENCIL_OP_INVERT;
+    case 8: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+    case 9: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+    default: return VK_STENCIL_OP_KEEP;
+    }
+}
+inline VkBlendFactor blend_factor(std::uint32_t f) {
+    switch (f & 0x1f) {
+    case 0: return VK_BLEND_FACTOR_ZERO;
+    case 1: return VK_BLEND_FACTOR_ONE;
+    case 2: return VK_BLEND_FACTOR_SRC_COLOR;
+    case 3: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+    case 4: return VK_BLEND_FACTOR_SRC_ALPHA;
+    case 5: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    case 6: return VK_BLEND_FACTOR_DST_ALPHA;
+    case 7: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+    case 8: return VK_BLEND_FACTOR_DST_COLOR;
+    case 9: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+    case 10: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+    case 13: return VK_BLEND_FACTOR_CONSTANT_COLOR;
+    case 14: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+    case 15: return VK_BLEND_FACTOR_SRC1_COLOR;
+    case 16: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+    case 17: return VK_BLEND_FACTOR_SRC1_ALPHA;
+    case 18: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+    case 19: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+    case 20: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+    default: return VK_BLEND_FACTOR_ONE;
+    }
+}
+inline VkBlendOp blend_op(std::uint32_t f) {
+    switch (f & 7) {
+    case 0: return VK_BLEND_OP_ADD;
+    case 1: return VK_BLEND_OP_SUBTRACT;
+    case 2: return VK_BLEND_OP_MIN;
+    case 3: return VK_BLEND_OP_MAX;
+    case 4: return VK_BLEND_OP_REVERSE_SUBTRACT;
+    default: return VK_BLEND_OP_ADD;
+    }
+}
+}  // namespace words
 
 int g_failures = 0;
 int g_quiet = 0;  // >0: count failures without printing them (the mutants' runs)
@@ -51,19 +112,19 @@ struct Blend {
         return enable == o.enable && sc == o.sc && dc == o.dc && sa == o.sa && da == o.da && co == o.co && ao == o.ao && mask == o.mask;
     }
 };
-// The register branch (render.cpp fixed_state), with draw_targets' BLEND_BYPASS
+// The register branch (render.cpp fixed_state until v0.2.42), with draw_targets' BLEND_BYPASS
 // (the word's ENABLE cleared) and the mask as CB_TARGET_MASK gives it.
 Blend reg_blend(std::uint32_t bc, std::uint32_t info, std::uint32_t target_mask, int t) {
     if ((info >> 16) & 1) bc &= ~(1u << 30);
     Blend b{};
     b.enable = (bc >> 30) & 1;
-    b.sc = gpu::blend_factor(bc & 0x1f);
-    b.co = gpu::blend_op((bc >> 5) & 7);
-    b.dc = gpu::blend_factor((bc >> 8) & 0x1f);
+    b.sc = words::blend_factor(bc & 0x1f);
+    b.co = words::blend_op((bc >> 5) & 7);
+    b.dc = words::blend_factor((bc >> 8) & 0x1f);
     if (bc & (1u << 29)) {
-        b.sa = gpu::blend_factor((bc >> 16) & 0x1f);
-        b.ao = gpu::blend_op((bc >> 21) & 7);
-        b.da = gpu::blend_factor((bc >> 24) & 0x1f);
+        b.sa = words::blend_factor((bc >> 16) & 0x1f);
+        b.ao = words::blend_op((bc >> 21) & 7);
+        b.da = words::blend_factor((bc >> 24) & 0x1f);
     } else {
         b.sa = b.sc;
         b.ao = b.co;
@@ -73,7 +134,7 @@ Blend reg_blend(std::uint32_t bc, std::uint32_t info, std::uint32_t target_mask,
     return b;
 }
 // The description branch (a format that blends: the formats that cannot are a
-// property of the target, the same on both paths).
+// property of the target, the same either way).
 Blend desc_blend(const GxBlendTarget& rt) {
     Blend b{};
     b.enable = rt.enable != 0;
@@ -110,26 +171,25 @@ struct Depth {
                read_mask == o.read_mask && write_mask == o.write_mask;
     }
 };
-// The register branch (render.cpp fixed_raster_depth), with the stencil masks
-// as the draw's dynamic state takes them (DB_STENCILREFMASK, compare_gx_state's
-// stencil masks).
+// The register branch (render.cpp fixed_raster_depth until v0.2.42), with the
+// stencil masks as the draw's dynamic state takes them (DB_STENCILREFMASK).
 Depth reg_depth(std::uint32_t dc, std::uint32_t sc, std::uint32_t ref) {
     Depth d{};
     d.test = (dc & 2) != 0;
     d.write = (dc & 4) != 0;
-    d.compare = gpu::compare_op((dc >> 4) & 7);
+    d.compare = words::compare_op((dc >> 4) & 7);
     d.stencil = (dc & 1) != 0;
     d.bounds = (dc & 8) != 0;
-    d.front.failOp = gpu::stencil_op(sc & 0xf);
-    d.front.passOp = gpu::stencil_op((sc >> 4) & 0xf);
-    d.front.depthFailOp = gpu::stencil_op((sc >> 8) & 0xf);
-    d.front.compareOp = gpu::compare_op((dc >> 8) & 7);
+    d.front.failOp = words::stencil_op(sc & 0xf);
+    d.front.passOp = words::stencil_op((sc >> 4) & 0xf);
+    d.front.depthFailOp = words::stencil_op((sc >> 8) & 0xf);
+    d.front.compareOp = words::compare_op((dc >> 8) & 7);
     d.back = d.front;
     if (dc & (1u << 7)) {
-        d.back.failOp = gpu::stencil_op((sc >> 12) & 0xf);
-        d.back.passOp = gpu::stencil_op((sc >> 16) & 0xf);
-        d.back.depthFailOp = gpu::stencil_op((sc >> 20) & 0xf);
-        d.back.compareOp = gpu::compare_op((dc >> 20) & 7);
+        d.back.failOp = words::stencil_op((sc >> 12) & 0xf);
+        d.back.passOp = words::stencil_op((sc >> 16) & 0xf);
+        d.back.depthFailOp = words::stencil_op((sc >> 20) & 0xf);
+        d.back.compareOp = words::compare_op((dc >> 20) & 7);
     }
     d.read_mask = (ref >> 8) & 0xff;
     d.write_mask = (ref >> 16) & 0xff;
@@ -171,8 +231,8 @@ struct Raster {
                bias_constant == o.bias_constant && bias_slope == o.bias_slope;
     }
 };
-// The register branch (render.cpp fixed_raster_depth and gl_clip_space_draw;
-// it sets no depth bias). `dcc`: VK_EXT_depth_clip_control.
+// The register branch (render.cpp fixed_raster_depth and gl_clip_space_draw
+// until v0.2.42; it set no depth bias). `dcc`: VK_EXT_depth_clip_control.
 Raster reg_raster(std::uint32_t mode, std::uint32_t clip, bool decode, bool dcc) {
     Raster r{};
     r.cull = ((mode & 1) ? VK_CULL_MODE_FRONT_BIT : 0) | ((mode & 2) ? VK_CULL_MODE_BACK_BIT : 0);
@@ -320,6 +380,37 @@ void m_zbits(const GxStateWords& w, bool decode, GxRasterDesc& d) {  // depth cl
     d.depth_clip = (w.clip_cntl >> 16) & 1 ? 0 : 1;
 }
 
+// ---- the plugins' share (engine/gx_state.cpp kPluginDescs): what plugins make -
+// draw_state_make's descriptions, a style's copies - stops at 12,288 of a kind;
+// the game's own states keep the rest of the 16,384.
+void check_plugin_share() {
+    GxRasterDesc r{};
+    r.cull = 2;
+    std::uint32_t last = 0;
+    for (int i = 1; i < 20000; ++i) {
+        r.depth_bias = 100000 + i;  // a bias a plugin animates: a new description each time
+        const std::uint32_t id = gx_state_make(3, &r, sizeof r);
+        if (!id) break;
+        last = id;
+    }
+    CHECK(last != 0 && (last & 0x3fffffff) == 12287);  // the last index the share allows
+    r.depth_bias = -7;
+    CHECK(gx_state_make(3, &r, sizeof r) == 0);  // a new one past it: refused
+    r.depth_bias = 100001;
+    CHECK(gx_state_make(3, &r, sizeof r) != 0);  // one made before: still its id
+    // The game's own: a new rasterizer state from its words still gets an id, past the plugins' share.
+    GxStateWords w;
+    w.su_sc_mode = 1;                                         // front faces culled
+    w.clip_cntl = gpu::kDxClipSpaceDef | gpu::kClipDisable;  // z not clipped
+    std::uint32_t ids[3] = {};
+    gx_state_ids_from_words(w, kGxFromWrapper, ids);
+    CHECK(ids[0] && ids[1] && ids[2] && (ids[2] & 0x3fffffff) >= 12288);
+    // A plugin's style that would need a new description past the share leaves the draw's own state.
+    std::uint32_t styled[3] = {ids[0], ids[1], ids[2]};
+    gx_state_restyle(kGxDrawLines, styled);
+    CHECK(styled[2] == ids[2]);
+}
+
 // ---- the registry (engine/gx_state.cpp): words interned as descriptions, and
 // the colour write masks a draw is written through, a plugin's depth-only
 // style's included.
@@ -380,6 +471,7 @@ int main() {
     check_registry();
     std::printf("gx_state_words_test: the registry: %d failures\n", g_failures);
     run_all(kReal);
+    check_plugin_share();  // (after the registry's other checks: it fills the plugins' share of the rasterizer descriptions)
     const int real = g_failures;
     std::printf("gx_state_words_test: the conversion: %d failures\n", real);
     struct Mutant {

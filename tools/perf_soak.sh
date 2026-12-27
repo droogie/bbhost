@@ -44,7 +44,7 @@ if [ -n "\${BB_OPT:-}" ] && [ -n "\${BBHOST_OPTIONS_PATH:-}" ]; then
 fi
 export SDL_AUDIO_DRIVER=\${SDL_AUDIO_DRIVER:-dummy}
 pin=""
-command -v numactl >/dev/null && pin="numactl --cpunodebind=${PERF_SOAK_NODE:-0} --membind=${PERF_SOAK_NODE:-0}"
+command -v numactl >/dev/null && pin="numactl --cpunodebind=${PERF_SOAK_NODE:-0} --preferred=${PERF_SOAK_NODE:-0}"
 exec \$pin "\${BBHOST_EXE:-$PWD/build/bbhost}" --config "$PWD/tmp/perf-soak.toml" "\$@"
 EOF
 chmod +x tmp/perf-soak-run.sh

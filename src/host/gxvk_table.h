@@ -4,8 +4,9 @@
 //
 // An entry is made on the thread that made the buffer, and its handle - the
 // tag, the entry's generation, its index - goes into the holder's +0x14. The
-// command processor places it (a range of a device-local pool, the bytes
-// copied in from the buffer's memory) at the first draw that binds it. Any
+// command processor places it - a range of a device-local pool, the bytes
+// copied in from the buffer's memory, or the import that holds that memory
+// (BBHOST_GXVK_IN_PLACE) - at the first draw that binds it. Any
 // thread may retire it: a write the host hears of, the holder's death, its
 // memory's unmap. Only the command processor takes a retired entry back -
 // its range freed once the work recorded with it has run, the entry free
@@ -14,6 +15,7 @@
 // matches.
 #pragma once
 
+#include "host/cache_rw.h"
 #include "host/gxvk.h"
 
 #include <atomic>
@@ -23,6 +25,9 @@
 namespace gxvk {
 
 enum EntryState : std::uint32_t { kEntryFree = 0, kEntryMade = 1, kEntryPlaced = 2, kEntryRetired = 3 };
+
+// BufferEntry::block of one that is not placed, and of one placed where the game keeps its buffer.
+constexpr std::int32_t kNoBlock = -1, kInPlaceBlock = -2;
 
 struct BufferEntry {
     // The generation (bits 8-15) and the state (bits 0-7). Published with
@@ -34,12 +39,14 @@ struct BufferEntry {
     std::uint8_t usage = 0, bind = 0;
     std::atomic<std::uint8_t> retired_why{0};
     std::int8_t watch_slot = -1;  // a default buffer's slot in the copy watch (gxvk_buffers.cpp), under the table's lock
-    // The command processor's alone (under its lock): the placed copy.
+    // The command processor's to write (under its lock), by place(), let_go() and let_go_idle() below alone, as the pool's
+    // draws read them: the placed copy, or the import's range that is the buffer's memory.
     std::uint64_t vk_buffer = 0, vk_offset = 0;
-    std::int32_t block = -1;
+    std::int32_t block = kNoBlock;
     std::uint64_t placed_serial = 0;  // the recording whose uploads made the copy
-    // The flip it was last bound at (the copy pool's budget: the least recently bound goes first). Stored by run parts'
-    // draws too (BBHOST_RUN_COMMIT), several threads at once, so an atomic.
+    // When it was last bound: the flip (the copy pool's budget: the least recently bound goes first), or, placed where the
+    // game keeps it, the imports' clock (gpu_internal.h g_import_tick). Stored by run parts' draws too (BBHOST_RUN_COMMIT)
+    // and by the pool's, several threads at once, so an atomic.
     std::atomic<std::uint32_t> last_flip{0};
     std::uint64_t hash = 0;           // compare mode: the buffer's bytes when copied
     std::uint32_t binds = 0;          // compare mode: bindings so far, for the sampled checks
@@ -47,6 +54,12 @@ struct BufferEntry {
     // tried for it before flip room_retry_flip.
     bool room_refused = false;
     std::uint32_t room_retry_flip = 0;
+};
+
+// Where a placed entry's bytes lie: a range of one of the copy pool's blocks, or of an import (kInPlaceBlock).
+struct Place {
+    std::uint64_t vk_buffer = 0, vk_offset = 0;
+    std::int32_t block = kNoBlock;
 };
 
 constexpr std::uint32_t kIndexBits = 20;
@@ -59,6 +72,47 @@ inline std::uint32_t entry_gen(std::uint32_t word) { return (word >> 8) & 0xff; 
 inline std::uint32_t handle_of(std::uint32_t index, std::uint32_t gen) { return kHandleTag | ((gen & 0xff) << kIndexBits) | index; }
 inline std::uint32_t handle_index(std::uint32_t handle) { return handle & kIndexMask; }
 inline std::uint32_t handle_gen(std::uint32_t handle) { return (handle >> kIndexBits) & 0xff; }
+
+// An entry's place given to it and taken from it: the command processor's three ways, each with the pool's draws shut out
+// (cache_rw::kBuffers). Such a draw binds an entry that is placed, and one retired by its end by the place it had, some
+// flips before the command processor splices it. So an entry shows no place before its bytes are there, nor one it then
+// does not keep; and the range of one that was shown is not another's before those flips are over (gxvk_vk.cpp kEndFlips).
+
+// Whether the entry is still the buffer a binding named, not yet placed. Asked once the recording its copy goes in has begun:
+// a recording's beginning takes back every entry retired since the last one's (gxvk_begin_recording_locked), and one that shows
+// no place may be another buffer's from then on, its memory and its size others. While that recording is open none is taken
+// back: a yes stands for the entry's fields until the copy is recorded, whoever retires it meanwhile.
+inline bool still_made(const BufferEntry& e, std::uint32_t gen) { return e.word.load(std::memory_order_acquire) == ((gen << 8) | kEntryMade); }
+
+// Made -> placed at `p`. False when any thread retired it meanwhile: no draw has seen `p`, which stays the caller's.
+inline bool place(BufferEntry& e, std::uint32_t gen, const Place& p) {
+    const cache_rw::Write cw(cache_rw::kBuffers);
+    std::uint32_t made = (gen << 8) | kEntryMade;
+    if (!e.word.compare_exchange_strong(made, (gen << 8) | kEntryPlaced, std::memory_order_acq_rel)) return false;
+    e.vk_buffer = p.vk_buffer;
+    e.vk_offset = p.vk_offset;
+    e.block = p.block;
+    return true;
+}
+// Its place taken from it, whatever its state.
+inline Place let_go(BufferEntry& e) {
+    const cache_rw::Write cw(cache_rw::kBuffers);
+    const Place was{e.vk_buffer, e.vk_offset, e.block};
+    e.vk_buffer = 0;
+    e.vk_offset = 0;
+    e.block = kNoBlock;
+    return was;
+}
+// Placed -> made and its place taken from it, if it is still idle: last bound at `last_flip`, as the caller read it with
+// the pool's draws running. False when one of them bound it since, or any thread retired it.
+inline bool let_go_idle(BufferEntry& e, std::uint32_t gen, std::uint32_t last_flip, Place& was) {
+    const cache_rw::Write cw(cache_rw::kBuffers);
+    if (e.last_flip.load(std::memory_order_relaxed) != last_flip) return false;
+    std::uint32_t placed = (gen << 8) | kEntryPlaced;
+    if (!e.word.compare_exchange_strong(placed, (gen << 8) | kEntryMade, std::memory_order_acq_rel)) return false;
+    was = let_go(e);
+    return true;
+}
 
 // The entry at an index, null past the entries made so far. Any thread.
 BufferEntry* entry_at(std::uint32_t index);

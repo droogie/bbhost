@@ -11,6 +11,7 @@
 #include "engine/addr.h"
 #include "engine/camera.h"
 #include "engine/camera_target.h"
+#include "engine/code_store.h"
 #include "engine/debug_menu.h"
 #include "engine/frame_rate.h"
 #include "engine/graphics_patch.h"
@@ -41,7 +42,9 @@
 #include "hle/np.h"
 #include "host/audio_crush.h"
 #include "host/bindings.h"
+#include "host/chr_sets.h"
 #include "host/options.h"
+#include "host/plugin_files.h"
 #include "host/plugin_panel.h"
 #include "host/ruleset.h"
 #include "host/pixel_cutaway.h"
@@ -50,6 +53,7 @@
 #include "host/render_hooks.h"
 #include "host/shader_overrides.h"
 #include "host/scene_look.h"
+#include "host/stable_list.h"
 #include "host/updater.h"
 #include "host/window.h"
 #include "host/overlay.h"
@@ -111,7 +115,10 @@ struct Hook {
     BbHookFn2 fn2;  // version 8: hook2
     void* user;
 };
-std::vector<Hook> g_hooks;  // by id, from 1
+// The hooks by id, from 1. The game's threads look theirs up each time a hooked function runs, while the main thread may
+// add more (a plugin that places one from a callback): one added never moves (host/stable_list.h).
+StableList<Hook, 64, 256> g_hooks;
+std::mutex g_hook_mu;  // for the adding ones
 
 void* sym(void* handle, const char* name) {
 #if defined(_WIN32)
@@ -249,7 +256,7 @@ int api_patch(std::uint64_t bn, const void* expect, const void* bytes, std::size
     const std::uint64_t lo = at & ~0xfffull, hi = (at + n + 0xfff) & ~0xfffull;
     if (!guest_protect_rwx(&mem, lo, hi - lo)) return 2;
     legacy_cpu_release(at, n, "a plugin's patch");
-    std::memcpy(p, bytes, n);
+    code_store::write(p, static_cast<const std::uint8_t*>(bytes), n, true);
     if (!guest_protect_rx(&mem, lo, hi - lo)) {
         host_log("plugin: cannot restore the protection of 0x%llx", static_cast<unsigned long long>(bn));
         std::abort();
@@ -260,8 +267,9 @@ int api_patch(std::uint64_t bn, const void* expect, const void* bytes, std::size
 // Every plugin hook's stub calls this with its id; the saved registers are
 // r9, r8, rcx, rdx, rsi, rdi.
 GUEST_ABI std::int64_t hook_dispatch(std::uint64_t id, const std::uint64_t* saved) {
-    if (id == 0 || id > g_hooks.size()) return 0;
-    const Hook& h = g_hooks[id - 1];
+    const Hook* const known = id ? g_hooks.at(id - 1) : nullptr;
+    if (!known) return 0;
+    const Hook& h = *known;
     if (h.fn2) {
         // The stub's frame (core/thunk.h): saved[0..5] = r9 r8 rcx rdx rsi
         // rdi, saved[-1] the return slot, xmm0-7 16 bytes apart 136 bytes
@@ -281,6 +289,16 @@ GUEST_ABI std::int64_t hook_dispatch(std::uint64_t id, const std::uint64_t* save
     return h.fn(&f, h.user) ? 1 : 0;
 }
 
+// A hook in the list, then the jump to it at its function's entry (`head`: the `n` bytes it takes the place of). 0, or 2
+// where it can't be placed.
+int add_hook(std::uint64_t at, const std::uint8_t* head, std::size_t n, const Hook& h) {
+    std::lock_guard<std::mutex> lk(g_hook_mu);
+    if (!g_hooks.push(h)) return 2;
+    if (engine_prologue_hook(g_image, at, head, n, reinterpret_cast<void*>(&hook_dispatch), g_hooks.size())) return 0;
+    g_hooks.pop();
+    return 2;
+}
+
 int api_hook(std::uint64_t bn, const void* prologue, std::size_t n, BbHookFn fn, void* user) {
     if (!fn || n < 14 || !api_eboot_is_109()) return 1;
     const std::uint64_t at = runtime_of(bn, n);
@@ -289,14 +307,7 @@ int api_hook(std::uint64_t bn, const void* prologue, std::size_t n, BbHookFn fn,
     if (n > sizeof(have)) return 1;
     legacy_cpu_original(at, n, have);  // as the game has them (core/legacy_cpu.h)
     if (std::memcmp(have, prologue, n) != 0) return 1;
-    g_hooks.push_back({fn, nullptr, user});
-    const std::uint64_t id = g_hooks.size();
-    if (!engine_prologue_hook(g_image, at, static_cast<const std::uint8_t*>(prologue), n,
-                              reinterpret_cast<void*>(&hook_dispatch), id)) {
-        g_hooks.pop_back();
-        return 2;
-    }
-    return 0;
+    return add_hook(at, static_cast<const std::uint8_t*>(prologue), n, {fn, nullptr, user});
 }
 
 // Version 2: the engine's services.
@@ -426,13 +437,7 @@ int api_hook2(std::uint64_t bn, const void* prologue, std::size_t n, BbHookFn2 f
     std::uint8_t have[64];
     legacy_cpu_original(at, n, have);  // as the game has them (core/legacy_cpu.h): what the stub runs, expanded there
     if (prologue && std::memcmp(have, prologue, n) != 0) return 1;
-    g_hooks.push_back({nullptr, fn, user});
-    const std::uint64_t id = g_hooks.size();
-    if (!engine_prologue_hook(g_image, at, have, n, reinterpret_cast<void*>(&hook_dispatch), id)) {
-        g_hooks.pop_back();
-        return 2;
-    }
-    return 0;
+    return add_hook(at, have, n, {nullptr, fn, user});
 }
 
 int api_param_ids(const char* table, std::uint32_t* ids, std::size_t max, std::size_t* count) {
@@ -469,45 +474,10 @@ std::uint64_t world_chr_man() {
     return g_image && api_eboot_is_109() ? rp(runtime_of(bb::WORLD_CHR_MAN_SINGLETON_PTR.bn(), 8)) : 0;
 }
 
-bool fill_chr(std::uint64_t ins, std::uint64_t player_vtable, BbChr* c) {
-    std::uint64_t vt = 0;
-    if (!rd(ins, &vt) || !vt) return false;
-    *c = BbChr{};
-    c->ins = reinterpret_cast<void*>(static_cast<std::uintptr_t>(ins));
-    rd(ins + 0x08, &c->handle);
-    rd(ins + 0x78, &c->chr_type);
-    rd(ins + 0x88, &c->team_type);
-    const bool player = vt == player_vtable;
-    c->npc_param = -1;
-    if (!player) {
-        // NpcIns+0x3c8: the NpcParam reference its constructor fills (an id,
-        // then the row at +8; 0x1ce4870).
-        const std::uint64_t ref = rp(ins + 0x3c8);
-        std::int32_t id = -1;
-        if (ref && rd(ref, &id)) c->npc_param = id;
-    }
-    const std::uint64_t modules = rp(ins + 0x3b0);
-    const std::uint64_t data = modules ? rp(modules + 0x20) : 0;
-    const std::uint64_t phys = modules ? rp(modules + 0x68) : 0;
-    if (data) {
-        rd(data + 0xf8, &c->hp);
-        rd(data + 0xfc, &c->max_hp);
-        // The character id ("c2560"): a small-string wide string at +0x158.
-        std::uint16_t inl[8] = {};
-        std::uint64_t len = 0, cap = 0;
-        if (rd(data + 0x158, &inl) && rd(data + 0x168, &len) && rd(data + 0x170, &cap) && len && len <= 16) {
-            std::uint16_t w[16] = {};
-            bool ok = true;
-            if (cap <= 7) std::memcpy(w, inl, sizeof(inl));
-            else ok = host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(rp(data + 0x158))), w, len * 2);
-            if (ok && w[0] == 'c') {
-                for (std::uint64_t i = 1; i < len && w[i] >= '0' && w[i] <= '9'; ++i) c->model = c->model * 10 + (w[i] - '0');
-            }
-        }
-    }
-    if (phys) rd(phys + 0x1e0, &c->pos);
-    return true;
-}
+// For host/chr_sets.h, which walks the sets and reads a character in as few of these as it takes.
+const auto read_chr = [](std::uint64_t at, void* out, std::size_t bytes) {
+    return at && host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), out, bytes);
+};
 
 int api_chr_list(BbChr* out, std::size_t max, std::size_t* count) {
     const std::uint64_t man = world_chr_man();
@@ -518,29 +488,22 @@ int api_chr_list(BbChr* out, std::size_t max, std::size_t* count) {
     std::size_t n = 0;
     const auto add = [&](std::uint64_t ins, bool is_main) {
         BbChr c;
-        if (!fill_chr(ins, player_vt, &c)) return;
+        if (!bbhost::chr_sets::fill(ins, player_vt, read_chr, &c)) return;
         c.is_player = is_main ? 1 : 0;
         if (out && n < max) out[n] = c;
         ++n;
     };
     add(main, true);
-    // The handle-indexed sets (WorldChrMan+0x850, 0x3e ChrSet pointers):
-    // every set a character can be looked up through, players' included.
-    for (std::size_t i = 0; i < 0x3e; ++i) {
-        const std::uint64_t set = rp(man + 0x850 + i * 8);
-        std::uint32_t cap = 0;
-        const std::uint64_t entries = set ? rp(set + 0x08) : 0;
-        if (!entries || !rd(set, &cap) || cap > 4096) continue;
-        for (std::uint32_t k = 0; k < cap; ++k) {
-            const std::uint64_t ins = rp(entries + k * 0x38);
-            if (!ins) continue;
-            bool dup = false;
-            for (std::uint64_t s2 : seen) dup = dup || s2 == ins;
-            if (dup) continue;
-            seen.push_back(ins);
-            add(ins, false);
+    // The handle-indexed sets: every set a character can be looked up
+    // through, players' included.
+    bbhost::chr_sets::each(man, read_chr, [&](std::uint64_t ins) {
+        for (const std::uint64_t s2 : seen) {
+            if (s2 == ins) return true;
         }
-    }
+        seen.push_back(ins);
+        add(ins, false);
+        return true;
+    });
     if (count) *count = n;
     return 0;
 }
@@ -551,8 +514,30 @@ std::uint64_t chr_or_player(void* chr) {
     return man ? rp(man + 0x60) : 0;
 }
 
+// Whether `ins` is a character the world holds now: the one its own handle leads to - the set in bits 14-19, the place
+// in it below (WorldChrMan::chr_ins_by_handle) - or, where that leads elsewhere, any set's.
+bool chr_in_world(std::uint64_t ins) {
+    const std::uint64_t man = world_chr_man();
+    if (!man || !ins) return false;
+    if (ins == rp(man + 0x60)) return true;
+    const auto set_at = [&](std::size_t i, std::uint32_t* cap) {
+        const std::uint64_t set = rp(man + 0x850 + i * 8);
+        const std::uint64_t entries = set ? rp(set + 0x08) : 0;
+        return entries && rd(set, cap) && *cap <= 4096 ? entries : std::uint64_t{0};
+    };
+    std::uint32_t handle = 0, cap = 0;
+    if (rd(ins + 0x08, &handle) && ((handle >> 14) & 0x3f) < 0x3e) {
+        const std::uint64_t entries = set_at((handle >> 14) & 0x3f, &cap);
+        const std::uint32_t at = handle & 0x3fff;
+        if (entries && at < cap && rp(entries + at * 0x38) == ins) return true;
+    }
+    return !bbhost::chr_sets::each(man, read_chr, [&](std::uint64_t other) { return other != ins; });
+}
+
 int api_sp_effect_apply(void* chr, std::int32_t id) {
     const std::uint64_t ins = chr_or_player(chr);
+    // A character kept from an earlier frame may be gone, and the call below goes through whatever is there now.
+    if (!chr_in_world(ins)) return 1;
     const std::uint64_t vt = ins ? rp(ins) : 0;
     const std::uint64_t fn = vt ? rp(vt + 0x3f0) : 0;
     if (!fn) return 1;
@@ -2005,6 +1990,43 @@ bool is_plugin_file(const std::string& n) {
 #endif
 }
 
+// The file of each plugin's name in `dirs` (host/plugin_files.h): a later folder's, but for an official copy fetched into
+// the player's folder that is older than the one the package brought. Only a name that lies in two folders is opened.
+std::map<std::string, std::string> plugin_files_of(const std::vector<std::string>& dirs, bool say) {
+    const bool signed_only = config_value("plugins.signed_only") == "true";
+    // 1: signed with the release key; 0: not signed; -1: changed since it was.
+    const auto signature = [](const std::string& path) {
+        const std::string sig = read_file(path + ".sig");
+        if (sig.empty()) return 0;
+        return updater::signature_ok(read_file(path), sig, updater::release_key()) ? 1 : -1;
+    };
+    return bbhost::plugin_files::pick(
+        dirs,
+        [](const std::string& dir) {
+            std::vector<std::string> names, out;
+            if (!host_list_dir(dir.c_str(), &names)) return out;
+            for (const std::string& n : names) {
+                if (is_plugin_file(n)) out.push_back(n);
+            }
+            return out;
+        },
+        [&](const std::string& path) { return signature(path) == 1; },
+        [&](const std::string& path) {
+            std::string version, err;
+            const int s = signature(path);
+            if (s < 0 || (s == 0 && signed_only)) return version;  // (plugins_load would refuse it)
+            void* h = open_lib(path, &err);
+            if (!h) return version;
+            const auto* info = static_cast<const BbPluginInfo*>(sym(h, "bb_plugin_info"));
+            if (info && info->version) version = info->version;
+            close_lib(h);
+            return version;
+        },
+        [&](const std::string& path, const std::string& version, const std::string& taken, const std::string& newer) {
+            if (say) host_log("plugin: %s is version %s; %s, version %s, is loaded in its place", path.c_str(), version.c_str(), taken.c_str(), newer.c_str());
+        });
+}
+
 }  // namespace
 
 // Other players connected to this world - their characters here or the game's
@@ -2051,14 +2073,7 @@ void plugins_load() {
             }
         }
     }
-    std::map<std::string, std::string> files;
-    for (const std::string& dir : dirs) {
-        std::vector<std::string> names;
-        if (!host_list_dir(dir.c_str(), &names)) continue;
-        for (const std::string& n : names) {
-            if (is_plugin_file(n)) files[n] = dir + "/" + n;
-        }
-    }
+    const std::map<std::string, std::string> files = plugin_files_of(dirs, true);
     // Official plugins carry <file>.sig: the release key's Ed25519 signature
     // over the file, made by the release workflow. A plugin with a signature
     // that does not verify was changed after signing and is not loaded;
@@ -2381,14 +2396,7 @@ std::vector<std::string> plugins_dirs() {
 }
 
 std::vector<PluginEntry> plugins_scan() {
-    std::map<std::string, std::string> files;
-    for (const std::string& dir : plugins_dirs()) {
-        std::vector<std::string> names;
-        if (!host_list_dir(dir.c_str(), &names)) continue;
-        for (const std::string& n : names) {
-            if (is_plugin_file(n)) files[n] = dir + "/" + n;
-        }
-    }
+    const std::map<std::string, std::string> files = plugin_files_of(plugins_dirs(), false);
     std::vector<PluginEntry> out;
     for (const auto& [name, path] : files) {
         PluginEntry e;

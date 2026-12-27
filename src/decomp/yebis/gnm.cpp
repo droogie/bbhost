@@ -12,7 +12,7 @@
 // and its state at +0x28.
 //
 // The GX trace hooked the indexed draw and the dispatch (YEBIS's draws become
-// tokens from YEBIS's own state; the dispatches with BBHOST_GX_YEBIS_DISPATCH):
+// tokens from YEBIS's own state, and so do its dispatches):
 // ours hand the call to it first, as the hooks did, and a call it takes
 // whole runs nothing more. The trace knows these wrappers' packets by the
 // writer call's return address, so the three are writer callers

@@ -25,7 +25,6 @@ enum class Op : std::uint16_t {
     kBarrier,            // vkCmdPipelineBarrier over copied arrays
     kTransferBarrier,    // record_transfer_barrier
     kCopyOrderBarrier,   // record_copy_order_barrier
-    kPassBarrier,        // record_pass_barrier
     kEndRendering,       // record_end_rendering
     kBeginRendering,     // vkCmdBeginRendering, its attachments copied
     kFill,               // vkCmdFillBuffer
@@ -49,10 +48,10 @@ enum class Op : std::uint16_t {
     kMarker,             // AMD's buffer markers around what follows (gpu_write_markers)
     kPushBuffers,        // vkCmdPushDescriptorSetKHR of storage buffers (a dispatch's)
     kListDraw,           // a draw packet a pool thread committed ahead (stage 4b.1b), replayed here
-    kExecuteCommands,    // vkCmdExecuteCommands of a segment a pool thread recorded (stage 4b.2)
     kListRun,            // a segment's list packets replayed here one after another (stage 4b.2, inline)
     kUpdateBuffer,       // vkCmdUpdateBuffer, its data copied (at most 64 KiB)
     kMarkerWindow,       // the markers' window begins or ends here: a loading screen's (host/gpu_markers.h; a Marker)
+    kHeldDraw,           // the draw call of the packet replayed just before, kept back until now (DrawCmds::draw_held)
     kCount
 };
 
@@ -78,6 +77,7 @@ struct EndSubmit {
     std::uint64_t serial;  // Gpu::flushes of this submission
     VkCommandBuffer xfer;   // the staged rings' copies for the transfer queue (ended on the command processor), or null
     std::uint64_t ring_wait;  // the ring timeline's value its work waits for, 0 none
+    std::uint64_t wait_value;  // not 0: `wait` is a timeline semaphore, waited for until it has this value
 };
 struct ForeignSubmit {
     VkCommandBuffer cmd;
@@ -87,6 +87,9 @@ struct ForeignSubmit {
     VkSemaphore signal;
     VkFence fence;
     std::uint64_t id;  // what host_gpu_wait_submitted waits for
+    // Not null: called with `hold_arg` by the thread that submits it, just before it does (host/gpu.h PresenterHold).
+    void (*hold)(std::uint64_t);
+    std::uint64_t hold_arg;
 };
 struct DrawState {
     std::uint64_t packet;  // the packet's number (recorder.cpp's packet ring)
@@ -102,13 +105,8 @@ struct ListDraw {
     // that one already made (recorder.cpp replay_packet's `prev`).
     std::uint64_t chained;
 };
-// Stage 4b.2: a segment's secondary command buffer, recorded on a pool thread
-// (render.cpp lists_segment), executed in the pass open here.
-struct ExecuteCommands {
-    VkCommandBuffer cmd;
-};
-// Stage 4b.2 replayed inline (the default): a segment's list packets, each
-// chained to the one before, with its dynamic offsets.
+// Stage 4b.2: a segment's list packets, each chained to the one before, with
+// its dynamic offsets.
 struct ListRun {
     std::uint32_t n, pad;
     // + ListRunDraw[n]
@@ -116,6 +114,11 @@ struct ListRun {
 struct ListRunDraw {
     std::uint64_t index, id;  // the list packet, and the token it was spliced for
     std::uint32_t dyn[2];
+};
+// A plain direct or indexed draw, no query around it: what the packet before it bound is still bound.
+struct HeldDraw {
+    std::uint32_t indexed, count, instances;
+    std::int32_t vertex_offset;
 };
 struct Barrier {
     VkPipelineStageFlags src, dst;
@@ -245,13 +248,13 @@ struct PushBuffers {
 
 template <class T> constexpr bool kRecordable = std::is_trivially_copyable_v<T> && alignof(T) <= 8;
 static_assert(kRecordable<Begin> && kRecordable<EndSubmit> && kRecordable<ForeignSubmit> && kRecordable<DrawState> && kRecordable<ListDraw> &&
-                  kRecordable<ExecuteCommands> && kRecordable<ListRun> && kRecordable<ListRunDraw> && kRecordable<Barrier> &&
+                  kRecordable<ListRun> && kRecordable<ListRunDraw> && kRecordable<Barrier> &&
                   kRecordable<Flag> && kRecordable<BeginRendering> && kRecordable<Fill> && kRecordable<CopyBuffer> &&
                   kRecordable<CopyBufferToImage> && kRecordable<CopyImageToBuffer> && kRecordable<ClearColor> && kRecordable<Queries> &&
                   kRecordable<CopyQueryResults> && kRecordable<Timestamp> && kRecordable<BindPipeline> && kRecordable<BindSets> &&
                   kRecordable<PushConstants> && kRecordable<UpdateSets> && kRecordable<Dispatch> && kRecordable<ClearDepth> &&
                   kRecordable<CopyImage> && kRecordable<DispatchIndirect> && kRecordable<Marker> && kRecordable<PushBuffers> &&
-                  kRecordable<UpdateBuffer>,
+                  kRecordable<UpdateBuffer> && kRecordable<HeldDraw>,
               "op records are plain values");
 static_assert(kRecordable<VkMemoryBarrier> && kRecordable<VkBufferMemoryBarrier> && kRecordable<VkImageMemoryBarrier> &&
                   kRecordable<VkBufferCopy> && kRecordable<VkBufferImageCopy> && kRecordable<VkImageSubresourceRange> &&

@@ -8,7 +8,9 @@
 #   notes, and a release made that way starts no workflow, so this is how a
 #   tagged release is announced once its notes are written.
 # - A release published by a person (or by an API call with a personal
-#   token), for instance a draft published once its notes are final.
+#   token), for instance a draft published once its notes are final
+#   (tools/publish_releases.py). Of several published together only the one
+#   marked as the latest is announced.
 #
 # Needs the DISCORD_BOT_TOKEN secret. The channel id and the id of the role
 # the post pings (@releases, the release alerts) are not secrets.
@@ -37,4 +39,5 @@ jobs:
           DISCORD_ROLE_ID: '1564109698104426496'
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          ONLY_LATEST: ${{ github.event_name == 'release' && '1' || '' }}
         run: python3 tools/announce_release.py "$TAG"

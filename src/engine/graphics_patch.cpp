@@ -7,18 +7,22 @@
 #include "core/legacy_cpu_code.h"
 #include "decomp/insn.h"
 #include "core/memory.h"
+#include "core/portable.h"
 #include "core/thunk.h"
 #include "engine/addr.h"
 #include "engine/camera.h"
+#include "engine/entry_jump.h"
 #include "host/nativeplus.h"
 #include "engine/fmod_probe.h"
 #include "engine/facegen_jobs.h"
 #include "engine/fmod_ring.h"
+#include "engine/gx_resources.h"
 #include "engine/sf_text_layout.h"
 #include "engine/frame_rate.h"
 #include "engine/hud_layout.h"
 #include "engine/font_handle_set.h"
 #include "engine/live_resolution.h"
+#include "engine/unread_maps.h"
 #include "engine/loading.h"
 #include "engine/menu_memory.h"
 #include "engine/sf_heap_probe.h"
@@ -26,6 +30,7 @@
 #include "hle/modules.h"
 #include "host/options.h"
 #include "host/plugins.h"
+#include "host/post_tiles.h"
 #include "host/scene_look.h"
 #include "host/settings.h"
 #include "host/upscaler.h"
@@ -108,10 +113,10 @@ std::atomic<std::uint32_t>* g_ca_mask = nullptr;  // in the stub's page
 std::atomic<bool> g_ssao{true}, g_aa{true};
 // Motion blur's flag (+0x2969) - what draws the velocity map, which an
 // upscaler's or frame generation's motion reads (host/upscale_pass.cpp) - on
-// for a renderer that can blur unless Performance mode takes it and nothing
-// needs the map; and the camera blur's switch (+0x2a10), which HD motion blur
-// turns on (engine/patch_manifest.cpp). Both as the start's manifests made
-// them until a setting changes.
+// for a renderer that can blur unless the map is left out (blur_update,
+// engine/unread_maps.h); and the camera blur's switch (+0x2a10), which HD
+// motion blur turns on (engine/patch_manifest.cpp). Both as the start's
+// manifests made them until a setting changes.
 std::atomic<bool> g_velocity{true}, g_camera_blur{false};
 constexpr std::size_t kVelocityFlag = 0x2969, kCameraBlur = 0x2a10;
 // The resource setup makes the velocity map under either bit (`test ax, 0x420`
@@ -130,10 +135,14 @@ std::atomic<bool> g_ssr_off{false};
 constexpr std::size_t kDynamicShadowFlag = 0x296e;
 std::atomic<bool> g_dyn_shadows_off{false};
 std::uint8_t* g_dyn_cleared[16] = {};
-// Bumped when the SSAO, AA, motion or HD motion blur settings change: each
-// renderer is given the values once a generation (render_view_hook). 0: never
+// Bumped when the SSAO, AA or HD motion blur settings change: each renderer
+// is given the values once a generation (render_view_hook). 0: never
 // changed - the game's.
 std::atomic<std::uint32_t> g_flags_gen{0};
+// The same for the velocity map's flag alone (blur_update): a plugin's look
+// turns motion blur on and off as it likes, and the debug menu's switches over
+// the other flags stay as they are.
+std::atomic<std::uint32_t> g_velocity_gen{0};
 // An upscaler that runs - TAA, FSR or DLSS - takes the AA's place: FXAA over
 // its picture, after the tone map, only softened it again. Whether one runs
 // changes with no setting changing - DLSS and FSR are known once the device is
@@ -155,7 +164,7 @@ std::atomic<bool> g_upscaler_took{false};  // what the last view saw (render_vie
 // the render thread alone).
 struct GivenRenderer {
     std::uint8_t* renderer;
-    std::uint32_t gen, aa_gen;
+    std::uint32_t gen, aa_gen, velocity_gen;
 };
 GivenRenderer g_given[16] = {};
 unsigned g_given_next = 0;
@@ -521,8 +530,7 @@ bool g_lod_bias_env = false;     // BBHOST_LOD_BIAS set: the setting does not mo
 // immediate (`mov byte [rbx+0x78b4], 1` at 0x2695ce6) and the live manager's
 // byte, once when the setting changes - the debug menu's "Enable VeloMap
 // Dilation" is the same byte and keeps it in between. The velocity map itself
-// is still drawn; Performance mode leaves it out too, by the renderer's own
-// flag (patch_manifest.cpp's motion-blur site).
+// goes by its own flag, and by everything that reads it (blur_update).
 constexpr std::uint64_t kVelocityCtor = 0x2695ce6;
 const std::uint8_t kVelocityCtorBytes[] = {0xc6, 0x83, 0xb4, 0x78, 0x00, 0x00, 0x01};
 constexpr std::size_t kVelocitySwitch = 0x78b4;
@@ -777,8 +785,18 @@ namespace {
 // setting's, unless a look that can show sets motion blur on or off
 // (graphics_look_set). Called from the settings' thread and the look's, one
 // at a time.
+//
+// And the velocity map, by who reads it (engine/unread_maps.h): its flag is
+// given to each renderer at its next view. The scene context's constructor
+// turns it on, but for a start in Performance mode that nothing takes motion
+// in (engine/patch_manifest.cpp's motion-blur site).
 std::atomic<bool> g_blur_setting{true};
 std::atomic<int> g_blur_look{-1};
+int unread_maps_mode() {
+    static const int m = unread_maps::mode_of(std::getenv("BBHOST_UNREAD_MAPS"));
+    return m;
+}
+std::atomic<bool> g_map_read{true};  // whether anything reads the map: what BBHOST_UNREAD_MAPS=1 draws it by
 void blur_update() {
     static std::mutex mu;
     std::lock_guard<std::mutex> lk(mu);
@@ -788,6 +806,16 @@ void blur_update() {
     if (want != was) {
         was = want;
         motion_blur_apply(want);
+    }
+    const bool motion = host_opt_motion_wanted(), performance = host_settings_ref().performance_mode;
+    static bool map_was = unread_maps::map_drawn(unread_maps::kDrawn, motion, performance, true);
+    const bool map = unread_maps::map_drawn(unread_maps_mode(), motion, performance, want);
+    g_map_read.store(unread_maps::map_drawn(unread_maps::kLeftOut, motion, performance, want), std::memory_order_relaxed);
+    g_velocity.store(map);
+    if (map != map_was) {
+        map_was = map;
+        g_velocity_gen.fetch_add(1, std::memory_order_release);
+        host_log("graphics: the velocity map is %s", map ? "drawn" : "left out: no motion blur, and nothing takes motion from it");
     }
 }
 
@@ -807,11 +835,14 @@ void settings_changed(const HostSettings& hs) {
     // first view when the file asks for other than the game's own
     // (render_view_hook); never while they are the game's.
     static bool ssao_was = true, aa_was = true;
-    // The velocity map and the camera blur as the start's manifests left them
-    // (performance-mode, hd-motion-blur), followed once one of these changes.
-    static const bool velocity_start = host_opt_motion_wanted() || !hs.performance_mode, camera_blur_start = hs.hd_motion_blur;
-    static bool velocity_was = velocity_start, camera_blur_was = camera_blur_start;
-    const bool velocity = host_opt_motion_wanted() || !hs.performance_mode;
+    // The camera blur as the start's manifests left it (hd-motion-blur),
+    // followed once one of these changes; the velocity map with motion blur
+    // (blur_update).
+    static bool camera_blur_was = hs.hd_motion_blur;
+    // Performance mode's blur off (its velocity map kept for the upscaler).
+    // Rebuilt motion vectors hold what the blur cannot read: it goes too.
+    g_blur_setting.store(hs.motion_blur && !hs.performance_mode && !host_opt_motion_rebuilt_bits());
+    blur_update();
     // A plugin's 3D brought up nearest (host/scene_look.h, the Bloodborne PS1's):
     // the AA (FXAA, after YEBIS's copy at the output size) would smooth its
     // pixels again, so it is off while it is.
@@ -822,24 +853,18 @@ void settings_changed(const HostSettings& hs) {
     // (upscaler_takes_aa, applied each view).
     const bool aa = hs.anti_alias && !scene_look_scale() && !hs.performance_mode && plugins_aa_claim() != kAaTake;
     const bool ssao = hs.ssao && !hs.performance_mode;
-    if (ssao != ssao_was || aa != aa_was || velocity != velocity_was || hs.hd_motion_blur != camera_blur_was) {
+    if (ssao != ssao_was || aa != aa_was || hs.hd_motion_blur != camera_blur_was) {
         ssao_was = ssao;
         aa_was = aa;
-        velocity_was = velocity;
         camera_blur_was = hs.hd_motion_blur;
         g_ssao.store(ssao);
         g_aa.store(aa);
-        g_velocity.store(velocity);
         g_camera_blur.store(hs.hd_motion_blur);
         g_flags_gen.fetch_add(1, std::memory_order_release);
     }
     g_ssr_off.store(!hs.ssr, std::memory_order_relaxed);
     text_scale_set(hs.text_scale);
     g_dyn_shadows_off.store(!hs.dynamic_shadows || hs.performance_mode, std::memory_order_relaxed);
-    // Performance mode's blur off (its velocity map kept for the upscaler).
-    // Rebuilt motion vectors hold what the blur cannot read: it goes too.
-    g_blur_setting.store(hs.motion_blur && !hs.performance_mode && !host_opt_motion_rebuilt_bits());
-    blur_update();
     set_chromatic_aberration(hs.chromatic_aberration && !hs.performance_mode);
     g_bloom.store(hs.bloom);
     g_saturation.store(hs.saturation);
@@ -1651,15 +1676,70 @@ void* alloc_exec_near(std::uint64_t at) {
         if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return p;
     return nullptr;
 #else
-    void* page = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
-    if (page == MAP_FAILED) return nullptr;
-    const std::int64_t d = static_cast<std::int64_t>(reinterpret_cast<std::uint64_t>(page)) - static_cast<std::int64_t>(at);
-    if (d < INT32_MIN + 0x1000ll || d > INT32_MAX - 0x1000ll) {
+    constexpr int kProt = PROT_READ | PROT_WRITE | PROT_EXEC, kFlags = MAP_PRIVATE | MAP_ANONYMOUS;
+    const auto reached = [at](void* page) -> void* {
+        if (page == MAP_FAILED) return nullptr;
+        const std::int64_t d = static_cast<std::int64_t>(reinterpret_cast<std::uint64_t>(page)) - static_cast<std::int64_t>(at);
+        if (d >= INT32_MIN + 0x1000ll && d <= INT32_MAX - 0x1000ll) return page;
         munmap(page, 0x1000);
         return nullptr;
-    }
-    return page;
+    };
+    // The low 2 GiB, which reach the image at its own address. An image that
+    // is not there (BBHOST_GUEST_FALLBACK=1) has no page in them: then as on
+    // Windows, away from it a step at a time. (A kernel without
+    // MAP_FIXED_NOREPLACE takes the address as a hint: `reached` decides.)
+    if (void* p = reached(mmap(nullptr, 0x1000, kProt, kFlags | MAP_32BIT, -1, 0))) return p;
+    const std::uint64_t reach = 0x7ff00000ull, base = at & ~0xffffull;
+    for (std::uint64_t a = base - 0x10000; a > 0x10000 && base - a < reach; a -= 0x10000)
+        if (void* p = reached(mmap(reinterpret_cast<void*>(a), 0x1000, kProt, kFlags | MAP_FIXED_NOREPLACE, -1, 0))) return p;
+    for (std::uint64_t a = base + 0x10000; a - base < reach; a += 0x10000)
+        if (void* p = reached(mmap(reinterpret_cast<void*>(a), 0x1000, kProt, kFlags | MAP_FIXED_NOREPLACE, -1, 0))) return p;
+    return nullptr;
 #endif
+}
+
+// One hook is placed at a time.
+std::mutex g_gates_mu;
+
+// The jump by which a function already leads elsewhere, its entry at `p`: the whole one there (a hook's), or the one its
+// first instruction, a jump of five bytes, goes to - a gate (engine/entry_jump.h), or the far leg of a function bbhost has
+// rewritten (decomp/decomp.cpp). Null where it has none.
+std::uint8_t* leads_by(std::uint8_t* p) {
+    if (entry_jump::is_jump(p)) return p;
+    if (p[0] != 0xe9) return nullptr;
+    std::int32_t rel = 0;
+    std::memcpy(&rel, p + 1, sizeof(rel));
+    std::uint8_t* const to = p + 5 + rel;
+    std::uint8_t there[entry_jump::kBytes];
+    return host_read_safe(to, there, sizeof(there)) && entry_jump::is_jump(there) ? to : nullptr;
+}
+
+// Executable memory at exactly [at, at + n) for a gate: pages where nothing was, or pages an earlier gate brought. Null
+// where something else is, or a gate already. Under g_gates_mu.
+std::uint8_t* gate_memory(std::uint64_t at, std::size_t n) {
+#if defined(_WIN32)
+    constexpr std::uint64_t kBlock = 0x10000;  // (an allocation starts at one)
+#else
+    constexpr std::uint64_t kBlock = 0x1000;
+#endif
+    static std::vector<std::uint64_t> ours;
+    for (std::uint64_t b = at & ~(kBlock - 1); b < at + n; b += kBlock) {
+        if (std::find(ours.begin(), ours.end(), b) != ours.end()) continue;
+        void* const want = reinterpret_cast<void*>(b);
+#if defined(_WIN32)
+        if (VirtualAlloc(want, kBlock, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) != want) return nullptr;
+#else
+        void* const p = mmap(want, kBlock, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == MAP_FAILED) return nullptr;
+        if (p != want) {  // (a kernel before 4.17 takes the address for a hint)
+            munmap(p, kBlock);
+            return nullptr;
+        }
+#endif
+        ours.push_back(b);
+    }
+    auto* const p = reinterpret_cast<std::uint8_t*>(at);
+    return std::all_of(p, p + n, [](std::uint8_t b) { return b == 0; }) ? p : nullptr;
 }
 
 // A `jmp rel32` (or `call rel32`) at `at` sent through a stub that calls
@@ -1844,9 +1924,23 @@ void light_grid_render_size_tick() {
 constexpr std::uint64_t kRendManSlot = 0x5940298;
 const std::uint64_t* g_rend_man = nullptr;
 
-// Written when the setting changes (or the render manager's settings are
-// made again), not held every frame: the debug menu's LodLvBias changes it in
-// between and keeps it.
+// The game makes those settings with every stage it enters (sub_22dc310, the
+// debug menu's "REND MAN/STAGEREND": 0x560 bytes, the bias 0) and ends them
+// when it leaves it, so the next ones can lie where the last ones lay.
+// Counted as they are made: until v0.2.42 their address alone told new ones
+// from old, and a place whose settings lay where the last one's had been (27
+// of 274 arrivals on the Steam Deck) kept the game's own detail.
+constexpr std::uint64_t kStageRendMake = 0x22dc310;
+// push rbp; mov rbp, rsp; push r15..r12; push rbx; sub rsp, 0xa8
+const std::uint8_t kStageRendMakePrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+                                               0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0xa8, 0x00, 0x00, 0x00};
+std::atomic<std::uint32_t> g_stages_made{0};
+
+GUEST_ABI std::int64_t stage_rend_made_hook(std::uint64_t, const std::uint64_t*) {
+    g_stages_made.fetch_add(1, std::memory_order_release);
+    return 0;
+}
+
 // BBHOST_ONEPASS=1 (a probe): the debug menu's "OnePass CubeShadow" (the
 // graphics manager's +0x78b3, copied each frame into the light shadow
 // manager's +0x190 at 0x26aff57) held on, and the light shadow manager's
@@ -1888,20 +1982,24 @@ void onepass_probe_tick() {
     }
 }
 
+// Written when the setting changes or a stage's settings are made, not held
+// every frame: the debug menu's LodLvBias changes it in between and keeps it.
 void lod_bias_tick() {
     if (!g_rend_man || !*g_rend_man) return;
     const int want = g_lod_bias.load(std::memory_order_relaxed);
     const std::uint64_t settings = *reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(*g_rend_man + 0x10));
     if (!settings) return;
+    const std::uint32_t stage = g_stages_made.load(std::memory_order_acquire);
     static std::uint64_t applied_at = 0;
+    static std::uint32_t applied_stage = 0;
     static int applied = 0;
-    if (settings == applied_at && want == applied) return;
+    if (settings == applied_at && stage == applied_stage && want == applied) return;
     applied_at = settings;
+    applied_stage = stage;
     applied = want;
     auto* bias = reinterpret_cast<std::int32_t*>(static_cast<std::uintptr_t>(settings + 0x530));
     if (*bias == want) return;
-    static std::atomic<int> logs{0};
-    if (logs.fetch_add(1) < 8) host_log("graphics: model detail bias %d -> %d", *bias, want);
+    host_log("graphics: model detail bias %d -> %d (stage %u)", *bias, want, stage);
     *bias = want;
 }
 
@@ -2038,7 +2136,8 @@ GUEST_ABI std::int64_t render_view_hook(std::uint64_t, const std::uint64_t* save
         host_log("graphics: the game's anti-aliasing %s", took ? "off: an upscaler runs and does the anti-aliasing itself"
                                                                : "as its setting says: no upscaler runs");
     }
-    const std::uint32_t gen = g_flags_gen.load(std::memory_order_acquire), aa_gen = g_aa_gen.load(std::memory_order_acquire);
+    const std::uint32_t gen = g_flags_gen.load(std::memory_order_acquire), aa_gen = g_aa_gen.load(std::memory_order_acquire),
+                        velocity_gen = g_velocity_gen.load(std::memory_order_acquire);
     if (g_made_any.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(g_made_mu);
         for (const std::uint64_t c : g_made) {
@@ -2074,19 +2173,19 @@ GUEST_ABI std::int64_t render_view_hook(std::uint64_t, const std::uint64_t* save
         std::memcpy(&caps, r + kCapabilities, sizeof(caps));
         if ((caps & kBlurCapability) && !r[kVelocityFlag]) r[kVelocityFlag] = 1;
     }
-    if (r && (gen || aa_gen)) {
+    if (r && (gen || aa_gen || velocity_gen)) {
         GivenRenderer* g = nullptr;
         for (GivenRenderer& c : g_given) g = c.renderer == r ? &c : g;
         if (!g) {
             g = &g_given[g_given_next++ % 16];
-            *g = GivenRenderer{r, ~0u, ~0u};
+            *g = GivenRenderer{r, ~0u, ~0u, ~0u};
         }
         std::uint64_t caps = 0;
         std::memcpy(&caps, r + kCapabilities, sizeof(caps));
         const std::uint8_t aa = g_aa.load(std::memory_order_relaxed) && !took && (caps & kAaCapability);
+        const std::uint8_t velocity = g_velocity.load(std::memory_order_relaxed) && (caps & kBlurCapability);
         if (gen && g->gen != gen) {
             const std::uint8_t ssao = g_ssao.load(std::memory_order_relaxed) && (caps & kSsaoCapability);
-            const std::uint8_t velocity = g_velocity.load(std::memory_order_relaxed) && (caps & kBlurCapability);
             const std::uint8_t camera_blur = g_camera_blur.load(std::memory_order_relaxed) && (caps & kBlurCapability);
             static std::atomic<int> logs{0};
             if (logs.fetch_add(1) < 24) {
@@ -2098,19 +2197,193 @@ GUEST_ABI std::int64_t render_view_hook(std::uint64_t, const std::uint64_t* save
             r[kAaFlag] = aa;
             r[kVelocityFlag] = velocity;
             r[kCameraBlur] = camera_blur;
-        } else if (g->aa_gen != aa_gen) {
-            // An upscaler started or stopped, no setting changed since this
-            // renderer's last flags (or none ever did - the rest the game's):
-            // its AA flag alone.
-            r[kAaFlag] = aa;
+        } else {
+            // An upscaler started or stopped, or the velocity map is read again
+            // or no longer, no other setting changed since this renderer's last
+            // flags (or none ever did - the rest the game's): that flag alone.
+            if (aa_gen && g->aa_gen != aa_gen) r[kAaFlag] = aa;
+            if (velocity_gen && g->velocity_gen != velocity_gen) r[kVelocityFlag] = velocity;
         }
         g->gen = gen;
         g->aa_gen = aa_gen;
+        g->velocity_gen = velocity_gen;
     }
     return 0;  // and the view renders as it would
 }
 
+// ---- The small depths, and maps nobody reads --------------------------------------
+//
+// sub_125b220(the renderer's +0x24f8, context, pass, 0, the scene's depth)
+// records two draws, the scene's depth at half its size and that at half
+// again. The scene renderer calls it twice: at pass 0xc for screen space
+// reflections, when they are on, and at pass 0x1b, before the velocity map's
+// draws, for everything after (0x26ab09c). The second is left out of a view in
+// which nobody reads the pair any more (engine/unread_maps.h).
+constexpr std::uint64_t kSmallDepthsDraw = 0x125b220;
+// push rbp; mov rbp, rsp; push r15..r12; push rbx; sub rsp, 0x28
+const std::uint8_t kSmallDepthsPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
+                                             0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x28};
+constexpr std::uint32_t kSmallDepthsPass = 0x1b;
+constexpr std::size_t kSmallDepths = 0x24f8, kHalfDepth = 0x2520, kQuarterDepth = 0x2578;  // the object, its two textures
+constexpr std::size_t kVelocityMaps[2] = {0xcf8, 0xd50};                                   // the map's texture and the spread one's
+constexpr std::size_t kOldFocusFlag = 0x2970, kOldBlurFlag = 0x2971;                       // the game's own, before YEBIS's
+constexpr std::size_t kWaterView = 0x120, kViewAsked = 0x2a1c, kWaterFlag = 0x2976;        // the waves' pass (0x26aa21b)
+constexpr std::size_t kTextureView = 0x48;  // a texture object's shader resource view
+
+// One effect type takes the half-size depth after that (10001,
+// "WanderingVision" by its shaders' names; five of the common effects have a
+// part of it: 20002, 20050-20052, 20102): it draws its particles into a
+// half-size target of its own over that depth (sub_130f8e0). Where one lives
+// the pair is drawn: counted as they are made and destroyed. (Six of
+// Cainhurst's effects, its falling snow, hold the number as one of a run of
+// states' and make none.)
+constexpr std::uint64_t kHalfEffectMake = 0x12fb560, kHalfEffectEnd = 0x13099c0;
+constexpr std::uint64_t kHalfEffectTable = 0x56eb3e0;  // the lea the second's prologue ends with
+// push rbp; mov rbp, rsp; push r15..r12; push rbx; push rax
+const std::uint8_t kHalfEffectMakePrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50};
+// push rbp; mov rbp, rsp; push rbx; push rax; mov rbx, rdi; lea rax, [rip+0x43e1a10]
+const std::uint8_t kHalfEffectEndPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x89,
+                                               0xfb, 0x48, 0x8d, 0x05, 0x10, 0x1a, 0x3e, 0x04};
+std::atomic<int> g_half_effects{0};
+
+GUEST_ABI std::int64_t half_effect_made_hook(std::uint64_t, const std::uint64_t*) {
+    g_half_effects.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 4)
+        host_log("graphics: an effect that draws over the half-size depth is made: the small depths are drawn while it lives");
+    return 0;
+}
+GUEST_ABI std::int64_t half_effect_ended_hook(std::uint64_t, const std::uint64_t*) {
+    g_half_effects.fetch_sub(1, std::memory_order_relaxed);
+    return 0;
+}
+
+struct UnreadCounts {
+    std::atomic<std::uint64_t> views{0}, map{0}, depths{0};  // the views recorded, and those that leave either out
+    std::atomic<std::uint64_t> draws{0}, reads{0};           // compare: the draws looked at, and those that read one all the same
+};
+UnreadCounts g_unread;
+
+// BBHOST_UNREAD_MAPS=compare: the images that would have been left out, each
+// with the resource it is (the game gives a freed one's memory to another) and
+// the flips it has been unread since and was last noted at. The command
+// processor draws a frame some flips after it is recorded, so a draw counts
+// once its image has been unread that long.
+constexpr std::uint64_t kUnreadLagFlips = 8;
+struct UnreadImage {
+    std::uint64_t memory = 0, bytes = 0, gen = 0, since = 0, last = 0;
+};
+std::mutex g_unread_mu;
+std::vector<UnreadImage> g_unread_images;  // under g_unread_mu
+
+void unread_note(const std::uint8_t* r, std::size_t texture, bool unread) {
+    std::uint64_t t = 0, view = 0;
+    std::memcpy(&t, r + texture, 8);
+    if (t) std::memcpy(&view, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(t + kTextureView)), 8);
+    GxResourceInfo info;
+    if (!view || !gx_view_resource(view, &info) || !info.memory) return;
+    const std::uint64_t now = hle_video_flip_count();
+    std::lock_guard<std::mutex> lk(g_unread_mu);
+    std::erase_if(g_unread_images, [&](const UnreadImage& u) {
+        return u.last + 600 < now || (u.memory == info.memory && (!unread || u.gen != info.gen));
+    });
+    if (!unread) return;
+    for (UnreadImage& u : g_unread_images) {
+        if (u.memory == info.memory) {
+            u.last = now;
+            return;
+        }
+    }
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1) < 8)
+        host_log("graphics: unread maps: the image at 0x%llx (the renderer's +0x%zx, %u bytes) would be left out from here",
+                 static_cast<unsigned long long>(info.memory), texture, info.bytes);
+    g_unread_images.push_back(UnreadImage{info.memory, std::max<std::uint64_t>(info.bytes, 1), info.gen, now, now});
+}
+
+GUEST_ABI std::int64_t small_depths_hook(std::uint64_t, const std::uint64_t* saved) {
+    if (static_cast<std::uint32_t>(saved[3]) != kSmallDepthsPass) return 0;
+    const int mode = unread_maps_mode();
+    const auto* r = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(saved[5] - kSmallDepths));
+    std::uint64_t caps = 0, water = 0;
+    std::memcpy(&caps, r + kCapabilities, sizeof(caps));
+    std::memcpy(&water, r + kWaterView, sizeof(water));
+    unread_maps::Readers who;
+    who.velocity = r[kVelocityFlag] && (mode == unread_maps::kLeftOut || g_map_read.load(std::memory_order_relaxed));
+    who.reflections = r[kSsrFlag] != 0;
+    who.old_blurs = r[kOldFocusFlag] || r[kOldBlurFlag];
+    who.water = water && !live_resolution_water_wave_full() && reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(water))[kViewAsked] &&
+                r[kWaterFlag];
+    who.effects = g_half_effects.load(std::memory_order_relaxed) > 0;
+    const bool map = (caps & kBlurCapability) && !who.velocity, depths = !unread_maps::small_depths_read(who);
+    g_unread.views.fetch_add(1, std::memory_order_relaxed);
+    if (map) g_unread.map.fetch_add(1, std::memory_order_relaxed);
+    if (depths) g_unread.depths.fetch_add(1, std::memory_order_relaxed);
+    if (mode == unread_maps::kCompare) {
+        for (const std::size_t t : kVelocityMaps) unread_note(r, t, map);
+        unread_note(r, kHalfDepth, depths);
+        unread_note(r, kQuarterDepth, depths);
+        return 0;
+    }
+    return depths ? 1 : 0;
+}
+
 }  // namespace
+
+bool unread_maps_comparing() {
+    static const bool on = unread_maps_mode() == unread_maps::kCompare;
+    return on;
+}
+
+void unread_maps_draw(const char* pipeline, const std::uint64_t* colors, int ncolors, std::uint64_t depth, const std::uint64_t* sampled,
+                      std::size_t nsampled) {
+    g_unread.draws.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_unread_mu);
+    if (g_unread_images.empty()) return;
+    const std::uint64_t now = hle_video_flip_count();
+    const auto unread = [&](std::uint64_t at) -> const UnreadImage* {
+        for (const UnreadImage& u : g_unread_images) {
+            if (at < u.memory || at >= u.memory + u.bytes) continue;
+            GxResourceInfo info;
+            return gx_resource_at(at, 1, &info) && info.gen == u.gen ? &u : nullptr;
+        }
+        return nullptr;
+    };
+    // What draws into one of them - a colour target, or a depth target with no
+    // colour written beside it, as the pass that makes the small depths - is
+    // left out with it.
+    bool any_color = false;
+    for (int i = 0; i < ncolors; ++i) {
+        if (!colors[i]) continue;
+        any_color = true;
+        if (unread(colors[i])) return;
+    }
+    const UnreadImage* at_depth = depth ? unread(depth) : nullptr;
+    if (at_depth && !any_color) return;
+    const UnreadImage* read = at_depth;
+    for (std::size_t i = 0; i < nsampled && !read; ++i) read = unread(sampled[i]);
+    if (!read || read->since + kUnreadLagFlips > now) return;
+    if (g_unread.reads.fetch_add(1, std::memory_order_relaxed) < 16)
+        host_log("graphics: unread maps: %s reads the image at 0x%llx as %s at flip %llu, unread since flip %llu", pipeline,
+                 static_cast<unsigned long long>(read->memory), read == at_depth ? "its depth" : "a texture",
+                 static_cast<unsigned long long>(now), static_cast<unsigned long long>(read->since));
+}
+
+std::string unread_maps_report() {
+    const std::uint64_t views = g_unread.views.load(std::memory_order_relaxed);
+    if (!views) return {};
+    char buf[320];
+    const bool compare = unread_maps_comparing();
+    int n = std::snprintf(buf, sizeof(buf), "unread maps (BBHOST_UNREAD_MAPS=%s): %llu views, the velocity map %s %llu of them and the small depths %s %llu",
+                          compare ? "compare" : "1", static_cast<unsigned long long>(views), compare ? "unread in" : "left out of",
+                          static_cast<unsigned long long>(g_unread.map.load(std::memory_order_relaxed)), compare ? "in" : "of",
+                          static_cast<unsigned long long>(g_unread.depths.load(std::memory_order_relaxed)));
+    if (compare && n > 0 && static_cast<std::size_t>(n) < sizeof(buf))
+        std::snprintf(buf + n, sizeof(buf) - n, "; of %llu draws, reading one of them there %llu",
+                      static_cast<unsigned long long>(g_unread.draws.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(g_unread.reads.load(std::memory_order_relaxed)));
+    return buf;
+}
 
 void graphics_scene_context_made(std::uint64_t ctx) {
     std::lock_guard<std::mutex> lk(g_made_mu);
@@ -2119,6 +2392,8 @@ void graphics_scene_context_made(std::uint64_t ctx) {
 }
 
 namespace {
+
+std::atomic<bool> g_game_runs{false};  // engine_game_runs: the game's threads are there from here on
 
 // A jump at a function's entry to a prologue stub (core/thunk.h) that calls
 // `host` with its argument registers, then runs the `n` bytes it displaced.
@@ -2153,6 +2428,20 @@ bool install_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t
                  static_cast<unsigned long long>(at - image->mem.slide + kPreferredGuestSlide), n);
         return false;
     }
+    // A function hooked before, or one of bbhost's own by now: this hook's stub goes on to where its jump led.
+    std::lock_guard<std::mutex> gates(g_gates_mu);
+    std::uint8_t* const first = leads_by(p);
+    std::uint8_t onward[entry_jump::kBytes];
+    if (first) {
+        if (g_game_runs.load(std::memory_order_relaxed) && !entry_jump::in_one_line(reinterpret_cast<std::uint64_t>(first))) return false;
+        entry_jump::jump(onward, entry_jump::dest_of(first));
+        exec = onward;
+        m = sizeof(onward);
+    } else if (!exec && (prologue[0] == 0xe9 || prologue[0] == 0xeb)) {
+        host_log("hook: 0x%llx begins with a jump, which leads elsewhere from the hook's stub; not hooked",
+                 static_cast<unsigned long long>(at - image->mem.slide + kPreferredGuestSlide));
+        return false;
+    }
     if (!exec) {
         exec = prologue;
         m = n;
@@ -2176,15 +2465,90 @@ bool install_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t
     if (!placed || !guest_protect_rwx(&image->mem, lo, hi - lo)) return false;
     auto* stub = static_cast<std::uint8_t*>(page);
     thunk_emit_prologue_stub(stub, id, thunk_wrap(host), at + n, exec, m, keep_rax, site);
-    legacy_cpu_release(at, n, "a hook");
     const std::uint64_t dest = reinterpret_cast<std::uint64_t>(stub);
-    p[0] = 0xff;
-    p[1] = 0x25;  // jmp [rip+0]
-    std::memset(p + 2, 0, 4);
-    std::memcpy(p + 6, &dest, 8);
-    std::memset(p + 14, 0xcc, n - 14);
+    if (first) {
+        entry_jump::lead_to(first, dest);
+        guest_protect_rx(&image->mem, lo, hi - lo);
+        return true;
+    }
+    if (g_game_runs.load(std::memory_order_relaxed)) {
+        // The game's threads may be in it: by its first byte alone, where that can be (engine/entry_jump.h).
+        const std::uint64_t to = entry_jump::gate_of(p, at);
+        std::uint8_t* const gate = to ? gate_memory(to, entry_jump::kBytes) : nullptr;
+        host_log("hook: 0x%llx hooked while the game runs%s", static_cast<unsigned long long>(at - image->mem.slide + kPreferredGuestSlide),
+                 gate ? ", by its first byte" : " (the whole jump)");
+        if (gate) {
+            entry_jump::jump(gate, dest);
+            entry_jump::write_first_byte(p);
+            guest_protect_rx(&image->mem, lo, hi - lo);
+            return true;
+        }
+    }
+    legacy_cpu_release(at, n, "a hook");
+    entry_jump::write_whole(p, n, dest);
     guest_protect_rx(&image->mem, lo, hi - lo);
     return true;
+}
+
+// The small depths left out where nobody reads them: with the count of the
+// effects that do, or not at all.
+void small_depths_install(ElfImage* image) {
+    const auto at = [&](std::uint64_t bn) { return image->mem.slide + (bn - kPreferredGuestSlide); };
+    std::uint8_t end[19];  // the second prologue with its lea as a movabs of the slid address
+    std::memcpy(end, kHalfEffectEndPrologue, 9);
+    end[9] = 0x48;
+    end[10] = 0xb8;
+    const std::uint64_t table = at(kHalfEffectTable);
+    std::memcpy(end + 11, &table, 8);
+    const bool counted = install_prologue_hook(image, at(kHalfEffectMake), kHalfEffectMakePrologue, sizeof(kHalfEffectMakePrologue),
+                                               reinterpret_cast<void*>(&half_effect_made_hook)) &&
+                         install_prologue_hook(image, at(kHalfEffectEnd), kHalfEffectEndPrologue, sizeof(kHalfEffectEndPrologue),
+                                               reinterpret_cast<void*>(&half_effect_ended_hook), 0, end, sizeof(end));
+    if (counted && install_prologue_hook(image, at(kSmallDepthsDraw), kSmallDepthsPrologue, sizeof(kSmallDepthsPrologue),
+                                         reinterpret_cast<void*>(&small_depths_hook)))
+        return;
+    host_log("graphics: refused, 0x%llx is not %s prologue (or no room for its hook); the small depths are drawn in every view",
+             static_cast<unsigned long long>(counted ? kSmallDepthsDraw : kHalfEffectMake), counted ? "the small depths'" : "the half-size effect's");
+}
+
+// ---- The sun shadow's blur, its count among its constants ---------------------------
+//
+// sub_12af4b0(filter, context, params) softens the sun's shadow over the
+// screen: it fills the blur's constants, then draws the blur params +0x18
+// times - the area's Blur Count - from one image into the other and back. The
+// constants' first vector is {A, B, 0, 0}; the renderer draws the passes by
+// tiles (BBHOST_POST_TILES, host/post_tiles.h), one another way than two, and
+// has to know how many there are before the first, so the count goes in the
+// vector's last word, which the shader does not read. At 0x12af602
+//
+//   vxorps    xmm0, xmm0, xmm0
+//   vmovaps   xmm1, [rbp-0x180]                 {A, B, 0, 0}
+//   vinsertps xmm0, xmm1, xmm0, 0x30            the last word: 0
+//
+// becomes the last two with the count in the zero's place (r14: params).
+constexpr std::uint64_t kBlurCount = 0x12af602;
+constexpr std::uint8_t kBlurCountBytes[18] = {0xc5, 0xf8, 0x57, 0xc0, 0xc5, 0xf8, 0x28, 0x8d, 0x80,
+                                              0xfe, 0xff, 0xff, 0xc4, 0xe3, 0x71, 0x21, 0xc0, 0x30};
+constexpr std::uint8_t kBlurCountGiven[18] = {0xc5, 0xf8, 0x28, 0x8d, 0x80, 0xfe, 0xff, 0xff,         // vmovaps xmm1, [rbp-0x180]
+                                              0xc4, 0xc3, 0x71, 0x21, 0x46, 0x18, 0x30,               // vinsertps xmm0, xmm1, [r14+0x18], 0x30
+                                              0x0f, 0x1f, 0x00};                                      // nop
+void blur_count_install(ElfImage* image) {
+    const std::uint64_t at = image->mem.slide + (kBlurCount - kPreferredGuestSlide);
+    std::uint8_t have[sizeof(kBlurCountBytes)];
+    legacy_cpu_original(at, sizeof(have), have);
+    if (std::memcmp(have, kBlurCountBytes, sizeof(have)) != 0 || legacy_cpu_meets(at, sizeof(have)) != 0) {
+        host_log("graphics: refused, 0x%llx is not where the sun shadow's blur fills its constants; it is drawn whole",
+                 static_cast<unsigned long long>(kBlurCount));
+        return;
+    }
+    const std::uint64_t page = at & ~0xfffull;
+    if (!guest_protect_rwx(&image->mem, page, 0x1000)) {
+        host_log("graphics: cannot unprotect the sun shadow's blur; it is drawn whole");
+        return;
+    }
+    std::memcpy(guest_ptr(image->mem, at), kBlurCountGiven, sizeof(kBlurCountGiven));
+    guest_protect_rx(&image->mem, page, 0x1000);
+    host_log("graphics: the sun shadow's blur says its count (0x%llx), for its tiles (BBHOST_POST_TILES)", static_cast<unsigned long long>(kBlurCount));
 }
 
 void live_install(ElfImage* image) {
@@ -2219,6 +2583,12 @@ void live_install(ElfImage* image) {
                  "and AA stay on",
                  static_cast<unsigned long long>(kRenderView));
     }
+    if (!install_prologue_hook(image, at(kStageRendMake), kStageRendMakePrologue, sizeof(kStageRendMakePrologue),
+                               reinterpret_cast<void*>(&stage_rend_made_hook))) {
+        host_log("graphics: refused, 0x%llx is not the stage settings' constructor (or no room for its hook); a stage whose "
+                 "settings lie where the last one's lay keeps the game's own model detail",
+                 static_cast<unsigned long long>(kStageRendMake));
+    }
     if (!install_prologue_hook(image, at(kYebisRecord), kYebisRecordPrologue, sizeof(kYebisRecordPrologue),
                                reinterpret_cast<void*>(&yebis_record_hook))) {
         host_log("graphics: refused, 0x%llx is not the YEBIS record's prologue (or no room for its hook); "
@@ -2239,6 +2609,8 @@ void live_install(ElfImage* image) {
                  "AO strength stays as the area has it",
                  static_cast<unsigned long long>(kSsaoDraw));
     }
+    if (unread_maps_mode() != unread_maps::kDrawn) small_depths_install(image);
+    if (post_tiles::mode_of(std::getenv("BBHOST_POST_TILES")) != post_tiles::kWhole) blur_count_install(image);
     if (!install_jump_hook(image, at(kFogUploadJump), at(kTableUpload), reinterpret_cast<void*>(&fog_upload_hook))) {
         host_log("graphics: refused, 0x%llx is not the fog table's jump to its upload (or no room for a stub); "
                  "fog stays as the area has it",
@@ -2458,6 +2830,8 @@ void resolution_patch(ElfImage* image, bool live) {
 }
 
 }  // namespace
+
+void engine_game_runs() { g_game_runs.store(true, std::memory_order_relaxed); }
 
 bool engine_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t* prologue, std::size_t n, void* host,
                           std::uint64_t id) {

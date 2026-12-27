@@ -39,8 +39,9 @@ struct PresentSource {
 // whole image, and draws `src` (null: nothing, the clear is the frame) into
 // `shown`. The rendering stays open for the overlay and the menu; end it with
 // present_pass_end. False, with nothing recorded, when the pass cannot sample
-// the source (the caller blits instead). Call after the presenter's fence: the
-// last frame's view of the source and its descriptor are reused here.
+// the source (the caller blits instead). Call after the slot's fence
+// (host/present_slots.h): its last view of the source and its descriptor are
+// reused here.
 bool present_pass_begin(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExtent2D extent, VkRect2D shown,
                         const PresentSource* src, const float clear[4]);
 // Ends the rendering and moves `dst` to PRESENT_SRC_KHR.

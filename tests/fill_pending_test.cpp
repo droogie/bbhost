@@ -7,6 +7,13 @@
 // its base, one longer than the fill, a fill made over no resource and an
 // HTILE word's fill do not. Then five mutants of the rule, each of which a
 // case here must catch.
+//
+// Then a copy from a texture with such a fill still owed (owed_copy_decide):
+// zeros into a texture's whole memory clear it as the source was and copy
+// nothing; a colour that is not zeros, a destination that is not a texture's
+// whole memory, a target or a twin there, a GPU write over it still to land or
+// a read of it in place still to run each keep the copy; and five mutants of
+// that decision, each caught.
 #include "host/fill_pending.h"
 
 #include <cmath>
@@ -112,6 +119,74 @@ bool mutant_no_colour(const gpu::PendingFillFor& f, std::uint64_t base, std::siz
     return gpu::pending_fill_takes(g, base, bytes, gen, seq);
 }
 
+// The copy's decision (gpu::owed_copy_decide) against the cases: which clears its destination, which copies.
+using CopyRule = int (*)(const gpu::OwedCopyAt&);
+gpu::OwedCopyAt owed(float r = 0.0f, float a = 0.0f) {
+    gpu::OwedCopyAt c;
+    c.rgba[0] = r;
+    c.rgba[3] = a;
+    c.whole_texture = true;  // the loading screen's pair: 640x360 textures cleared to 0, 0, 0, 0
+    return c;
+}
+int wrong_copies(CopyRule rule, bool say) {
+    struct CopyCase {
+        const char* what;
+        gpu::OwedCopyAt c;
+        int want;
+    };
+    const auto with = [](gpu::OwedCopyAt c, int field) {
+        (field == 0 ? c.whole_texture : field == 1 ? c.target : field == 2 ? c.twin : field == 3 ? c.gpu_write : c.gpu_read) = field != 0;
+        return c;
+    };
+    const CopyCase cases[] = {
+        {"zeros into a texture's whole memory: cleared", owed(), gpu::kOwedClear},
+        {"negative zeros are zeros", owed(-0.0f, -0.0f), gpu::kOwedClear},
+        {"the title's grey: copied", owed(0.5f, 1.0f), gpu::kOwedNotZero},
+        {"zero colour, alpha 1: copied", owed(0.0f, 1.0f), gpu::kOwedNotZero},
+        {"not a texture's whole memory: copied", with(owed(), 0), gpu::kOwedNotTexture},
+        {"a target at the destination: copied", with(owed(), 1), gpu::kOwedTarget},
+        {"a twin over the destination: copied", with(owed(), 2), gpu::kOwedTwin},
+        {"a GPU write over the destination still to land: copied", with(owed(), 3), gpu::kOwedGpuWrite},
+        {"a read of the destination in place still to run: copied", with(owed(), 4), gpu::kOwedGpuRead},
+        {"a target and a GPU write: copied", with(with(owed(), 1), 3), gpu::kOwedTarget},
+    };
+    int wrong = 0;
+    for (const CopyCase& k : cases) {
+        const int got = rule(k.c);
+        if (got == k.want) continue;
+        ++wrong;
+        if (say) std::fprintf(stderr, "fill_pending_test: copy decision wrong for %s (%s, expected %s)\n", k.what, gpu::owed_copy_why_name(got),
+                              gpu::owed_copy_why_name(k.want));
+    }
+    return wrong;
+}
+// Mutants: the decision with one refusal left out.
+int copy_no_zero(const gpu::OwedCopyAt& c) {
+    gpu::OwedCopyAt d = c;
+    for (float& v : d.rgba) v = 0.0f;
+    return gpu::owed_copy_decide(d);
+}
+int copy_no_target(const gpu::OwedCopyAt& c) {
+    gpu::OwedCopyAt d = c;
+    d.target = false;
+    return gpu::owed_copy_decide(d);
+}
+int copy_no_twin(const gpu::OwedCopyAt& c) {
+    gpu::OwedCopyAt d = c;
+    d.twin = false;
+    return gpu::owed_copy_decide(d);
+}
+int copy_no_write(const gpu::OwedCopyAt& c) {
+    gpu::OwedCopyAt d = c;
+    d.gpu_write = false;
+    return gpu::owed_copy_decide(d);
+}
+int copy_no_read(const gpu::OwedCopyAt& c) {
+    gpu::OwedCopyAt d = c;
+    d.gpu_read = false;
+    return gpu::owed_copy_decide(d);
+}
+
 }  // namespace
 
 int main() {
@@ -129,6 +204,22 @@ int main() {
     for (const Mutant& m : mutants) {
         const int caught = wrong_answers(m.rule, false);
         std::printf("fill_pending_test: mutant '%s': %d cases wrong%s\n", m.name, caught, caught ? " (caught)" : " - NOT CAUGHT");
+        CHECK(caught > 0);
+    }
+    const int copy_wrong = wrong_copies(&gpu::owed_copy_decide, true);
+    CHECK(copy_wrong == 0);
+    std::printf("fill_pending_test: the copy's decision, %d cases wrong\n", copy_wrong);
+    struct CopyMutant {
+        const char* name;
+        CopyRule rule;
+    } copy_mutants[] = {{"no zeros check", &copy_no_zero},
+                        {"no target check", &copy_no_target},
+                        {"no twin check", &copy_no_twin},
+                        {"no GPU write check", &copy_no_write},
+                        {"no in-place read check", &copy_no_read}};
+    for (const CopyMutant& m : copy_mutants) {
+        const int caught = wrong_copies(m.rule, false);
+        std::printf("fill_pending_test: copy mutant '%s': %d cases wrong%s\n", m.name, caught, caught ? " (caught)" : " - NOT CAUGHT");
         CHECK(caught > 0);
     }
     if (g_failures) {

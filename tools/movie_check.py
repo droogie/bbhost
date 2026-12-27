@@ -43,7 +43,11 @@ MEDIA = re.compile(r"\bmedia: movie-frames=(\d+) .*?texture-uploads=(\d+)(?: tex
 OPENED = re.compile(r"avplayer: (\d+)x(\d+) pitch \d+, ([\d.]+) fps")
 FIRST_FRAME = "avplayer: video frame "
 SEQ_ASKED = re.compile(r"test: frame sequence of \d+ asked for at flip \d+(, from the next movie's opening,)? into ")
-READ_EARLY = re.compile(r"read by the GPU after it (\d+) \(\d+ of them made ahead\), but (\d+) of them by the CPU before it")
+READ_EARLY = re.compile(r"read by the GPU after it (\d+) \(\d+ of them made ahead\), but (\d+) of them by the CPU before it"
+                        r"|with a GPU write still to land on their bytes (\d+) \([^)]*\): .*?; read by the CPU before a write and uploaded again (\d+)")
+# The uploads that waited for a GPU write over their own bytes, in play (v0.2.42's exit report): none may.
+WAITED_IN_PLAY = re.compile(r"with a GPU write still to land on their bytes \d+ \([^)]*\): waited for at a loading screen \d+ \([^)]*\), in play (\d+) "
+                            r"\(([\d.]+) ms, the longest ([\d.]+)\)")
 SEQ_DONE = re.compile(r"test: frame sequence (done|stopped, a dump failed) at flip (\d+) \((\d+) frames\)")
 
 
@@ -197,9 +201,16 @@ def main(argv=None):
     # The planes read too early, from the exit report.
     verdict_early = None
     if early := READ_EARLY.search(text):
-        report.update({"planes_with_a_copy_to_land": int(early.group(1)), "planes_read_before_it": int(early.group(2))})
-        verdict_early = int(early.group(2)) == 0
-        say("uploads whose memory a copy had still to reach: %s, read before it by the CPU %s" % (early.group(1), early.group(2)))
+        pending, read = (early.group(1), early.group(2)) if early.group(1) is not None else (early.group(3), early.group(4))
+        report.update({"planes_with_a_copy_to_land": int(pending), "planes_read_before_it": int(read)})
+        verdict_early = int(read) == 0
+        say("uploads whose memory a copy had still to reach: %s, read before it by the CPU %s" % (pending, read))
+    verdict_wait = None
+    if waited := WAITED_IN_PLAY.search(text):
+        report.update({"uploads_waited_in_play": int(waited.group(1)), "wait_in_play_ms": float(waited.group(2)),
+                       "wait_in_play_longest_ms": float(waited.group(3))})
+        verdict_wait = int(waited.group(1)) == 0
+        say("uploads that waited for a GPU write over their bytes in play: %s (%s ms, the longest %s)" % waited.groups())
     # The first frames: the dumped flips, none green.
     seqs = sorted((out / "frames").glob("seq-*.ppm"))
     shots = []
@@ -216,14 +227,16 @@ def main(argv=None):
         say("%d flips dumped from the opening: %d green (more than a quarter of the frame), the first %s; mean luma %s" %
             (len(shots), len(greens), greens[0]["file"] if greens else "none",
              " ".join("%.0f" % s["luma"] for s in shots[:16])))
-    report["held"] = {"every_frame_uploaded": verdict_upload, "first_frames_not_green": verdict_green, "no_plane_read_early": verdict_early}
+    report["held"] = {"every_frame_uploaded": verdict_upload, "first_frames_not_green": verdict_green, "no_plane_read_early": verdict_early,
+                      "no_wait_in_play": verdict_wait}
     (out / "report.json").write_text(json.dumps(report, indent=1) + "\n")
     if verdict_upload is None or verdict_green is None:
         say("NOT SAID: %s" % ("no movie" if first_at is None else "no count" if verdict_upload is None else "no frames"))
         return 2
-    ok = verdict_upload and verdict_green and verdict_early is not False
-    say("%s: every frame uploaded %s, first frames not green %s, no plane read early %s" %
-        ("HELD" if ok else "FAILED", verdict_upload, verdict_green, "not said" if verdict_early is None else verdict_early))
+    ok = verdict_upload and verdict_green and verdict_early is not False and verdict_wait is not False
+    say("%s: every frame uploaded %s, first frames not green %s, no plane read early %s, no wait in play %s" %
+        ("HELD" if ok else "FAILED", verdict_upload, verdict_green, "not said" if verdict_early is None else verdict_early,
+         "not said" if verdict_wait is None else verdict_wait))
     return 0 if ok else 1
 
 

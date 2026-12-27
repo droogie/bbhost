@@ -194,6 +194,28 @@ void dmem_release_locked(std::uint64_t phys, std::uint64_t len) {
     g_dmem_allocs.swap(keep);
 }
 
+#if !defined(_WIN32)
+// A memory file of `size` bytes, named `name` in /proc/self/maps; -1 when it cannot be made. Sealed against shrinking:
+// /dev/udmabuf, the GPU's way in where the driver refuses a file's pages as a host pointer (host/gpu.cpp, dmabuf_span),
+// takes no other. It never changes size once made.
+int make_memory_file(const char* name, std::uint64_t size) {
+    const int fd = static_cast<int>(syscall(SYS_memfd_create, name, 1 | 2 /* MFD_CLOEXEC | MFD_ALLOW_SEALING */));
+    if (fd < 0) {
+        host_log("memfd_create %s failed errno=%d", name, errno);
+        return -1;
+    }
+    if (ftruncate(fd, static_cast<off_t>(size)) != 0) {
+        host_log("ftruncate %s 0x%llx failed errno=%d", name, static_cast<unsigned long long>(size), errno);
+        close(fd);
+        return -1;
+    }
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+        host_log("%s: sealing the memfd failed errno=%d", name, errno);
+    }
+    return fd;
+}
+#endif
+
 bool ensure_dmem_backing() {
 #if defined(_WIN32)
     if (g_dmem_map) {
@@ -213,25 +235,8 @@ bool ensure_dmem_backing() {
     if (g_dmem_fd >= 0) {
         return true;
     }
-    const long fd = syscall(SYS_memfd_create, "bb-dmem", 1 | 2 /* MFD_CLOEXEC | MFD_ALLOW_SEALING */);
-    if (fd < 0) {
-        host_log("memfd_create dmem failed errno=%d", errno);
-        return false;
-    }
-    if (ftruncate(static_cast<int>(fd), static_cast<off_t>(g_dmem_size)) != 0) {
-        host_log("ftruncate dmem 0x%llx failed errno=%d",
-                 static_cast<unsigned long long>(g_dmem_size), errno);
-        close(static_cast<int>(fd));
-        return false;
-    }
-    // /dev/udmabuf, the GPU's way in where the driver refuses the pages as a
-    // host pointer (host/gpu.cpp, dmabuf_span), takes only a memfd sealed
-    // against shrinking. It never changes size once made.
-    if (fcntl(static_cast<int>(fd), F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
-        host_log("dmem: sealing the memfd failed errno=%d", errno);
-    }
-    g_dmem_fd = static_cast<int>(fd);
-    return true;
+    g_dmem_fd = make_memory_file("bb-dmem", g_dmem_size);
+    return g_dmem_fd >= 0;
 #endif
 }
 
@@ -691,16 +696,56 @@ std::uint64_t hle_kernel_dmem_high() {
 }
 std::uint64_t hle_kernel_maps_generation() { return g_maps_gen.load(); }
 
+#if !defined(_WIN32)
+namespace {
+// The files behind the mappings hle_kernel_map_host made with one, which are never unmapped (under g_dmem_mu).
+struct HostFile {
+    std::uint64_t va = 0, len = 0;
+    int fd = -1;
+};
+std::vector<HostFile> g_host_files;
+
+// `len` bytes of `fd` at `hint` for the CPU, its pages there from the start (the GPU's import pins every one of them
+// anyway, and the thread that writes the memory then faults on none). False when the range is taken.
+bool map_host_file(std::uint64_t hint, std::uint64_t len, int fd, int prot) {
+    void* const at = reinterpret_cast<void*>(static_cast<std::uintptr_t>(hint));
+    void* const p = linux_vm_mmap(at, static_cast<std::size_t>(len), host_prot(prot), MAP_SHARED, fd, 0, LinuxVmFix::NoReplace);
+    if (p == MAP_FAILED) return false;
+    if (p != at) {
+        munmap(p, static_cast<std::size_t>(len));  // old kernels ignore NOREPLACE
+        return false;
+    }
+    madvise(p, static_cast<std::size_t>(len), 23 /* MADV_POPULATE_WRITE, Linux 5.14; without it they come as they are written */);
+    return true;
+}
+}  // namespace
+#endif
+
 // Host-owned read/write memory the GPU page table reaches: 64 KiB aligned,
 // below 1 TiB (the 40-bit GPU VA space), clear of the dmem ranges. Hints go
 // down from 960 GiB a GiB at a time and never replace a mapping. Recorded as
-// an anonymous mapping, so the page tables import it on their next rebuild.
-std::uint64_t hle_kernel_map_host(std::uint64_t len) {
+// an anonymous mapping, so the page tables import it on their next rebuild -
+// from a memory file of its own with `by_file` (hle_kernel_host_file), for a
+// driver that takes a file's pages as a dma-buf (host/gpu.cpp, import_anon).
+std::uint64_t hle_kernel_map_host(std::uint64_t len, bool by_file) {
     const std::uint64_t page = 0x10000;
     len = (len + page - 1) & ~(page - 1);
+#if defined(_WIN32)
+    if (by_file) return 0;
+#else
+    const int fd = by_file && len ? make_memory_file("bb-host", len) : -1;
+    if (by_file && fd < 0) return 0;
+#endif
     for (std::uint64_t hint = 0xF000000000ull; len && hint >= 0xC000000000ull; hint -= 0x40000000ull) {
         const int prot = kProtCpuRead | kProtCpuWrite;
-        if (!host_map_anon(reinterpret_cast<void*>(static_cast<std::uintptr_t>(hint)), len, prot, Fix::NoReplace)) continue;
+#if !defined(_WIN32)
+        if (by_file) {
+            if (!map_host_file(hint, len, fd, prot)) continue;
+        } else
+#endif
+        if (!host_map_anon(reinterpret_cast<void*>(static_cast<std::uintptr_t>(hint)), len, prot, Fix::NoReplace)) {
+            continue;
+        }
         MappedRegion r{};
         r.start = static_cast<std::uintptr_t>(hint);
         r.len = len;
@@ -711,12 +756,33 @@ std::uint64_t hle_kernel_map_host(std::uint64_t len) {
             std::lock_guard<std::mutex> lock(g_dmem_mu);
             maps_cut_locked(r.start, r.start + r.len);
             g_maps.push_back(r);
+#if !defined(_WIN32)
+            if (by_file) g_host_files.push_back({hint, len, fd});
+#endif
             g_maps_gen.fetch_add(1);
         }
-        host_log("kernel: host mapping 0x%llx len 0x%llx", static_cast<unsigned long long>(hint), static_cast<unsigned long long>(len));
+        host_log("kernel: host mapping 0x%llx len 0x%llx%s", static_cast<unsigned long long>(hint), static_cast<unsigned long long>(len),
+                 by_file ? " (a memory file's)" : "");
         return hint;
     }
+#if !defined(_WIN32)
+    if (fd >= 0) close(fd);
+#endif
     return 0;
+}
+
+int hle_kernel_host_file(std::uint64_t va, std::uint64_t* offset) {
+#if !defined(_WIN32)
+    std::lock_guard<std::mutex> lock(g_dmem_mu);
+    for (const HostFile& f : g_host_files) {
+        if (va < f.va || va >= f.va + f.len) continue;
+        *offset = va - f.va;
+        return f.fd;
+    }
+#endif
+    (void)va;
+    (void)offset;
+    return -1;
 }
 
 // Every mapping of the physical memory behind a direct-memory address, logged

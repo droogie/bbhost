@@ -1,0 +1,117 @@
+#version 460
+// Which tiles of the screen the two passes of the sun shadow's blur have to
+// draw (BBHOST_POST_TILES; host/post_tiles.h says why the others need not be):
+// the second pass each 8x8 tile with two alphas or more within twice the blur's
+// reach, the first those and the tiles around them. It writes each pass's list
+// and adds its vertices to the pass's indirect draw.
+//
+// A workgroup sorts 16x16 tiles, from the least and the greatest alpha of each
+// block of 4x4 texels: its own 32x32 blocks and, on every side, a tile's two
+// (the first pass's tiles follow from their neighbours') and the ones within
+// twice the reach of that tile. Texels past the image's edge are the edge's, as
+// the blur reads them.
+//
+// Compiled offline (tools/build_shaders.sh) into post_tiles.spv.h.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform texture2D shadow;  // the image the first pass reads, by the view its draw binds
+layout(set = 0, binding = 1) uniform sampler texels;    // nearest, clamped to the edge
+layout(set = 0, binding = 2, std430) buffer Tiles {
+    uint words[];  // two draw commands, then each pass's list (host/post_tiles.h)
+};
+layout(push_constant) uniform Sort {
+    uvec2 size;    // the image, in pixels
+    uvec2 tiles;   // and in tiles
+    uvec2 lists;   // where each pass's list starts in `words`
+    uint around;   // the blocks looked at on each side of a tile: 4 at most
+};
+
+const uint kSide = 44u;            // the blocks along a side at most: 32 + 2 * (2 + 4)
+shared uint blocks[kSide * kSide]; // each block's least alpha | its greatest << 8, of 255
+shared uint across[18u * kSide];   // along each row of blocks, a tile's two and those around them joined
+shared uint edges[18];             // the second pass's tiles, a bit a column: the group's own and one more on every side
+shared uint drawn[2][16];          // each pass's tiles among the group's own
+shared uint places[2][16];         // and where each row of them starts in the pass's list
+
+uint join(uint a, uint b) { return min(a & 255u, b & 255u) | (max(a >> 8, b >> 8) << 8); }
+
+void main() {
+    const uint id = gl_LocalInvocationIndex;
+    const uint side = 32u + 2u * (2u + around);
+    const ivec2 first = ivec2(gl_WorkGroupID.xy) * 16;                  // the group's first tile
+    const ivec2 corner = (first * 2 - 2 - int(around)) * 4;             // the first block's first texel
+    const vec2 texel = 1.0 / vec2(size);
+
+    // Four gathers a block, each at the corner its four texels share.
+    for (uint k = id; k < side * side; k += 64u) {
+        const uvec2 b = uvec2(k % side, k / side);
+        const vec2 at = vec2(corner + ivec2(b) * 4 + 1);
+        const vec4 a0 = textureGather(sampler2D(shadow, texels), at * texel, 3);
+        const vec4 a1 = textureGather(sampler2D(shadow, texels), (at + vec2(2.0, 0.0)) * texel, 3);
+        const vec4 a2 = textureGather(sampler2D(shadow, texels), (at + vec2(0.0, 2.0)) * texel, 3);
+        const vec4 a3 = textureGather(sampler2D(shadow, texels), (at + vec2(2.0, 2.0)) * texel, 3);
+        const vec4 low = min(min(a0, a1), min(a2, a3));
+        const vec4 high = max(max(a0, a1), max(a2, a3));
+        const uint least = uint(min(min(low.x, low.y), min(low.z, low.w)) * 255.0 + 0.5);
+        const uint greatest = uint(max(max(high.x, high.y), max(high.z, high.w)) * 255.0 + 0.5);
+        blocks[b.y * kSide + b.x] = least | (greatest << 8);
+    }
+    if (id < 18u) edges[id] = 0u;
+    barrier();
+
+    // A tile's surroundings: 2 + 2 * around blocks along each axis, from its
+    // own column's (row's) first - twice the tile's place in the 18x18.
+    const uint reach = 2u + 2u * around;
+    for (uint k = id; k < 18u * side; k += 64u) {
+        const uint c = k % 18u, y = k / 18u;
+        uint m = blocks[y * kSide + 2u * c];
+        for (uint x = 1u; x < reach; ++x) m = join(m, blocks[y * kSide + 2u * c + x]);
+        across[y * 18u + c] = m;
+    }
+    barrier();
+    for (uint k = id; k < 18u * 18u; k += 64u) {
+        const uint c = k % 18u, r = k / 18u;
+        const ivec2 t = first + ivec2(c, r) - 1;
+        if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, ivec2(tiles)))) continue;
+        uint m = across[2u * r * 18u + c];
+        for (uint y = 1u; y < reach; ++y) m = join(m, across[(2u * r + y) * 18u + c]);
+        if ((m & 255u) != (m >> 8)) atomicOr(edges[r], 1u << c);
+    }
+    barrier();
+
+    // The group's own tiles: the second pass's, and the first's with the ones
+    // around each of them, none past the image's last column or row.
+    if (id < 16u) {
+        const uint left = tiles.x - uint(first.x);
+        const uint own = uint(first.y) + id >= tiles.y ? 0u : left >= 16u ? 0xffffu : (1u << left) - 1u;
+        const uint near = edges[id] | edges[id + 1u] | edges[id + 2u];
+        drawn[0][id] = (near | (near >> 1) | (near >> 2)) & own;
+        drawn[1][id] = (edges[id + 1u] >> 1) & own;
+    }
+    barrier();
+    if (id < 2u) {
+        // Not lists[id]: an index of the push constants that differs between invocations. The Steam Deck's driver takes
+        // the first one's for all of a subgroup, and the second pass's list was written over the first's.
+        const uint list = id == 0u ? lists.x : lists.y;
+        uint n = 0u;
+        for (uint r = 0u; r < 16u; ++r) {
+            places[id][r] = n;
+            n += bitCount(drawn[id][r]);
+        }
+        const uint base = n == 0u ? 0u : atomicAdd(words[id * 4u], n * 6u) / 6u;
+        for (uint r = 0u; r < 16u; ++r) places[id][r] += list + 4u + base;
+        if (gl_WorkGroupID.xy == uvec2(0u)) {
+            words[list] = size.x;
+            words[list + 1u] = size.y;
+        }
+    }
+    barrier();
+    for (uint k = id; k < 256u; k += 64u) {
+        const uint c = k % 16u, r = k / 16u;
+        const uint tile = (uint(first.x) + c) | ((uint(first.y) + r) << 16);
+        for (uint p = 0u; p < 2u; ++p) {
+            const uint row = drawn[p][r];
+            if ((row >> c & 1u) != 0u) words[places[p][r] + bitCount(row & ((1u << c) - 1u))] = tile;
+        }
+    }
+}

@@ -72,7 +72,7 @@ struct CpList {
     u32 order_or = 0, order_clean = 0;  // ... the order's answers it read (Order), and its draws that read none
     u32 order_draws[kOrderKinds] = {};
     u32 inside[kKinds] = {};      // in-order work between two of its draws
-    u32 seg_sizes[kSizes] = {};   // its segments (would-be secondaries) by draws
+    u32 seg_sizes[kSizes] = {};   // its segments by draws
     u32 seg_draws[kSizes] = {};   // ... and their draws
     u32 both_clean = 0;           // draws that needed and read nothing of the order
     u32 stitch = 0;               // draws whose needs are all work a stitcher can do before their segment, and read no answer
@@ -376,7 +376,7 @@ void Fold::line(const Agg& a, const char* what) {
     }
     const u64 lags = a.lag[0] + a.lag[1] + a.lag[2] + a.lag[3];
     host_log("gxvk lists (%s, flips %llu-%llu): %.1f lists a flip with %.1f GX-native draws (%.1f a list), %.1f render passes a list "
-             "(%.1f draws each), %.1f segments a list - would-be secondaries, split at a pass and at in-order work inside - (%.1f draws "
+             "(%.1f draws each), %.1f segments a list - split at a pass and at in-order work inside - (%.1f draws "
              "each); lists by draws: %s; segments by draws: %s",
              what, static_cast<ull>(a.flips_lo), static_cast<ull>(a.flips_hi), per(a.lists, flips), per(a.draws, flips), per(a.draws, a.lists),
              per(a.runs, a.lists), per(a.draws, a.runs), per(a.segments, a.lists), per(a.draws, a.segments), sizes.c_str(), segs.c_str());
@@ -586,7 +586,7 @@ void cp_submission_end() {
 }
 
 void report(bool at_exit) {
-    pool_report(at_exit);  // stage 4b.1a's pool (gxvk_lists_pool.cpp)
+    pool_report(at_exit);  // the pool (gxvk_lists_pool.cpp)
     if (!g_census) return;
     g_fold.report(at_exit);
 }

@@ -27,10 +27,10 @@
 // four dwords for the label's six - and the command processor queues the node
 // with the submission the work before it is recorded into; the reclaim stores
 // the 4 before its walk once that submission has run. No label is recorded,
-// landed by bb-labels or, on Windows, filled into the node's imported memory by
-// the GPU. =2 writes both, the token first and the label right after it (room
-// asked for both at once, so they share a chunk), for the command processor to
-// check the token's submission against the label's; =0 (the default for now)
+// landed by bb-labels or filled into the node's imported memory by the GPU
+// (BBHOST_LABEL_LANDING=0). =2 writes both, the token first and the label right
+// after it (room asked for both at once, so they share a chunk), for the
+// command processor to check the token's submission against the label's; =0
 // writes the game's label through the game's end-of-pipe writer (ours,
 // decomp/gx/labels.cpp, when it is placed), exactly as the game's code does.
 // The mode is the host's to set once the list is placed (settle below): the
@@ -213,9 +213,6 @@ void decomp_gx_block_release_settle(int requested, bool reclaim_ours) {
 }
 
 void decomp_gx_block_release_add() {
-    // The census of who calls the packet writers (BBHOST_CP_WRITERS=1) counts the
-    // game's end-of-pipe writer's callers by return address: the game's four stay.
-    if (const char* e = std::getenv("BBHOST_CP_WRITERS"); e && e[0] == '1') return;
     const DecompFunction fns[] = {
         {"gx_block_pool_release_node_push", "gx", 0x2aaa5a0, kEntryPush, sizeof kEntryPush,
          reinterpret_cast<void*>(&gx_block_pool_release_node_push), DecompKind::Leaf},

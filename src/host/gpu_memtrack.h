@@ -4,8 +4,10 @@
 // vkAllocateMemory in the files that include gpu_internal.h goes through
 // bb_alloc_memory, which keeps its site (file:line) and, when one is set on
 // the allocating thread, its owner - the report's name for what the memory is
-// for ("untile scratch", "image heap blocks"). Allocations made in a helper
+// for ("upload staging", "image heap blocks"). Allocations made in a helper
 // that many callers share (create_dev_buffer) are told apart that way.
+
+#include <vulkan/vulkan.h>
 
 #include <cstdint>
 #include <string>
@@ -43,6 +45,16 @@ void bb_memory_set_heap_classes(std::uint32_t other_device_types);
 // The most our allocations have held in the video memory heap, and in every
 // device-local heap together.
 void bb_memory_peaks(std::uint64_t* local_peak, std::uint64_t* device_peak);
+
+// The memory type of `type_bits` an allocation goes to when the one it asked for has no room: the first the CPU writes
+// (host-visible and coherent) in a heap that is no video memory. UINT32_MAX where there is none (a GPU whose one heap is
+// the machine's memory).
+std::uint32_t written_host_type(const VkPhysicalDeviceMemoryProperties& mp, std::uint32_t type_bits);
+
+// BBHOST_TEST_ALLOC_FAIL=<owner> (a test switch): the allocations of that owner (MemOwner's name, an underscore for a
+// space: particle_quad_indices) in device-local memory fail with VK_ERROR_OUT_OF_DEVICE_MEMORY, as on a full card, so
+// what falls back to host memory can be seen to. Null or empty: none do.
+void bb_memory_test_fail(const char* owner);
 
 // 1: `memory` (a VkDeviceMemory's handle) is host memory - a type outside the device-local heaps, or imported guest
 // memory; 0: device-local; -1: not one of ours (allocated where gpu_internal.h's macros do not reach).

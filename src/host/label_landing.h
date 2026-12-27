@@ -1,5 +1,5 @@
 // The command processor's labels written by the host once their submission
-// has run (BBHOST_LABEL_LANDING=1, the default but on Windows), instead of as
+// has run (BBHOST_LABEL_LANDING=1, the default), instead of as
 // GPU fills into imported guest memory at the end of the submission's command
 // buffer (BBHOST_LABEL_LANDING=0).
 //
@@ -68,12 +68,14 @@ struct Hooks {
     bool (*reused)(std::uint64_t va, std::uint32_t bytes, std::uint64_t epoch, Reused* out) = nullptr;
 };
 
-bool on();                       // BBHOST_LABEL_LANDING (default 1, 0 on Windows)
+bool on();                       // BBHOST_LABEL_LANDING (default 1)
 // BBHOST_LABEL_WAIT: a wait for the GPU's timeline made inside the driver
 // (block, the default but on Windows) or by reading the value and sleeping
 // between reads (poll) - the landing thread's, and a GX catch-up's
 // (host_gpu_catch_up). NVIDIA's Windows driver holds its own lock through the
-// first kind when the value waited for is still to be submitted.
+// first kind when the value waited for is still to be submitted: with poll every
+// other wait for the timeline goes to the driver only once its submission is
+// there (gpu.cpp, timeline_wait).
 bool waits_block();
 void start(const Hooks& hooks);  // the landing thread (bb-labels), once
 // At submit (under the renderer's lock): the writes submission `serial`

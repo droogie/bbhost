@@ -15,6 +15,9 @@ files name it (its footer's hash), with its word count and hash, and bbhost
 takes the words from the player's own files at the start - the bundles, or
 the eboot for the eboot's own programs (YEBIS's, Scaleform's), with --eboot -
 dropping a record whose hash does not match.
+A game hull draw's record that is not on its native hull pipeline (the LS
+pass's form, which bbhost no longer builds) is left out by merge and list, and
+check counts it as a failure.
 A fetch shader's words are made by the engine at run time and are in no file:
 a list carries them as the manifest does (the owner accepted that on
 2026-10-17, so tessellated pipelines are listed too); --no-fetch-words leaves
@@ -58,6 +61,13 @@ COMPUTE_RECORD = 1 << 30
 VS_REF, PS_REF, LS_REF, HS_REF = 256, 512, 1024, 2048
 STORAGE_LEAN = 1 << 12
 TESS_HAS_LS, TESS_HAS_HS, TESS_HAS_FETCH, TESS_LS_PASSES, TESS_GS, TESS_LOOK = 64, 128, 256, 1024, 4096, 8192
+TESS_HULL, TESS_NATIVE = 4, 32  # the game's hull as the control stage, and that on its native hull pipeline
+
+
+def ls_pass_hull(rc):
+    """A game hull draw's record of the LS pass's form (no native flag): bbhost no longer builds it (render.cpp
+    recipe_file::read leaves it unread)."""
+    return not rc.compute and bool(rc.tess_flags & TESS_HULL) and not rc.tess_flags & TESS_NATIVE
 LOOK_CELLS, LOOK_PIXEL_CUT = 6 * 4, 16 * 4  # render.cpp DrawState::snap_cells, host/pixel_cutaway.h PixelCut
 GS_ES_REF, GS_COPY_REF = 1, 2  # a geometry-shader section's own flags
 HAS_VERTEX_INPUT, RELINK = 4, 8
@@ -503,19 +513,25 @@ def main():
         return 0
 
     if args.cmd in ("merge", "list"):
-        merged, origin, run = {}, None, 0
+        merged, origin, run, stale = {}, None, 0, 0
         for f in args.files:
             r, o, recipes = read_file(f)
             origin = origin or o
             run = max(run, r)
             for rc in recipes:
+                if ls_pass_hull(rc):
+                    stale += 1
+                    continue
                 have = merged.get((rc.compute, rc.key))
                 if have is None or rc.last_run > have.last_run:
                     merged[(rc.compute, rc.key)] = rc
         recipes = list(merged.values())
+        stale_why = "a game hull draw's record of the LS pass's form (no longer built)"
         if args.cmd == "merge":
             write_file(args.out, run, origin, recipes)
             describe(args.out, *read_file(args.out))
+            if stale:
+                print("  left out: %d with %s" % (stale, stale_why))
             return 0
         progs = bundle_programs(args.app0)
         if not progs:
@@ -524,6 +540,8 @@ def main():
         for name, code in eboot_programs(args.eboot).items():
             progs.setdefault(name, code)
         out, left, plain, patched = make_list(recipes, progs, bool(args.eboot), not args.no_fetch_words, copy_programs(args.app0))
+        if stale:
+            left[stale_why] += stale
         write_file(args.out, 0, origin, out)
         size = Path(args.out).stat().st_size
         print("%s: %d of %d pipelines (%.1f KiB, no program words: %d programs as the game's files have them, %d as an older bbhost "
@@ -539,6 +557,7 @@ def main():
     for name, code in eboot_programs(args.eboot).items():
         progs.setdefault(name, code)
     ok = bad = patched = 0
+    stale = sum(1 for rc in recipes if ls_pass_hull(rc))
     for rc in recipes:
         if rc.compute:
             refs = [(rc.prog is None, rc.ref, rc.name)]
@@ -560,9 +579,10 @@ def main():
             else:
                 patched += 1
     print("%s: %d pipelines and %d compute pipelines; program references: %d match the game's files, %d differ (patched by an older "
-          "bbhost; a start drops their records), %d not in these files" % (args.file, sum(1 for rc in recipes if not rc.compute),
-                                                                           sum(1 for rc in recipes if rc.compute), ok, patched, bad))
-    return 1 if bad else 0
+          "bbhost; a start drops their records), %d not in these files; game hull draws' records of the LS pass's form, which no start "
+          "builds: %d" % (args.file, sum(1 for rc in recipes if not rc.compute), sum(1 for rc in recipes if rc.compute), ok, patched, bad,
+                          stale))
+    return 1 if bad or stale else 0
 
 
 if __name__ == "__main__":

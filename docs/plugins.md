@@ -13,9 +13,14 @@ be under a GPL-compatible license, with its source.
 
 ## Where plugins live
 
-bbhost loads every plugin in `<exe dir>/plugins` and `<data>/plugins`. A file
-in a later directory replaces one with the same name in an earlier one.
-`BBHOST_PLUGINS=0` loads none.
+bbhost loads every plugin in `<exe dir>/plugins`, in the player's own folder
+(`%APPDATA%/bbhost/plugins`, `~/.config/bbhost/plugins`), where the setup
+window's Get the official plugins puts its copies, and in `<data>/plugins`. A
+file in a later directory replaces one with the same name in an earlier one -
+but an official copy, signed with the release key, only while it is not the
+older of the two: an update of bbhost brings its own plugins, and a copy
+fetched for an earlier version does not take their place (the log says so:
+`plugin: ... is loaded in its place`). `BBHOST_PLUGINS=0` loads none.
 
 Plugins are enabled and disabled by name under `[plugins]` in `bbhost.toml`:
 
@@ -117,8 +122,15 @@ gives the Binary Ninja address.
   integer argument registers and returns nonzero to skip the function.
   `prologue` is the function's first `n` bytes (at least 14, none of them
   rip-relative).
+  Place hooks in `bb_plugin_image` where you can: the game does not run yet
+  then. From a callback it works too (since v0.2.42 also with a game thread
+  inside the function at that moment) where the function begins with a one-byte
+  push: `55`, as nine in ten of the game's larger functions do. Another entry
+  is written over whole, and a thread inside those bytes then may crash.
 - `hook2(...)` (v8): the same with a `BbHookCtx`: integer and float argument
-  registers, both writable, and the value a skipped call returns.
+  registers, both writable, and the value a skipped call returns. With a NULL
+  `prologue` it also takes a function another plugin has hooked, or one bbhost
+  has rewritten: the newest hook runs first and goes on to what was there.
 - `call_guest(addr, regs)` (v8): calls a game function with up to six integer
   arguments, eight float registers and four stack arguments; returns rax and
   xmm0. Call it from the main thread.
@@ -963,9 +975,8 @@ pass, the flip's). `BbDraw::from` says which. A later call with the same `fn`
 and `user` changes nothing; `fn` `NULL` takes the hook with that `user` away,
 and once that returns `fn` is not running anywhere and is not called again.
 The hook is not called while the plugin is off. It returns 2, logged, where
-the game's draws are not offered at all - their state as register words
-(`BBHOST_GX_STATE=0`), or another eboot - rather than being kept and never
-called.
+the game's draws are not offered at all - another eboot, or the draw trace
+off - rather than being kept and never called.
 
 `fn` runs on the thread that records the draw - GX's worker threads, several
 at once, and the main thread - before bbhost takes the draw, so it must be
@@ -1021,6 +1032,12 @@ The host zeroes it before each call and applies it to that draw alone:
   carried or one `draw_state_make(kind, desc, size)` made from a description
   of the plugin's own. Making one may take a lock: make them once, never per
   draw. An id stays valid for the run, after the plugin is unloaded too.
+  What plugins make of a kind - `draw_state_make`'s descriptions and the
+  styles' copies of a draw's - stops at 12,288 of the 16,384 descriptions a
+  kind holds: from there `draw_state_make` returns 0, as for a description it
+  refuses, and a style leaves the draw's own state (logged once), so the
+  game's own states always have room. A description animated each frame - a
+  depth bias, say - reaches that in minutes: keep the set of them small.
 - `variant` (1-65535): the plugin's sources named `<shader>#<variant>` take
   the shader's place in this draw - "this shader, edited, for these draws".
   A draw with no such source for its shaders keeps its own and builds nothing;

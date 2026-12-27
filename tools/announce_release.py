@@ -15,6 +15,8 @@ Environment:
     DISCORD_BOT_TOKEN      the bot's token
     DISCORD_CHANNEL_ID     the channel to post in
     DISCORD_ROLE_ID        the role the post pings (the server's release alerts); without it nobody is pinged
+    ONLY_LATEST=1          post nothing unless the release is the repository's latest one: of several published
+                           together (tools/publish_releases.py) only the newest is announced
     DRY_RUN=1              print the message instead of posting it
 """
 import json
@@ -99,6 +101,11 @@ def main() -> int:
     if rel.get("draft") or rel.get("prerelease"):
         print(f"{rel['tag_name']}: a draft or pre-release, not announced")
         return 0
+    if os.environ.get("ONLY_LATEST") == "1":
+        latest = github(f"/repos/{repo}/releases/latest")["tag_name"]
+        if latest != rel["tag_name"]:
+            print(f"{rel['tag_name']}: {latest} is the latest release, this one is not announced")
+            return 0
     role = os.environ.get("DISCORD_ROLE_ID", "").strip()
     if role and not role.isdigit():
         print(f"DISCORD_ROLE_ID {role!r} is not a role id: posting without the ping", file=sys.stderr)

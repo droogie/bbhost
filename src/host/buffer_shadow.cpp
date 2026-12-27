@@ -53,6 +53,7 @@
 #include "host/held_memory.h"
 #include "host/gxvk.h"
 #include "host/list_resolve.h"
+#include "host/page_serials.h"
 #include "host/shadow_place.h"
 #include "host/shadow_copy_order.h"
 #include "host/vertex_plan.h"
@@ -243,6 +244,10 @@ std::uint32_t window_pages() {
     return pages;
 }
 std::uint64_t window_bytes() { return static_cast<std::uint64_t>(window_pages()) * kPageBytes; }
+// What a submission that reads pages just bound waits for: a timeline that
+// counts the binds; without timeline semaphores a binary one a slot.
+VkSemaphore g_bind_tl = VK_NULL_HANDLE;
+std::uint64_t g_bind_value = 0;
 VkSemaphore g_bind_sem[kSlots] = {};
 
 // Without sparse binding a mirror was a whole chunk: 1 GiB of video memory for
@@ -2573,7 +2578,7 @@ bool shadow_copy_bytes_locked(const void* src, std::uint64_t bytes, Located& loc
     return true;
 }
 
-// ---- Vertex and index data copied as recorded (host/vertex_recorded.h, BBHOST_VERTEX_RECORDED) ----
+// ---- Vertex and index data copied as recorded (host/vertex_recorded.h) ----
 namespace {
 using vtx_recorded::kClasses;
 std::atomic<std::uint64_t> g_rec_copies[kClasses][2] = {}, g_rec_bytes[kClasses][2] = {};  // [class][vertex record, index range]
@@ -2614,22 +2619,7 @@ std::uint64_t g_rec_reads_why[vtx_recorded::kInPlaceWhys] = {};
 std::uint64_t g_exact_dropped = 0, g_exact_dropped_serial = 0;
 }  // namespace
 
-vtx_recorded::Mode vertex_recorded_mode() {
-    // Settled once the device is made (the rings it copies into are the device's): off until then.
-    if (!g.ok) return vtx_recorded::Mode::kOff;
-    static const vtx_recorded::Mode m = [] {
-        const char* e = std::getenv("BBHOST_VERTEX_RECORDED");
-        const vtx_recorded::Mode d = vtx_recorded::decide(e);
-        host_log("buffer shadow: vertex and index data GX rewrites (its upload heap, dynamic buffers) %s%s",
-                 d == vtx_recorded::Mode::kOn        ? "copied as their draws record, and copy-backs into dynamic vertex and index buffers "
-                                                       "made by the command processor"
-                 : d == vtx_recorded::Mode::kCompare ? "read as before, each copy as recorded checked against it"
-                                                     : "read as before",
-                 e && *e ? " (BBHOST_VERTEX_RECORDED)" : " (the default on every device)");
-        return d;
-    }();
-    return m;
-}
+bool vertex_recorded_on() { return g.ok; }
 
 namespace {
 // The host's own mapping of the direct memory at guest [va, va + bytes): no watch protects it and no remap of the
@@ -2752,11 +2742,10 @@ std::string recorded_report_locked() {
     using ull = unsigned long long;
     char b[1024];
     std::snprintf(b, sizeof(b),
-                  "vertex data as recorded (BBHOST_VERTEX_RECORDED=%s): copied as their draws recorded: GX's upload heap's vertex records %llu "
+                  "vertex data as recorded: copied as their draws recorded: GX's upload heap's vertex records %llu "
                   "(%.1f MiB), index ranges %llu (%.1f MiB); dynamic buffers' vertex records %llu (%.1f MiB), index ranges %llu (%.1f MiB); of "
                   "them into a ring in host memory (read across the bus) %llu; in-place reads of dynamic buffers noted %llu (%zu pending); "
                   "copies bound again within their recording: vertex records %llu, index ranges %llu (%.1f MiB not copied)",
-                  vertex_recorded_mode() == vtx_recorded::Mode::kOn ? "1" : vertex_recorded_mode() == vtx_recorded::Mode::kCompare ? "compare" : "0",
                   static_cast<ull>(g_rec_copies[0][0].load()), g_rec_bytes[0][0].load() / 1048576.0, static_cast<ull>(g_rec_copies[0][1].load()),
                   g_rec_bytes[0][1].load() / 1048576.0, static_cast<ull>(g_rec_copies[1][0].load()), g_rec_bytes[1][0].load() / 1048576.0,
                   static_cast<ull>(g_rec_copies[1][1].load()), g_rec_bytes[1][1].load() / 1048576.0, static_cast<ull>(g_rec_host.load()),
@@ -2935,94 +2924,10 @@ const bool g_gpu_write_filter = [] {
     return !(e && e[0] == '0');
 }();
 
-// Page number -> the newest recording a GPU write to it went into. Rebuilt
-// with only the writes still to land when it is half full. In front of the
-// table, a filter of the 2 MiB regions its writes lie in: a bit of 4,096 (a
-// hash of the region, 512 bytes that stay in the L1 cache) set as a write is
-// noted and set again from the kept ones at a rebuild, so a clear bit says no
-// write in the table lies there and the table is not probed. Constant buffers
-// lie where GPU writes do not (GX's upload heap) and are asked about at every
-// binding - ~10,400 a frame at the Nightmare of Mensis on a Steam Deck, where
-// the probes were among the command processor's cache misses.
-class PageSerials {
-public:
-    explicit PageSerials(unsigned region_shift) : region_shift_(region_shift) {}
-    void note(std::uint64_t page, std::uint64_t serial) {
-        if ((used_ + 1) * 2 > slots_.size()) rebuild();
-        Slot& s = slots_[find(page + 1)];
-        if (!s.key) {
-            s.key = page + 1;  // 0: an empty slot
-            ++used_;
-        }
-        if (serial > s.serial) s.serial = serial;
-        mark(page);
-    }
-    bool pending(std::uint64_t page) const {
-        if (!used_) return false;
-        if (g_gpu_write_filter && !maybe(page)) return false;
-        const Slot& s = slots_[find(page + 1)];
-        return s.key && s.serial >= g.completed_submits;
-    }
-    // The latest recording a GPU write over the page was made in (0: none).
-    std::uint64_t latest(std::uint64_t page) const {
-        if (!used_) return 0;
-        const Slot& s = slots_[find(page + 1)];
-        return s.key ? s.serial : 0;
-    }
-    // The newest serial a rebuild let go of (landed writes leave the table):
-    // latest() cannot answer for a recording at or before it.
-    std::uint64_t dropped() const { return dropped_; }
-
-private:
-    struct Slot {
-        std::uint64_t key = 0, serial = 0;
-    };
-    unsigned filter_bit(std::uint64_t page) const {
-        return static_cast<unsigned>(((page >> region_shift_) * 0x9e3779b97f4a7c15ull) >> 52);
-    }
-    void mark(std::uint64_t page) {
-        const unsigned b = filter_bit(page);
-        filter_[b >> 6] |= std::uint64_t{1} << (b & 63);
-    }
-    bool maybe(std::uint64_t page) const {
-        const unsigned b = filter_bit(page);
-        return (filter_[b >> 6] >> (b & 63)) & 1;
-    }
-    std::uint64_t filter_[64] = {};
-    unsigned region_shift_;
-    std::vector<Slot> slots_;
-    std::size_t used_ = 0;
-    std::uint64_t dropped_ = 0;
-    unsigned bits_ = 10;
-    std::size_t find(std::uint64_t key) const {
-        const std::size_t mask = slots_.size() - 1;
-        std::size_t i = static_cast<std::size_t>((key * 0x9e3779b97f4a7c15ull) >> (64 - bits_));
-        while (slots_[i].key && slots_[i].key != key) i = (i + 1) & mask;
-        return i;
-    }
-    void rebuild() {
-        std::vector<Slot> old;
-        old.swap(slots_);
-        std::size_t keep = 0;
-        for (const Slot& s : old) keep += s.key && s.serial >= g.completed_submits;
-        while ((keep + 1) * 4 > (std::size_t{1} << bits_)) ++bits_;
-        slots_.assign(std::size_t{1} << bits_, Slot{});
-        used_ = 0;
-        std::fill(std::begin(filter_), std::end(filter_), std::uint64_t{0});
-        for (const Slot& s : old) {
-            if (!s.key) continue;
-            if (s.serial < g.completed_submits) {
-                dropped_ = std::max(dropped_, s.serial);
-                continue;
-            }
-            slots_[find(s.key)] = s;
-            ++used_;
-            mark(s.key - 1);
-        }
-    }
-};
-// (The region filter by 2 MiB: 64 KiB pages 5 bits under it, 4 KiB pages 9.)
-PageSerials g_gpu_write_pages{21 - kPageShift}, g_gpu_write_small{21 - kSmallShift};
+// (host/page_serials.h: read by a draw pool's threads too, beside this file's one writer under the lock. The region
+// filter by 2 MiB: 64 KiB pages 5 bits under it, 4 KiB pages 9.)
+using page_serials::PageSerials;
+PageSerials g_gpu_write_pages{21 - kPageShift, g_gpu_write_filter}, g_gpu_write_small{21 - kSmallShift, g_gpu_write_filter};
 }  // namespace
 
 // Without the lock, coarse (host/held_memory.h): by 2 MiB region, the newest recording a GPU write went into - what a
@@ -3046,7 +2951,8 @@ void exact_writes_retire_locked() {
     g_exact_writes.resize(keep);
 }
 
-bool gpu_writes_exact_pending_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t* lo, std::uint64_t* hi) {
+bool gpu_writes_exact_pending_locked(std::uint64_t va, std::uint64_t bytes, std::uint64_t* lo, std::uint64_t* hi, std::uint64_t* serial) {
+    if (serial) *serial = 0;
     if (!bytes) return false;
     // (a write is in the pages' tables as well: with none over the range's pages, none over the range)
     if (!gpu_writes_pending_locked(va, bytes)) return false;
@@ -3054,17 +2960,26 @@ bool gpu_writes_exact_pending_locked(std::uint64_t va, std::uint64_t bytes, std:
     if (g_exact_dropped_serial && g_exact_dropped_serial >= g.completed_submits) {
         if (lo) *lo = va;
         if (hi) *hi = va + bytes;
+        if (serial) {
+            const std::uint64_t need = gpu_writes_need_locked(va, bytes);  // (the pages' newest write, + 1)
+            *serial = std::max(g_exact_dropped_serial, need ? need - 1 : 0);
+        }
         return true;
     }
     exact_writes_retire_locked();
+    bool found = false;
     for (const ExactWrite& w : g_exact_writes) {
         if (w.lo < va + bytes && va < w.hi && w.serial >= g.completed_submits) {
-            if (lo) *lo = w.lo;
-            if (hi) *hi = w.hi;
-            return true;
+            if (!found) {
+                if (lo) *lo = w.lo;
+                if (hi) *hi = w.hi;
+            }
+            found = true;
+            if (!serial) break;
+            *serial = std::max(*serial, w.serial);  // (the newest: the caller waits for all of them)
         }
     }
-    return false;
+    return found;
 }
 
 void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes) {
@@ -3073,7 +2988,7 @@ void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes) {
     const std::uint64_t serial = g.flushes;  // the recording under way
     // (only a write the pages' tables hold: gpu_writes_exact_pending_locked asks them first)
     const bool tabled = bytes <= kSmallWrite || ((va + bytes - 1) >> kPageShift) - (va >> kPageShift) <= (1u << 16);
-    if (tabled && vertex_recorded_mode() != vtx_recorded::Mode::kOff) {  // (=compare asks them too: what the switch would)
+    if (tabled) {
         if (g_exact_writes.size() >= 1024) exact_writes_retire_locked();
         if (g_exact_writes.size() < 65536) {
             g_exact_writes.push_back({va, va + bytes, serial});
@@ -3084,21 +2999,22 @@ void gpu_writes_note_locked(std::uint64_t va, std::uint64_t bytes) {
     }
     g_region_serials.note(va, bytes, serial);
     if (bytes <= kSmallWrite) {
-        for (std::uint64_t p = va >> kSmallShift; p <= (va + bytes - 1) >> kSmallShift; ++p) g_gpu_write_small.note(p, serial);
+        for (std::uint64_t p = va >> kSmallShift; p <= (va + bytes - 1) >> kSmallShift; ++p) g_gpu_write_small.note(p, serial, g.completed_submits);
         return;
     }
     const std::uint64_t first = va >> kPageShift, last = (va + bytes - 1) >> kPageShift;
     if (last - first > (1u << 16)) return;  // 4 GiB: not a write anything makes
-    for (std::uint64_t p = first; p <= last; ++p) g_gpu_write_pages.note(p, serial);
+    for (std::uint64_t p = first; p <= last; ++p) g_gpu_write_pages.note(p, serial, g.completed_submits);
 }
 
 bool gpu_writes_pending_locked(std::uint64_t va, std::uint64_t bytes) {
     if (!bytes) return false;
+    const std::uint64_t landed = g.completed_submits;  // (an atomic: a pool's draw asks without the lock)
     for (std::uint64_t p = va >> kPageShift; p <= (va + bytes - 1) >> kPageShift; ++p) {
-        if (g_gpu_write_pages.pending(p)) return true;
+        if (g_gpu_write_pages.pending(p, landed)) return true;
     }
     for (std::uint64_t p = va >> kSmallShift; p <= (va + bytes - 1) >> kSmallShift; ++p) {
-        if (g_gpu_write_small.pending(p)) return true;
+        if (g_gpu_write_small.pending(p, landed)) return true;
     }
     return false;
 }
@@ -3108,9 +3024,10 @@ std::uint64_t gpu_writes_need_coarse(std::uint64_t va, std::uint64_t bytes) { re
 std::uint64_t gpu_writes_need_locked(std::uint64_t va, std::uint64_t bytes) {
     if (!bytes) return 0;
     std::uint64_t need = 0;
+    const std::uint64_t landed = g.completed_submits;
     const auto take = [&](const PageSerials& t, unsigned shift) {
         for (std::uint64_t p = va >> shift; p <= (va + bytes - 1) >> shift; ++p) {
-            if (t.pending(p)) need = std::max(need, t.latest(p) + 1);
+            if (t.pending(p, landed)) need = std::max(need, t.latest(p) + 1);
         }
     };
     take(g_gpu_write_pages, kPageShift);
@@ -3284,7 +3201,7 @@ VkCommandBuffer shadow_end_uploads_locked() {
 constexpr slow_calls::Site kBindLockSite{slow_calls::kQueueLock, "the buffer shadow's binds"};
 constexpr slow_calls::Site kBindSite{slow_calls::kBindSparse, "the buffer shadow's mirrors"};
 
-VkSemaphore shadow_bind_sparse_locked() {
+BindSignal shadow_bind_sparse_locked() {
     VkSparseBufferMemoryBindInfo infos[gcn::kDmemChunks];
     std::uint32_t n = 0;
     for (std::uint32_t c = 0; c < gcn::kDmemChunks; ++c) {
@@ -3295,13 +3212,22 @@ VkSemaphore shadow_bind_sparse_locked() {
         infos[n].pBinds = m.pending.data();
         ++n;
     }
-    if (!n) return VK_NULL_HANDLE;
-    VkSemaphore& sem = g_bind_sem[g.slot];
+    if (!n) return {};
+    const bool counted = g.timeline != VK_NULL_HANDLE;
+    VkSemaphore& sem = counted ? g_bind_tl : g_bind_sem[g.slot];
     if (!sem) {
+        VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (counted) sci.pNext = &st;
         if (vkCreateSemaphore(g.device, &sci, nullptr, &sem) != VK_SUCCESS) sem = VK_NULL_HANDLE;
     }
+    const BindSignal done{sem, sem && counted ? g_bind_value + 1 : 0};
+    VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    ti.signalSemaphoreValueCount = 1;
+    ti.pSignalSemaphoreValues = &done.value;
     VkBindSparseInfo bsi{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+    if (done.value) bsi.pNext = &ti;
     bsi.bufferBindCount = n;
     bsi.pBufferBinds = infos;
     bsi.signalSemaphoreCount = sem ? 1 : 0;
@@ -3315,7 +3241,9 @@ VkSemaphore shadow_bind_sparse_locked() {
     static int logs = 0;
     if (r != VK_SUCCESS && logs++ < 5) host_log("buffer shadow: vkQueueBindSparse failed (%d)", r);
     for (std::uint32_t c = 0; c < gcn::kDmemChunks; ++c) g_mirrors[c].pending.clear();
-    return r == VK_SUCCESS ? sem : VK_NULL_HANDLE;
+    if (r != VK_SUCCESS) return {};
+    if (done.value) g_bind_value = done.value;
+    return done;
 }
 
 std::uint64_t shadow_mirror_cushion() { return g_cushion; }
@@ -3965,10 +3893,10 @@ std::string shadow_report() {
 std::string host_gpu_shadow_report() {
     std::lock_guard<GpuMutex> lock(gpu::g.mu);
     std::string r = gpu::shadow_report();
-    // Vertex data as recorded (host/vertex_recorded.h): its copies, the copy-backs, the old path's records by owner, the
-    // compare and the access watch, a line each.
+    // Vertex data as recorded (host/vertex_recorded.h): its copies, the copy-backs, the old path's records by owner and
+    // the access watch, a line each.
     for (const std::string& l : {gpu::recorded_report_locked(), gpu::copyback_report_locked(), gpu::vertex_owner_report_locked(),
-                                 gpu::recorded_compare_report_locked(), access_watch_report()}) {
+                                 access_watch_report()}) {
         if (!l.empty()) r += "\n" + l;
     }
     // BBHOST_SLOW_DIAG=1: the window's placement lines (render.cpp, gxvk_vk.cpp) and the mirrors' room refusals in it.

@@ -82,6 +82,17 @@ void state_rules() {
     { Input t = in; t.feedback = true; CHECK_EQ(full_write::check(t), full_write::kFeedback); }
     { Input t = in; t.variant_unknown = true; CHECK_EQ(full_write::check(t), full_write::kVariant); }
     { Input t = in; t.bytes_unknown = true; CHECK_EQ(full_write::check(t), full_write::kBytes); }
+    // The state alone (full_write::state), for a caller with a rule of its own for the shaders and the geometry (the sun
+    // shadow's blur by tiles): the same answers up to them, none from them on.
+    CHECK_EQ(full_write::state(in), full_write::kNone);
+    { Input t = in; t.known_vs = false; t.simple = false; t.bytes_unknown = true; t.vertices = 0; CHECK_EQ(full_write::state(t), full_write::kNone); }
+    { Input t = in; t.mask = 0x7; CHECK_EQ(full_write::state(t), full_write::kMask); }
+    { Input t = in; t.blend = true; CHECK_EQ(full_write::state(t), full_write::kBlend); }
+    { Input t = in; t.cull = true; CHECK_EQ(full_write::state(t), full_write::kCull); }
+    { Input t = in; t.vp_w = 1919; CHECK_EQ(full_write::state(t), full_write::kViewport); }
+    { Input t = in; t.sc_h = 1079; CHECK_EQ(full_write::state(t), full_write::kScissor); }
+    { Input t = in; t.area_w = 1919; CHECK_EQ(full_write::state(t), full_write::kArea); }
+    { Input t = in; t.variant_unknown = true; CHECK_EQ(full_write::state(t), full_write::kVariant); }
     {
         Input t = in;  // bytes not known and the geometry short: the geometry is said first
         t.bytes_unknown = true;
@@ -117,6 +128,12 @@ void geometry_cases() {
     CHECK_EQ(full_write::check(in), full_write::kGeometry);
     verts(in, full_write::kPrimTriangleList, {{-1, -1}, {3, -1}, {-1, 3}});  // one large triangle
     CHECK_EQ(full_write::check(in), full_write::kNone);
+    verts(in, full_write::kPrimTriangleStrip, {{-1, -1}, {-1, 3}, {3, -1}});  // the same as a strip of three (YEBIS's)
+    CHECK_EQ(full_write::check(in), full_write::kNone);
+    verts(in, full_write::kPrimTriangleStrip, {{-1, -1}, {-1, 2.9f}, {3, -1}});  // its long side short of the far corner
+    CHECK_EQ(full_write::check(in), full_write::kGeometry);
+    verts(in, full_write::kPrimTriangleStrip, {{-1, -1}, {1, -1}});  // two vertices of a strip
+    CHECK_EQ(full_write::check(in), full_write::kPrimitive);
     verts(in, full_write::kPrimTriangleList, {{-1, -1}, {1, -1}, {-1, 1}});  // half the square
     CHECK_EQ(full_write::check(in), full_write::kGeometry);
     verts(in, full_write::kPrimTriangleList, {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}});  // four vertices of a list
@@ -167,9 +184,52 @@ void texel_mapping() {
         }
         CHECK_EQ(full_write::texel_exact(in, half), 0);
         CHECK_EQ(full_write::texel_exact(in, scaled), 0);
+        CHECK_EQ(full_write::texel_known(in, plain, in.width, in.height), 1);
+        CHECK_EQ(full_write::texel_known(in, half, in.width, in.height), 0);
+        CHECK_EQ(full_write::texel_known(in, plain, 0, in.height), 0);
         in.pos[1][3] = 2.0f;  // w not 1: not linear in the window
         CHECK_EQ(full_write::texel_exact(in, plain), 0);
     }
+    // An image of another size: where it is said to be known, no coordinate a rounding could give finds another texel.
+    int known = 0, unknown = 0;
+    for (std::uint32_t size : {4u, 720u, 800u, 1080u, 1280u, 1440u, 1920u, 2560u}) {
+        for (std::uint32_t texels = 1; texels <= size + size / 2; ++texels) {
+            Input in = base();
+            in.width = in.height = size;
+            in.vp_x = in.vp_y = 0;
+            in.vp_w = in.vp_h = static_cast<float>(size);
+            verts(in, full_write::kPrimTriangleStrip, {{-1, 1}, {1, 1}, {-1, -1}, {1, -1}});
+            const float plain[4][2] = {{0, 1}, {1, 1}, {0, 0}, {1, 0}};
+            if (!full_write::texel_known(in, plain, texels, size)) {
+                ++unknown;
+                continue;
+            }
+            ++known;
+            int moved = 0;
+            for (std::uint32_t x = 0; x < size; ++x) {
+                const double at = (x + 0.5) * texels / size;
+                const int texel = static_cast<int>((static_cast<float>(x) + 0.5f) * (static_cast<float>(texels) / static_cast<float>(size)));
+                for (const double off : {-1.0 / 64, -1.0 / 256, 0.0, 1.0 / 256, 1.0 / 64}) moved += static_cast<int>(std::floor(at + off)) != texel;
+            }
+            CHECK_EQ(moved, 0);
+        }
+    }
+    CHECK_EQ(known > 8 && unknown > known, 1);
+    const auto fits = [&](std::uint32_t W, std::uint32_t H, std::uint32_t w, std::uint32_t h) {
+        Input in = base();
+        in.width = W;
+        in.height = H;
+        in.vp_x = in.vp_y = 0;
+        in.vp_w = static_cast<float>(W);
+        in.vp_h = static_cast<float>(H);
+        verts(in, full_write::kPrimTriangleStrip, {{-1, 1}, {1, 1}, {-1, -1}, {1, -1}});
+        const float plain[4][2] = {{0, 1}, {1, 1}, {0, 0}, {1, 0}};
+        return full_write::texel_known(in, plain, w, h) ? 1 : 0;
+    };
+    CHECK_EQ(fits(1280, 800, 960, 600), 1);
+    CHECK_EQ(fits(1920, 1080, 960, 540), 1);
+    CHECK_EQ(fits(1920, 1080, 1280, 720), 0);
+    CHECK_EQ(fits(1280, 800, 1280, 600), 1);
 }
 
 }  // namespace

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -101,6 +102,10 @@ static bool win_protect(void* p, std::size_t size, DWORD prot) {
 }
 #endif
 
+// How often each page of code (a host address) is open. A page opened for good, for a value on it, is never closed.
+static std::mutex g_open_mu;
+static std::unordered_map<std::uintptr_t, std::uint64_t> g_open;  // under g_open_mu, as the change of protection it goes with
+
 // The pages guest_keep_writable keeps writable (host addresses), and their
 // protection given back after a change that covered one.
 static std::mutex g_kept_mu;
@@ -124,28 +129,52 @@ static void keep_kept_writable(const void* p, std::size_t size) {
 
 void guest_keep_writable(GuestMemory* mem, std::uint64_t va) {
     const auto page = reinterpret_cast<std::uintptr_t>(guest_ptr(*mem, va & ~0xfffull));
+    bool have = false;
     {
         std::lock_guard<std::mutex> lock(g_kept_mu);
-        bool have = false;
         for (const std::uintptr_t k : g_kept) have = have || k == page;
         if (!have) g_kept.push_back(page);
     }
+    std::lock_guard<std::mutex> open(g_open_mu);
+    if (!have) ++g_open[page];  // for good: no other writer's closing closes it, not for a moment
     protect_page_rwx(page);
+}
+
+static void count_open_locked(std::uintptr_t lo, std::uintptr_t hi) {
+    for (std::uintptr_t page = lo & ~std::uintptr_t{0xfff}; page < hi; page += 0x1000) ++g_open[page];
+}
+
+static bool protect_rx(std::uintptr_t lo, std::uintptr_t hi) {
+#if defined(_WIN32)
+    return win_protect(reinterpret_cast<void*>(lo), hi - lo, PAGE_EXECUTE_READ);
+#else
+    return mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_READ | PROT_EXEC) == 0;
+#endif
 }
 
 bool guest_protect_rx(GuestMemory* mem, std::uint64_t va, std::size_t size) {
     void* p = guest_ptr(*mem, va);
-#if defined(_WIN32)
-    if (!win_protect(p, size, PAGE_EXECUTE_READ)) {
-        host_log("PAGE_EXECUTE_READ failed at 0x%llx", static_cast<unsigned long long>(va));
-        return false;
+    const auto lo = reinterpret_cast<std::uintptr_t>(p), hi = lo + size;
+    {
+        std::lock_guard<std::mutex> lock(g_open_mu);
+        std::uintptr_t from = lo;  // [from, page): closed by this call, in one piece
+        bool ok = true;
+        for (std::uintptr_t page = lo & ~std::uintptr_t{0xfff}; page < hi && !g_open.empty(); page += 0x1000) {
+            const auto it = g_open.find(page);
+            if (it == g_open.end()) continue;
+            if (--it->second == 0) {
+                g_open.erase(it);
+                continue;
+            }
+            if (page > from) ok = protect_rx(from, page) && ok;  // (this one is another's still)
+            from = page + 0x1000;
+        }
+        if (from < hi) ok = protect_rx(from, hi) && ok;
+        if (!ok) {
+            host_log("read-only and executable: failed at 0x%llx", static_cast<unsigned long long>(va));
+            return false;
+        }
     }
-#else
-    if (mprotect(p, size, PROT_READ | PROT_EXEC) != 0) {
-        host_log("mprotect RX failed at 0x%llx", static_cast<unsigned long long>(va));
-        return false;
-    }
-#endif
     keep_kept_writable(p, size);
     return true;
 }
@@ -183,6 +212,7 @@ bool guest_protect_rw(GuestMemory* mem, std::uint64_t va, std::size_t size) {
             }
         }
     }
+    std::lock_guard<std::mutex> open(g_open_mu);
     bool ok = true;
     if (ehi <= elo) {
         ok = protect_rw_range(p, size, false);
@@ -190,6 +220,7 @@ bool guest_protect_rw(GuestMemory* mem, std::uint64_t va, std::size_t size) {
         if (elo > lo) ok = protect_rw_range(p, elo - lo, false);
         ok = protect_rw_range(reinterpret_cast<void*>(elo), ehi - elo, true) && ok;
         if (ehi < hi) ok = protect_rw_range(reinterpret_cast<void*>(ehi), hi - ehi, false) && ok;
+        if (ok) count_open_locked(elo, ehi);
     }
     keep_kept_writable(p, size);
     return ok;
@@ -197,9 +228,12 @@ bool guest_protect_rw(GuestMemory* mem, std::uint64_t va, std::size_t size) {
 
 bool guest_protect_rwx(GuestMemory* mem, std::uint64_t va, std::size_t size) {
     void* p = guest_ptr(*mem, va);
+    std::lock_guard<std::mutex> lock(g_open_mu);
 #if defined(_WIN32)
-    return win_protect(p, size, PAGE_EXECUTE_READWRITE);
+    if (!win_protect(p, size, PAGE_EXECUTE_READWRITE)) return false;
 #else
-    return mprotect(p, size, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+    if (mprotect(p, size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return false;
 #endif
+    count_open_locked(reinterpret_cast<std::uintptr_t>(p), reinterpret_cast<std::uintptr_t>(p) + size);
+    return true;
 }

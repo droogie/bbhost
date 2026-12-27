@@ -59,6 +59,7 @@ constexpr std::uint8_t kAdvanceJobPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x
 constexpr std::uint64_t kDisplayJob = 0x2359150;
 constexpr std::uint8_t kDisplayJobPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41,
                                                 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50};
+constexpr std::uint64_t kWrapperVtable = 0x5756a00;
 constexpr std::uint64_t kWrapperMovie = 0x18;
 constexpr std::uint64_t kWrapperMutex = 0x40;
 // Context::Capture (0x484c20): its call of the propagate pass, its call of
@@ -461,34 +462,43 @@ GUEST_ABI std::int64_t display_job_hook(std::uint64_t, std::uint64_t* saved) {
 //
 // So the update takes that lock too. The hook finds the item's movie the way
 // the update itself does first (sub_1edb8a0: the movie handle at +0x20, whose
-// method 0 returns the movie), the movie's wrapper among the Advance jobs
-// seen, and runs the update through a trampoline under the wrapper's mutex.
+// method 0 returns the movie), the movie's wrapper by the same handle, and
+// runs the update through a trampoline under the wrapper's mutex. (Up to
+// v0.2.41 the wrapper was looked up among the Advance jobs seen, so a new
+// HUD's first update ran without the lock, once a loading screen. The movie's
+// Advance is kept out of its way by the waits between the two, as long as
+// those wait for every job - decomp/sync/job_group.cpp -, but its captures on
+// the GX thread are not. The lookup is still the way for a handle that names
+// no wrapper.)
 // Lock order: when the game runs the update itself, on the main thread
 // (sub_2362e30 without the pool), it holds data_5994200, which NextCapture
 // takes before +0x38 as well; Advance never takes data_5994200 (only the
 // wrapper's destructor, NextCapture and the HUD list's add, remove and update
-// do). A thread already holding the lock runs as is; a wait past 100 ms runs
-// as the game does, counted.
+// do). A thread already holding the lock runs as is. The wait is as long as
+// the job it is for, however slow the processor and long the job: the update
+// beside it is the very thing the lock is for. It is bounded all the same -
+// past ten seconds the update runs as the game has it, counted - against a
+// job that never ends. (The main thread's wait for this very job has a bound
+// too, a longer one: job_group.cpp.)
 constexpr std::uint64_t kHudUpdate = 0x1ff7c20;
 constexpr std::uint8_t kHudUpdatePrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
                                                0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x28, 0x07, 0x00, 0x00};
 constexpr std::uint64_t kHudItemMovie = 0x20;  // the item's movie handle
 constexpr std::uint64_t kMovieRelease = 0x41cfb0;
-constexpr std::uint64_t kLockWaitUs = 100000;
+constexpr std::uint64_t kLockWaitUs = 10000000;
+constexpr std::uint64_t kLockLongUs = 100000;  // a wait worth a line in the log
 
 bool g_lock = false;
 std::uint8_t* g_hud_trampoline = nullptr;
 std::atomic<std::uint64_t> g_lock_runs{0}, g_lock_waits{0}, g_lock_wait_us{0}, g_lock_wait_max{0}, g_lock_timeouts{0},
-    g_lock_no_wrapper{0}, g_lock_already{0}, g_lock_runs_turned{0};
+    g_lock_first{0}, g_lock_long{0}, g_lock_no_wrapper{0}, g_lock_already{0}, g_lock_runs_turned{0};
 
 void* guest_code(std::uint64_t a) { return reinterpret_cast<void*>(static_cast<std::uintptr_t>(a)); }
 
 // The item's movie, as its handle's method 0 gives it (a Ptr<Movie>, returned
 // through rdi), with the reference that call took let go again: the handle
 // keeps its own.
-std::uint64_t hud_movie(std::uint64_t item) {
-    if (item < 0x10000) return 0;
-    const std::uint64_t handle = rd(item + kHudItemMovie);
+std::uint64_t handle_movie(std::uint64_t handle) {
     if (handle < 0x10000) return 0;
     const std::uint64_t get = rd(rd(handle));
     if (!text(get)) return 0;
@@ -505,18 +515,27 @@ void note_max(std::atomic<std::uint64_t>& m, std::uint64_t v) {
 }
 
 GUEST_ABI std::int64_t hud_update_hook(std::uint64_t, std::uint64_t* saved) {
-    const std::uint64_t movie = hud_movie(saved[5]);
+    const std::uint64_t handle = saved[5] >= 0x10000 ? rd(saved[5] + kHudItemMovie) : 0;
+    const std::uint64_t movie = handle_movie(handle);
     Wrapper* e = movie ? find_movie(movie) : nullptr;
-    const std::uint64_t w = e ? e->wrapper.load(std::memory_order_acquire) : 0;
-    if (!w || rd(w + kWrapperMovie) != movie) {
+    std::uint64_t w = handle_wrapper(handle, movie, va(kWrapperVtable), readable);
+    if (!w) {
+        w = e ? e->wrapper.load(std::memory_order_acquire) : 0;
+        if (w && rd(w + kWrapperMovie) != movie) w = 0;
+    }
+    if (!w) {
         const std::uint64_t n = g_lock_no_wrapper.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n == 1) {
-            host_log("sf lock: the HUD's update before its movie's Advance job was seen (movie %llx): it runs as the "
-                     "game has it until then",
-                     static_cast<unsigned long long>(movie));
+            host_log("sf lock: the HUD's update with its movie's wrapper not known (movie %llx, its handle %llx names none "
+                     "and no job of the movie's was seen): it runs as the game has it until one is",
+                     static_cast<unsigned long long>(movie), static_cast<unsigned long long>(handle));
         }
         return 0;
     }
+    // Whether a job of this movie's was seen before. Its address alone does
+    // not say: an entry outlives its movie, and a new one may lie there.
+    const bool seen = e && e->wrapper.load(std::memory_order_acquire) == w;
+    if (!seen) g_lock_first.fetch_add(1, std::memory_order_relaxed);
     GuestCallRegs r{};
     r.fn = g_hud_trampoline;
     for (int k = 0; k < 6; ++k) r.ints[k] = saved[5 - k];  // rdi rsi rdx rcx r8 r9
@@ -526,13 +545,23 @@ GUEST_ABI std::int64_t hud_update_hook(std::uint64_t, std::uint64_t* saved) {
     void** const lock = reinterpret_cast<void**>(static_cast<std::uintptr_t>(w + kWrapperMutex));
     const LockRun how = run_locked(lock, kLockWaitUs, &us, [&] {
         hle_call_guest_regs(&r);
-        // The setting HUD layout moves the HUD's clips here, under the lock.
-        if (gsync::mutex_owner(lock) == gsync::current_thread()) hud_layout_updated(saved[5]);
+        // The setting HUD layout moves the HUD's clips here, under the lock -
+        // from the second update on: it reads their own places the first time,
+        // and the movie's first Advance may still be to come.
+        if (seen && gsync::mutex_owner(lock) == gsync::current_thread()) hud_layout_updated(saved[5]);
     });
     if (us) {
         g_lock_waits.fetch_add(1, std::memory_order_relaxed);
         g_lock_wait_us.fetch_add(us, std::memory_order_relaxed);
         note_max(g_lock_wait_max, us);
+    }
+    if (us >= kLockLongUs && how == LockRun::kLocked) {
+        const std::uint64_t n = g_lock_long.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (log_this(n)) {
+            host_log("sf lock: the HUD's update waited %llu ms for its movie's lock (wrapper %llx%s; %llu such waits so far)",
+                     static_cast<unsigned long long>(us / 1000), static_cast<unsigned long long>(w),
+                     seen ? "" : ", the movie's first frame", static_cast<unsigned long long>(n));
+        }
     }
     if (how == LockRun::kLocked) {
         if (g_wrap_turned.load(std::memory_order_relaxed)) g_lock_runs_turned.fetch_add(1, std::memory_order_relaxed);
@@ -849,13 +878,15 @@ void sf_text_layout_install(ElfImage* image) {
 void sf_text_layout_report() {
     if (g_lock) {
         const std::uint64_t runs = g_lock_runs.load(), waits = g_lock_waits.load(), us = g_lock_wait_us.load();
-        host_log("sf lock: the HUD's update ran %llu time(s) under its movie's lock; it waited for the lock %llu time(s), "
-                 "%llu us in all (%.1f us a run, the longest %llu us), %llu wait(s) past %llu ms ran without it; %llu run(s) "
-                 "before its movie's Advance job was seen, %llu with the lock held already",
-                 static_cast<unsigned long long>(runs), static_cast<unsigned long long>(waits),
-                 static_cast<unsigned long long>(us), runs ? static_cast<double>(us) / static_cast<double>(runs) : 0.0,
+        host_log("sf lock: the HUD's update ran %llu time(s) under its movie's lock, %llu of them before a job of the "
+                 "movie's was seen; it waited for the lock %llu time(s), %llu us in all (%.1f us a run, the longest %llu us), "
+                 "%llu wait(s) past %llu s ran without it; %llu run(s) without it for want of the movie's wrapper, %llu with "
+                 "the lock held already",
+                 static_cast<unsigned long long>(runs), static_cast<unsigned long long>(g_lock_first.load()),
+                 static_cast<unsigned long long>(waits), static_cast<unsigned long long>(us),
+                 runs ? static_cast<double>(us) / static_cast<double>(runs) : 0.0,
                  static_cast<unsigned long long>(g_lock_wait_max.load()), static_cast<unsigned long long>(g_lock_timeouts.load()),
-                 static_cast<unsigned long long>(kLockWaitUs / 1000), static_cast<unsigned long long>(g_lock_no_wrapper.load()),
+                 static_cast<unsigned long long>(kLockWaitUs / 1000000), static_cast<unsigned long long>(g_lock_no_wrapper.load()),
                  static_cast<unsigned long long>(g_lock_already.load()));
         host_log("sf lock: the movie table (%d entries%s): at most %d movies alive in it at once; entries taken again from "
                  "a gone wrapper %llu, movies left out %llu; the HUD's update ran %llu time(s) under the lock after the "

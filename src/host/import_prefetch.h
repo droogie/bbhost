@@ -24,12 +24,17 @@ enum class Ask {
 // BBHOST_IMPORT_PREFETCH_MESHES (on unless 0). `recorded_on`: vertex and index
 // data GX rewrites is copied as its draws record (host/vertex_recorded.h).
 // `homes_on`: GX's constant buffers are bound from homes of their own
-// (host/gxvk_homes.h).
+// (host/gxvk_homes.h). `copies_on`: GX's immutable buffers are bound by handle
+// from copies of their own, filled through staging (host/gxvk.h).
 inline Ask ask(std::uint8_t usage, std::uint8_t bind, bool shadow_on, int twins_level, bool meshes_on, bool recorded_on = false,
-               bool homes_on = false) {
+               bool homes_on = false, bool copies_on = false) {
     if (usage == kUsageStaging) return Ask::kNone;
     const bool uav = (bind & kBindUnordered) != 0, dynamic = usage == kUsageDynamic;
     const bool mesh = (bind & (kBindVertex | kBindIndex)) != 0;
+    // A mesh GX never writes again, read from its copy: nothing reads its memory in place. (An integrated GPU with room,
+    // whose shadow is off: its windows were imported ahead all the same, 3 GiB of them over five places on a Steam Deck
+    // set so, for nothing.)
+    if (copies_on && mesh && !uav && usage == kUsageImmutable) return Ask::kNone;
     // What the GPU reads in place: an unordered-access buffer (what compute
     // writes, particles), a dynamic one (rings the game rewrites, bound from
     // host memory), a vertex or index buffer without the buffer shadow.

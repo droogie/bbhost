@@ -1,4 +1,4 @@
-// Occlusion queries and predication, the way the PS4's depth blocks do them.
+// Occlusion queries, the way the console's depth blocks do them.
 //
 // The hardware has no begin and end: each depth block (DB, eight on a base
 // PS4) counts the samples that pass, and an EVENT_WRITE of ZPASS_DONE /
@@ -53,14 +53,8 @@
 //   PERFECT_ZPASS_COUNTS); without it a nonzero result counts as plainly
 //   visible (NVIDIA's unprecise results are 0/1, and one sample read as
 //   "culled" was the best explanation of a black world on KyoPS4x, #219).
-// - SET_PREDICATION (PM4 0x20) with a ZPASS operation: when every dump into
-//   the block has retired, the CPU reads the block and the draws up to the
-//   predicate's clear are skipped before any of their work (host_gpu_draw)
-//   or drawn; when a dump is still in flight, the items so far are resolved
-//   at once (the pass ends) and the shader also writes the predicate, which
-//   the draws read through VK_EXT_conditional_rendering. Without the
-//   extension, or for an unknown block, they are drawn: a wrong "occluded"
-//   makes geometry vanish.
+// - SET_PREDICATION (PM4 0x20): the game sets no predicate; one that comes is
+//   logged once and its draws are drawn.
 //
 // - Counted by fragments, where the driver leaves occlusion queries undone.
 //   AMD's own driver completes none while the desktop is composited - the
@@ -83,8 +77,7 @@
 // token draws, and counting a draw the game left uncounted only makes a
 // result more visible. PIXEL_PIPE_STAT_RESET is ignored, as by KyoPS4x.
 //
-// BBHOST_OCCLUSION=0: the old fake. BBHOST_PREDICATION=0: SET_PREDICATION
-// ignored (every predicated draw drawn). Counts in the 300-flip report and at
+// BBHOST_OCCLUSION=0: the old fake. Counts in the 300-flip report and at
 // exit ("occlusion:").
 
 #include "host/gpu_internal.h"
@@ -105,12 +98,12 @@ namespace {
 
 constexpr std::uint32_t kQueries = 4096;  // a recording's queries (one slot's pool)
 constexpr std::uint32_t kItems = 16384;   // a recording's items
-constexpr std::uint32_t kPreds = 1024;    // GPU predicates, a ring of two words each
 using query_block::kPipes;
 constexpr std::uint64_t kBlockExtent = query_block::kDumpBytes;  // the words one dump writes
 constexpr std::uint32_t kHeld = 8192;     // a recording's dumps held for the host
 
-// An item of the stream the shader walks (shaders/occlusion.comp).
+// An item of the stream the shader walks (shaders/occlusion.comp). The shader
+// still knows a predicate item and its counters, which nothing pushes now.
 enum : std::uint32_t { kItemQuery = 0, kItemUnmeasured = 1, kItemDump = 2, kItemPredicate = 3, kItemDumpHeld = 4 };
 struct Item {
     std::uint32_t x, y, z, w;
@@ -131,10 +124,6 @@ static_assert(sizeof(Push) == 48, "the shader's push-constant block");
 
 const bool g_wanted = [] {
     const char* e = std::getenv("BBHOST_OCCLUSION");
-    return !(e && e[0] == '0');
-}();
-const bool g_pred_wanted = [] {
-    const char* e = std::getenv("BBHOST_PREDICATION");
     return !(e && e[0] == '0');
 }();
 // Queries after a block's begin dump: Bloodborne's windows are one draw.
@@ -175,10 +164,6 @@ int g_landed = kGpuWrites;  // the same: g_landed_wanted where the host lands th
 bool g_precise = false;
 bool g_fragments = false;  // the proxies are counted by fragments (a pipeline-statistics query)
 VkShaderModule g_count_module = VK_NULL_HANDLE;  // shaders/occlusion_count.frag
-bool g_cond = false;  // VK_EXT_conditional_rendering enabled
-VkPhysicalDeviceConditionalRenderingFeaturesEXT g_cond_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
-PFN_vkCmdBeginConditionalRenderingEXT g_begin_cond = nullptr;
-PFN_vkCmdEndConditionalRenderingEXT g_end_cond = nullptr;
 VkPipelineLayout g_layout = VK_NULL_HANDLE;
 VkPipeline g_pipeline = VK_NULL_HANDLE;
 DevBuffer g_state;  // State, host-visible: the report reads its counters
@@ -187,8 +172,6 @@ DevBuffer g_state;  // State, host-visible: the report reads its counters
 // State: that lies in cached host memory, and a discrete GPU would write it
 // across the bus for each fragment of each proxy.
 DevBuffer g_sink;
-DevBuffer g_preds;  // kPreds x {draw, seen}
-std::uint32_t g_pred_next = 0;
 
 // Per command-buffer slot: its queries, its items and where their results go.
 struct SlotOcc {
@@ -221,22 +204,13 @@ Interval g_iv;
 std::atomic<std::uint64_t> g_issued{0};
 thread_local std::uint64_t t_draw = 0;
 
-// SET_PREDICATION: what the draws up to its clear do.
-enum PredMode : int { kPredNone, kPredSkip, kPredGpu, kPredDraw };
-std::atomic<int> g_pred_mode{kPredNone};
-std::uint32_t g_pred_index = 0;  // kPredGpu: the predicate word pair
-std::uint32_t g_pred_seen = 0;   // CPU-resolved so far under CONTINUE: visible | unknown << 1
-// The submission each block's last dump is recorded into: a block whose
-// dumps have all retired can be read on the CPU.
-std::unordered_map<std::uint64_t, std::uint64_t> g_block_serial;
 
 struct Counts {
-    std::uint64_t dumps = 0, fake = 0, lost = 0, queries = 0, by_fragments = 0, unmeasured = 0, unmeasured_intervals = 0, resolves = 0, mid_resolves = 0;
-    std::uint64_t pred_sets = 0, pred_known = 0, pred_gpu_sets = 0, pred_gpu_draws = 0, pred_drawn = 0;
+    std::uint64_t dumps = 0, fake = 0, lost = 0, queries = 0, by_fragments = 0, unmeasured = 0, unmeasured_intervals = 0, resolves = 0;
     std::uint32_t gpu[kGpuCounters] = {};
 };
 Counts g_counts;
-std::atomic<std::uint64_t> g_pred_skipped{0};
+std::atomic<std::uint64_t> g_pred_sets{0};  // SET_PREDICATIONs that came (the game sets none): drawn
 
 // The host's landings of the counts (label_landing.h), on its thread or a
 // waiting one's.
@@ -320,47 +294,10 @@ bool make_pipeline_locked() {
     return ok;
 }
 
-// The predicate words: host-visible (they start as "draw"), readable by
-// conditional rendering and by the shader through its address.
-bool make_preds_locked() {
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bci.size = 8ull * kPreds;
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (g_cond) bci.usage |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
-    if (vkCreateBuffer(g.device, &bci, nullptr, &g_preds.buffer) != VK_SUCCESS) return false;
-    VkMemoryRequirements req{};
-    vkGetBufferMemoryRequirements(g.device, g_preds.buffer, &req);
-    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
-    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.pNext = &flags;
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex =
-        find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    MemOwner own_mem("occlusion queries");
-    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &g_preds.memory) != VK_SUCCESS) {
-        vkDestroyBuffer(g.device, g_preds.buffer, nullptr);
-        g_preds.buffer = VK_NULL_HANDLE;
-        return false;
-    }
-    vkBindBufferMemory(g.device, g_preds.buffer, g_preds.memory, 0);
-    VkBufferDeviceAddressInfo bai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-    bai.buffer = g_preds.buffer;
-    g_preds.address = vkGetBufferDeviceAddress(g.device, &bai);
-    g_preds.size = bci.size;
-    if (vkMapMemory(g.device, g_preds.memory, 0, VK_WHOLE_SIZE, 0, &g_preds.map) != VK_SUCCESS) return false;
-    auto* w = static_cast<std::uint32_t*>(g_preds.map);
-    for (std::uint32_t k = 0; k < kPreds; ++k) {
-        w[2 * k] = 1;      // draw
-        w[2 * k + 1] = 2;  // unknown
-    }
-    return true;
-}
-
 // The items recorded since the last resolve, walked on the GPU now: the
 // render pass ends, the queries' results are copied out, the shader runs.
-// At a submission's end, and mid-recording for a predicate.
-void resolve_locked(bool mid) {
+// At a submission's end.
+void resolve_locked() {
     SlotOcc& so = g_occ[g.slot];
     if (!so.ready || so.items_done == so.nitems) return;
     transfer_flush_locked();
@@ -390,14 +327,13 @@ void resolve_locked(bool mid) {
         cb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &cb, 0, nullptr, 0, nullptr);
     }
-    const Push push{so.items.address + 16ull * so.items_done, so.results.address, g_state.address, g_preds.address, so.held.address,
+    const Push push{so.items.address + 16ull * so.items_done, so.results.address, g_state.address, 0 /* no predicates */, so.held.address,
                     so.nitems - so.items_done, g_precise ? 0u : 1u};
     rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeline);
     rec().push_constants(g_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     rec().dispatch(1, 1, 1);
     // The counts in memory before anything after them - the host's landing,
-    // the label fills, the game's own reads, conditional rendering's predicate
-    // reads.
+    // the label fills, the game's own reads.
     VkMemoryBarrier ab{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     ab.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     ab.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
@@ -407,15 +343,6 @@ void resolve_locked(bool mid) {
     so.queries_done = so.queries;
     so.frag_done = so.frag_queries;
     ++g_counts.resolves;
-    if (mid) ++g_counts.mid_resolves;
-}
-
-// A block on the CPU: visible (1), occluded (0), or not ready (2).
-std::uint32_t block_on_cpu(std::uint64_t block) {
-    if (!hle_kernel_va_mapped(block, query_block::kBytes)) return 2;
-    std::uint64_t passed = 0;
-    if (!query_block::samples(reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(block)), &passed)) return 2;
-    return passed ? 1 : 0;
 }
 
 }  // namespace
@@ -452,45 +379,18 @@ void occlusion_device_features(VkPhysicalDeviceFeatures& enable, std::vector<con
         g_fragments = wanted && sup.pipelineStatisticsQuery == VK_TRUE;
         if (g_fragments) enable.pipelineStatisticsQuery = VK_TRUE;
     }
-    if (g_pred_wanted) {
-        std::uint32_t n = 0;
-        vkEnumerateDeviceExtensionProperties(g.phys, nullptr, &n, nullptr);
-        std::vector<VkExtensionProperties> props(n);
-        vkEnumerateDeviceExtensionProperties(g.phys, nullptr, &n, props.data());
-        bool has = false;
-        for (const VkExtensionProperties& p : props) has = has || std::strcmp(p.extensionName, VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME) == 0;
-        if (has) {
-            VkPhysicalDeviceConditionalRenderingFeaturesEXT q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
-            VkPhysicalDeviceFeatures2 qf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-            qf.pNext = &q;
-            vkGetPhysicalDeviceFeatures2(g.phys, &qf);
-            if (q.conditionalRendering) {
-                exts.push_back(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
-                g_cond_features.conditionalRendering = VK_TRUE;
-                g_cond_features.pNext = *chain;
-                *chain = &g_cond_features;
-                g_cond = true;
-            }
-        }
-    }
     g_on = true;
 }
 
 void occlusion_device_ready_locked() {
     if (!g_on) return;
     g_on = false;
-    if (g_cond) {
-        g_begin_cond = reinterpret_cast<PFN_vkCmdBeginConditionalRenderingEXT>(vkGetDeviceProcAddr(g.device, "vkCmdBeginConditionalRenderingEXT"));
-        g_end_cond = reinterpret_cast<PFN_vkCmdEndConditionalRenderingEXT>(vkGetDeviceProcAddr(g.device, "vkCmdEndConditionalRenderingEXT"));
-        g_cond = g_begin_cond && g_end_cond;
-    }
     const int landed = labels_landed_by_host() ? g_landed_wanted : static_cast<int>(kGpuWrites);
     const char* failed = nullptr;
     if (!make_pipeline_locked()) failed = "its compute pipeline";
     MemOwner own_mem("occlusion queries");
     if (!failed && !create_dev_buffer(g_state, sizeof(State), true, true)) failed = "its state buffer";
     if (!failed) std::memset(g_state.map, 0, sizeof(State));
-    if (!failed && !make_preds_locked()) failed = "its predicate buffer";
     for (int k = 0; !failed && k < g.slot_count; ++k) {
         SlotOcc& so = g_occ[k];
         VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -520,7 +420,7 @@ void occlusion_device_ready_locked() {
     g_on = true;
     g_landed = landed;
     host_log("occlusion: real sample counts - a query on each of the %u draws after a block's first dump (1 after any other), "
-             "written into guest memory %s%s; %s; %s; SET_PREDICATION %s "
+             "written into guest memory %s%s; %s; %s "
              "(BBHOST_OCCLUSION=0: the old always-visible fake)",
              g_cap,
              landed == kHostWrites     ? "by the host once their submission has run, ahead of its labels (BBHOST_OCCLUSION_LANDED=0: by the GPU)"
@@ -529,10 +429,7 @@ void occlusion_device_ready_locked() {
              g_wait ? " (the copy waits for every query: BBHOST_OCCLUSION_WAIT=1)" : "", g_precise ? "precise" : "not precise (the device has no occlusionQueryPrecise: a nonzero count reads plainly visible)",
              g_fragments ? "a draw that writes nothing (the culling proxies) counted by its fragments, a pipeline-statistics query - this driver leaves "
                            "occlusion queries undone while the desktop is composited (BBHOST_OCCLUSION_FRAGMENTS=0: occlusion queries alone)"
-                         : "every counted draw an occlusion query (BBHOST_OCCLUSION_FRAGMENTS=1: the culling proxies by their fragments)",
-             !g_pred_wanted ? "ignored (BBHOST_PREDICATION=0)"
-             : g_cond       ? "skips on the CPU when the result is known, else conditional rendering"
-                            : "skips on the CPU when the result is known, else draws (no VK_EXT_conditional_rendering)");
+                         : "every counted draw an occlusion query (BBHOST_OCCLUSION_FRAGMENTS=1: the culling proxies by their fragments)");
 }
 
 void occlusion_begin_recording_locked() {
@@ -548,11 +445,7 @@ void occlusion_begin_recording_locked() {
 }
 
 bool occlusion_draw_plain() {
-    if (!g_on) return true;
-    // Drawn whatever a predicate says (none, or one the CPU read as draw): a GPU predicate could skip it.
-    const int m = g_pred_mode.load(std::memory_order_relaxed);
-    if (m != kPredNone && m != kPredDraw) return false;
-    if (!g_iv.open) return true;
+    if (!g_on || !g_iv.open) return true;
     // A draw that would take no query (the interval's queries spent, the pool full) leaves its interval unmeasured
     // (occlusion_draw_locked); left undrawn, it does the same - issued and never measured (the dump's check). One that
     // would take a query adds its count, which a draw left undrawn cannot.
@@ -564,9 +457,7 @@ bool occlusion_draw_plain() {
 // last dump has given out its cap of them (or has no room), so every draw left
 // in it is unmeasured - which the join notes for them all.
 bool occlusion_run_ok() {
-    if (!g_on) return true;
-    if (g_pred_mode.load(std::memory_order_relaxed) == kPredSkip) return false;
-    if (!g_iv.open) return true;
+    if (!g_on || !g_iv.open) return true;
     const SlotOcc& so = g_occ[g.slot];
     return !so.ready || g_iv.queries >= g_iv.cap || so.queries >= kQueries || so.frag_queries >= kQueries || so.nitems + 64 > kItems;
 }
@@ -580,14 +471,8 @@ void occlusion_run_issued(std::uint64_t n) {
     }
 }
 
-bool occlusion_draw_entry() {
-    if (!g_on) return true;
-    if (g_pred_mode.load(std::memory_order_relaxed) == kPredSkip) {
-        g_pred_skipped.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    t_draw = g_issued.fetch_add(1, std::memory_order_relaxed) + 1;
-    return true;
+void occlusion_draw_entry() {
+    if (g_on) t_draw = g_issued.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 bool occlusion_draw_counted() {
@@ -598,20 +483,9 @@ bool occlusion_draw_counted() {
 
 void occlusion_draw_locked(DrawCall& call, VkPipeline count, VkPipeline restore) {
     if (!g_on) return;
-    // Stage 4b.1b's list mode: no predicate and no query - its splice is made
-    // only where a draw takes neither (occlusion_draw_plain), as issued there.
+    // Stage 4b.1b's list mode: no query - its splice is made only where a draw
+    // takes none (occlusion_draw_plain), as issued there.
     if (t_run_draw && t_run_draw->list) return;
-    switch (g_pred_mode.load(std::memory_order_relaxed)) {
-        case kPredGpu:
-            call.cond_buffer = g_preds.buffer;
-            call.cond_offset = 8ull * g_pred_index;
-            if (!run_part()) ++g_counts.pred_gpu_draws;  // a run part's (BBHOST_RUN_COMMIT): not counted
-            break;
-        case kPredDraw:
-            if (!run_part()) ++g_counts.pred_drawn;
-            break;
-        default: break;
-    }
     // A run part's draw (BBHOST_RUN_COMMIT): forked only where no draw takes a
     // query (occlusion_run_ok), and noted unmeasured at the join.
     if (!g_iv.open || run_part()) return;
@@ -649,24 +523,12 @@ void occlusion_draw_locked(DrawCall& call, VkPipeline count, VkPipeline restore)
 
 void occlusion_submit_locked() {
     if (!g_on) return;
-    resolve_locked(false);
+    resolve_locked();
     SlotOcc& so = g_occ[g.slot];
     // Its counts go into the game's blocks once it has run, ahead of its labels (handed over after this).
     if (!so.lands.empty()) label_landing::add_applied(g.flushes, so.lands.data(), so.lands.size(), g_landed == kHostCompares ? &compare_dump : &land_dump);
     so.lands.clear();
     so.ready = false;  // until the slot's next recording resets its queries
-}
-
-void occlusion_record_cond(VkCommandBuffer cmd, const DrawCall& call, bool begin) {
-    if (!g_cond) return;
-    if (begin) {
-        VkConditionalRenderingBeginInfoEXT ci{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT};
-        ci.buffer = call.cond_buffer;
-        ci.offset = call.cond_offset;
-        g_begin_cond(cmd, &ci);
-    } else {
-        g_end_cond(cmd);
-    }
 }
 
 std::string occlusion_report(bool totals) {
@@ -685,20 +547,15 @@ std::string occlusion_report(bool totals) {
     const auto d = [&](std::uint64_t Counts::*m) { return static_cast<unsigned long long>(now.*m - base.*m); };
     const auto dg = [&](int k) { return static_cast<unsigned long long>(now.gpu[k] - base.gpu[k]); };
     const unsigned long long visible = dg(kGpuPairsVisible), occluded = dg(kGpuPairsOccluded);
-    static std::uint64_t last_skipped = 0;
-    const std::uint64_t skipped = g_pred_skipped.load(std::memory_order_relaxed);
     char buf[1400];
     int n = std::snprintf(buf, sizeof(buf),
-                  "occlusion%s: %llu dumps (%llu fake: not imported; %llu lost), %llu queries (%llu counted by fragments), %llu unmeasured draws (%llu intervals read visible), %llu resolves "
-                  "(%llu mid-recording); on the GPU %llu dumps written, %llu of them read visible for a query not available (%llu queries), pairs %llu "
-                  "visible / %llu occluded (%.1f%% occluded); predication: %llu sets (%llu known on the CPU, %llu on the GPU), "
-                  "draws %llu skipped on the CPU, %llu GPU-predicated (%llu drawn, %llu skipped, %llu unknown), %llu drawn",
+                  "occlusion%s: %llu dumps (%llu fake: not imported; %llu lost), %llu queries (%llu counted by fragments), %llu unmeasured draws (%llu intervals read visible), %llu resolves; "
+                  "on the GPU %llu dumps written, %llu of them read visible for a query not available (%llu queries), pairs %llu "
+                  "visible / %llu occluded (%.1f%% occluded); SET_PREDICATIONs %llu (drawn: the game sets none)",
                   totals ? " totals" : "", d(&Counts::dumps), d(&Counts::fake), d(&Counts::lost), d(&Counts::queries), d(&Counts::by_fragments),
-                  d(&Counts::unmeasured), d(&Counts::unmeasured_intervals), d(&Counts::resolves), d(&Counts::mid_resolves), dg(kGpuWritten), dg(kGpuNotReady),
+                  d(&Counts::unmeasured), d(&Counts::unmeasured_intervals), d(&Counts::resolves), dg(kGpuWritten), dg(kGpuNotReady),
                   dg(kGpuUnavailable), visible, occluded, visible + occluded ? 100.0 * static_cast<double>(occluded) / static_cast<double>(visible + occluded) : 0.0,
-                  d(&Counts::pred_sets), d(&Counts::pred_known), d(&Counts::pred_gpu_sets),
-                  static_cast<unsigned long long>(totals ? skipped : skipped - last_skipped), d(&Counts::pred_gpu_draws), dg(kGpuPredDraw),
-                  dg(kGpuPredSkip), dg(kGpuPredUnknown), d(&Counts::pred_drawn));
+                  static_cast<unsigned long long>(g_pred_sets.load(std::memory_order_relaxed)));
     if (totals && n > 0 && n < static_cast<int>(sizeof(buf)) && g_landed != kGpuWrites) {
         const auto v = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
         if (g_landed == kHostWrites) {
@@ -711,10 +568,7 @@ std::string occlusion_report(bool totals) {
                           v(g_cmp_same), v(g_cmp_differ), v(g_cmp_again));
         }
     }
-    if (!totals) {
-        last = now;
-        last_skipped = skipped;
-    }
+    if (!totals) last = now;
     return buf;
 }
 
@@ -776,8 +630,6 @@ bool dump_at(std::uint64_t va, bool begins_block) {
         shadow_written_locked(va, kBlockExtent, true);
         ++g_counts.dumps;
     }
-    if (g_block_serial.size() > 65536) g_block_serial.clear();
-    g_block_serial[va & ~15ull] = g.flushes;
     g_iv.open = true;
     g_iv.unmeasured = false;
     g_iv.cap = (va & 15) == 0 ? g_cap : 1;
@@ -793,68 +645,13 @@ bool host_gpu_zpass_dump(std::uint64_t va) { return dump_at(va, false); }
 
 bool host_gpu_zpass_begin(std::uint64_t block) { return g_landed == kHostWrites && dump_at(block, true); }
 
+// The game sets no predicate (SET_PREDICATION, PM4 0x20); one that comes is counted and logged once, and its draws are
+// drawn - a wrong "occluded" would make geometry vanish.
 void host_gpu_set_predication(std::uint64_t block, unsigned op, bool draw_if_visible, bool cont) {
-    if (!g_on || !g_pred_wanted) return;
-    std::lock_guard<GpuMutex> lock(g.mu);
-    ++g_counts.pred_sets;
-    if (op == 0) {
-        g_pred_mode.store(kPredNone, std::memory_order_relaxed);
-        g_pred_seen = 0;
-        return;
+    if (g_pred_sets.fetch_add(1, std::memory_order_relaxed) == 0) {
+        host_log("occlusion: SET_PREDICATION block 0x%llx operation %u (draw if visible %d, continue %d): not carried, its draws are drawn",
+                 static_cast<unsigned long long>(block), op, draw_if_visible ? 1 : 0, cont ? 1 : 0);
     }
-    if (op != 1) {
-        // Primitive-count predication (streamout): not emulated, drawn.
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            host_log("occlusion: SET_PREDICATION operation %u (not a ZPASS one) - its draws are drawn", op);
-        }
-        g_pred_mode.store(kPredDraw, std::memory_order_relaxed);
-        return;
-    }
-    const int mode = g_pred_mode.load(std::memory_order_relaxed);
-    const auto it = g_block_serial.find(block);
-    const bool pending = it != g_block_serial.end() && it->second >= g.completed_submits;
-    // CONTINUE on a CPU result that already reads "visible": visible it stays.
-    const bool cpu_chain = cont && (mode == kPredSkip || mode == kPredDraw || mode == kPredNone);
-    if (!pending && !(cont && mode == kPredGpu)) {
-        ++g_counts.pred_known;
-        const std::uint32_t r = block_on_cpu(block);
-        const std::uint32_t seen = (cpu_chain ? g_pred_seen : 0) | (r == 2 ? 2u : r);
-        g_pred_seen = seen;
-        const bool draw = (seen & 2) || ((seen & 1) != 0) == draw_if_visible;
-        g_pred_mode.store(draw ? kPredDraw : kPredSkip, std::memory_order_relaxed);
-        return;
-    }
-    // (With the host writing the blocks the GPU has none to read. Bloodborne sets no predicate.)
-    if (!g_cond || g_landed == kHostWrites) {
-        g_pred_mode.store(kPredDraw, std::memory_order_relaxed);
-        return;
-    }
-    if (cpu_chain && ((g_pred_seen & 2) || ((g_pred_seen & 1) && draw_if_visible))) {
-        // Unknown, or already visible for a draw-if-visible, on the CPU:
-        // OR-ing in another block cannot cull. (Otherwise the GPU takes the
-        // new block alone, which can only draw more.)
-        g_pred_mode.store(kPredDraw, std::memory_order_relaxed);
-        return;
-    }
-    const ImportSite site("an occlusion predicate");
-    if (twins_on()) twins_keep_in_guest_locked(block, 16 * kPipes);  // as for a dump
-    const VkDeviceAddress at = guest_device_address(block, 16 * kPipes);
-    begin_recording_locked();
-    SlotOcc& so = g_occ[g.slot];
-    if (!at || !so.ready || so.nitems + 1 > kItems) {
-        g_pred_mode.store(kPredDraw, std::memory_order_relaxed);
-        return;
-    }
-    const bool gpu_cont = cont && mode == kPredGpu;
-    const std::uint32_t index = gpu_cont ? g_pred_index : g_pred_next++ % kPreds;
-    push_item(so, kItemPredicate | kPipes << 8 | (draw_if_visible ? 1u << 16 : 0u) | (gpu_cont ? 1u << 17 : 0u), static_cast<std::uint32_t>(at),
-              static_cast<std::uint32_t>(at >> 32), index);
-    resolve_locked(true);
-    ++g_counts.pred_gpu_sets;
-    g_pred_index = index;
-    g_pred_mode.store(kPredGpu, std::memory_order_relaxed);
 }
 
 std::string host_gpu_occlusion_report() {

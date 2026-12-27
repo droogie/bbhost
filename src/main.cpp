@@ -1,4 +1,5 @@
 #include "engine/frame_pool.h"
+#include "engine/graphics_patch.h"
 #include "engine/key_prompts.h"
 #include "engine/texture_mods.h"
 #include "decomp/decomp.h"
@@ -1537,6 +1538,7 @@ int main(int argc, char** argv) {
         }
     }
     legacy_cpu_verify("before the guest starts");  // no patch or hook wrote into a rewritten site
+    engine_game_runs();
     host_log("calling _start 0x%llx (CRT runs _init, stack=0x%zx)",
              static_cast<unsigned long long>(image.entry), kGuestMainStack);
     run_guest_start(reinterpret_cast<GuestStart>(image.entry), stack.data(), windowed);

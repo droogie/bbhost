@@ -31,8 +31,8 @@ struct Offset {
 };
 
 // The frames after the one the upscaler runs in whose offsets are set there, so that a draw recorded for any frame the game
-// has called finds its own. The game records a frame while the one before waits to be handed over, for room among ten
-// submissions: about four a frame in the world - its draws are up to four frames ahead - and fewer in a small scene.
+// has called finds its own. How far ahead the game records is bounded by its three display buffers: its present waits
+// for the flip two back (decomp/gx/present.cpp), so its draws are at most three frames ahead - not by the ten submissions.
 constexpr std::uint32_t kAhead = 6;
 
 class Table {

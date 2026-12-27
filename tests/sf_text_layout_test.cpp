@@ -372,6 +372,19 @@ void test_restrand() {
     list_add(dead3, q.entry(0));
     list_add(dead3, p.entry(40));
     CHECK(restrand(p.entry(40), live, kReadable) == 0);
+    // The entry noted lies on such a page itself - its own was given back and
+    // the memory went to another context: nothing of it is moved or written.
+    const std::uint64_t dead4 = alloc(0xa0);
+    list_init(dead4);
+    list_add(dead4, q.entry(1));
+    std::uint8_t link_before[16];
+    std::memcpy(link_before, reinterpret_cast<void*>(q.entry(1) + kEntryPropagate), 16);
+    CHECK(restrand(q.entry(1), live, kReadable) == 0);
+    CHECK(std::memcmp(link_before, reinterpret_cast<void*>(q.entry(1) + kEntryPropagate), 16) == 0);
+    // Nor when the address is no entry's at all.
+    CHECK(restrand(p.entry(41) + 8, live, kReadable) == 0);
+    m = list_members(live, &ok);
+    CHECK(ok && m.size() == 4);
 }
 
 // A capture's unlock with entries listed after its pass on the published
@@ -496,6 +509,37 @@ void test_wrapper_stale() {
     CHECK(wrapper_stale(movie, base() - 0x1000, kReadable));  // not readable
 }
 
+// The wrapper by the movie's handle: taken only when it is a wrapper that
+// holds that movie - not for a handle of another class with something else
+// there, a wrapper whose destructor ran, one that went to another movie, or
+// an address that isn't readable.
+void test_handle_wrapper() {
+    constexpr std::uint64_t kVtable = 0x5756a00;
+    const std::uint64_t object = alloc(0x38, 16), handle = object + 8;
+    const std::uint64_t w = alloc(0x98, 16), other = alloc(0x98, 16), movie = alloc(0x40, 16);
+    wr(handle + 8, movie);
+    CHECK(handle_wrapper(handle, movie, kVtable, kReadable) == 0);  // no wrapper yet
+    wr(handle + kHandleWrapper, w);
+    CHECK(handle_wrapper(handle, movie, kVtable, kReadable) == 0);  // not a wrapper (yet)
+    wr(w, kVtable);
+    CHECK(handle_wrapper(handle, movie, kVtable, kReadable) == 0);  // one with no movie
+    wr(w + 0x18, movie);
+    CHECK(handle_wrapper(handle, movie, kVtable, kReadable) == w);
+    CHECK(handle_wrapper(handle, 0, kVtable, kReadable) == 0);
+    CHECK(handle_wrapper(handle, movie + 0x100, kVtable, kReadable) == 0);  // another movie's
+    CHECK(handle_wrapper(0, movie, kVtable, kReadable) == 0);
+    wr(other + 0x18, movie);  // another class's field: something that holds the movie at the same place
+    wr(handle + kHandleWrapper, other);
+    CHECK(handle_wrapper(handle, movie, kVtable, kReadable) == 0);
+    for (const std::uint64_t bad : {std::uint64_t{1}, std::uint64_t{0x3f800000}, base() - 0x1000}) {
+        wr(handle + kHandleWrapper, bad);
+        CHECK(handle_wrapper(handle, movie, kVtable, kReadable) == 0);
+    }
+    wr(handle + kHandleWrapper, w);
+    wr(w + 0x18, 0);  // its destructor ran
+    CHECK(handle_wrapper(handle, movie, kVtable, kReadable) == 0);
+}
+
 // The movie table over a session that makes and drops far more movies than
 // it holds (engine/sf_text_layout.h's table_note): a few alive at a time,
 // hundreds made, each wrapper cleared by its destructor (+0x18) when its
@@ -602,6 +646,7 @@ int main() {
     test_destrand();
     test_run_locked();
     test_wrapper_stale();
+    test_handle_wrapper();
     test_table();
     if (g_failed) {
         std::printf("sf_text_layout_test: %d failure(s)\n", g_failed);

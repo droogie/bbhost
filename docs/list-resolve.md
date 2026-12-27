@@ -602,7 +602,7 @@ page-table walk's windows, lavapipe's command-buffer split or its depth-only
 mark (`render.cpp` `lvp_blend_split`: the split submits, which a part on a run
 worker once did beside the command processor's own part). At the join the command processor merges the
 sinks and the parts' notes (their pipelines' counts, the vertex-shader
-census, the lazy barriers' sampled images), appends the parts' packets in
+census), appends the parts' packets in
 their order up to the run's first stop, and commits every draw from there in
 order itself, into the packets reserved for them: a stop's own work - a
 store above all - can change what the draws after it are answered.
@@ -799,9 +799,10 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
   three other places 2.2-4.0%; since 2026-11-09 wherever `BBHOST_GXVK_HOMES=1`
   binds the homes too, and by default at 60 and below as well (at a true 60
   they took 15-33 points of CPU less than the run commit, the frame the same).
-  It stays on everywhere else (an integrated GPU such as the Radeon 8060S; a
-  card with tight memory; a card under 5,000 MiB free until v0.2.40, and since
-  with `BBHOST_GXVK_HOMES_SMALL=0`). `BBHOST_RUN_COMMIT=on` turns it on anywhere, `=0`
+  It stays on everywhere else (a card taken as one with
+  tight memory, `BBHOST_TIGHT_MEMORY=1` since v0.2.42; a card under 5,000 MiB free until v0.2.40, and since
+  with `BBHOST_GXVK_HOMES_SMALL=0`; an integrated GPU until v0.2.42, and since
+  with `BBHOST_GXVK_HOMES_APU=0`). `BBHOST_RUN_COMMIT=on` turns it on anywhere, `=0`
   (or `off`) commits every draw in order, the draw path then taking the same
   branches as before; `BBHOST_TEST_RUN_COMMIT_DEFAULT=on` takes Windows' default
   on Linux (`=off` Linux's on Windows), to test the default and its give-way. On
@@ -823,7 +824,8 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
 - With it, `BBHOST_GXVK_BUFFERS` defaults to on for an integrated GPU with
   8 GiB of video memory or more (`host_gpu_integrated_with_room`), as for a
   discrete GPU with room: the section above on the vertex data in video
-  memory. A smaller integrated GPU keeps today's path.
+  memory. A smaller integrated GPU binds them by handle since v0.2.42, where the
+  game keeps them, for the pool (rendering.md).
 - `BBHOST_RUN_COMMIT_ARENA=1` (a test; `BBHOST_RUN_COMMIT_ARENA_AB=<seconds>`
   turns it on and off by turns in one run, each turn logged): the run commit
   where GX's upload heap is bound in place (Upload heap in place at On, or

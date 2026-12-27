@@ -311,17 +311,24 @@ that are never freed). `BBHOST_FMOD_GUARD=0` is the game's own behaviour;
 `BBHOST_FMOD_CHECK=1` also logs FMOD's sounds as they come and go and checks
 the list as sounds are loaded.
 
-**A crash on a loading screen, or `sf lock:` / `sf text:` in the log.**
+**A crash on a loading screen, one that never ends, or `sf lock:` / `sf text:`
+in the log.**
 Scaleform, the game's menu library, expects one thread at a time in a menu.
 The game updates its in-game HUD - the bars, the boss list, the map name - on
 a worker thread that does not take the HUD's lock, while another worker runs
 the HUD's own animation and hands its changes to the renderer. A text changed
 during that hand-over reaches the renderer without its layout, and the
 renderer's first use of it crashes the game; two threads in one menu at once
-can also break its lists. bbhost has the HUD's update take the HUD's lock, as
-the game's own menu jobs do; the `sf lock:` line at exit says how often it
-waited and for how long, and `BBHOST_SF_MOVIE_LOCK=0` is the game's own
-behaviour. Behind it, a text that still arrives without a layout skips the
+can also break its lists, which ends in a crash or in a thread that follows a
+broken list for ever, behind a loading screen that stays. bbhost has the HUD's
+update take the HUD's lock, as the game's own menu jobs do; the `sf lock:`
+line at exit says how often it waited and for how long, and
+`BBHOST_SF_MOVIE_LOCK=0` is the game's own behaviour. The game's main thread
+uses the menus as well, once a frame, after a wait for the menus' jobs; that
+wait could end with some of the jobs still running, and bbhost's doesn't
+(`decomp: the job groups' waits` at exit counts them; see
+[decomp.md](decomp.md), and `BBHOST_JOB_GROUP_WAIT=0` for the game's own).
+Behind it, a text that still arrives without a layout skips the
 part of its update that needs one until the layout arrives (`sf text:`;
 `BBHOST_SF_TEXT_GUARD=0` turns that off). `BBHOST_SF_TEXT_CHECK=1` also
 counts the menus' changes by whether the thread making them held the menu's
@@ -364,38 +371,59 @@ the start, says which of these the GPU is and what decided each part:
 |---|---|---|---|---|
 | A graphics card with 7.5 GB or more of video memory free | copies in video memory | imported a 16 MB window at a time | kept | let go (kept on NVIDIA's driver under Windows) |
 | One with less free | copies in video memory, within a budget | imported a 16 MB window at a time | given back in play (kept on NVIDIA's driver, whose free of each chunk stalls a frame) | let go (kept on NVIDIA's driver under Windows) |
-| One with under 12 GB in all its memory heaps | read where they are | imported whole | kept | (no windows) |
 | An integrated GPU with 8 GB of video memory or more | copies in video memory | a window at a time under Windows, whole under Linux | given back under Windows | let go |
 | A smaller integrated GPU (a Steam Deck too) | read where they are | a window at a time under Windows, whole under Linux | given back under Windows | let go (under Linux at loads) |
 
-`BBHOST_GXVK_BUFFERS`, `BBHOST_GXVK_BUFFERS_BUDGET_MB`,
+`BBHOST_GXVK_BUFFERS`, `BBHOST_GXVK_IN_PLACE`, `BBHOST_GXVK_BUFFERS_BUDGET_MB`,
 `BBHOST_IMPORT_WINDOWS` (or `import_windows` under `[gpu]`),
 `BBHOST_STAGING_RETURN` (or `staging_return`) and `BBHOST_IMPORT_RETIRE`
-each change one part, on any GPU. The Steam Deck kit's toml turns window
+each change one part, on any GPU. `BBHOST_TIGHT_MEMORY=1` has any GPU treated
+as one with little memory in all (`=0` none): an integrated one as the smaller
+kind, and a graphics card then reads the game's buffers where they are, across
+the bus, with the game's memory imported whole - as every card with under 12 GB
+in all its memory heaps did up to v0.2.41, a 4 GB card in a PC with 16 GB of
+memory among them. The Steam Deck kit's toml turns window
 imports on. A window import none of whose windows the GPU has used for a
 minute is let go (its memory unpinned once the work that used it has run)
 and imported again if it is wanted again. On NVIDIA's driver under Windows
 they are all kept: its import of a window wanted again took 23-57 ms, and
-the frame that wanted it waited. `BBHOST_IMPORT_RETIRE=0` keeps them all,
-`=1` lets them go on any GPU that imports by window, `=2` only counts in the
-log what `=1` would have let go; `BBHOST_IMPORT_RETIRE_S=<s>` sets the
-minute. `BBHOST_IMPORT_RETIRE_AT=loads` lets them go at a load instead (by
-the same minute, once the loading screen has been up two seconds), and in play
-only while the heap they lie in holds more than 85% of the driver's budget
-for it, one 16 MiB window at most every four seconds - the default on a
-smaller integrated GPU under Linux (the Steam Deck kit), where a free in play
-was followed within a second or two by most of the submissions in play that
-took 100 ms or more; `anytime`, the default elsewhere, lets them go in play as
-they come.
+the frame that wanted it waited. `BBHOST_IMPORT_STRADDLE=0` gives a range
+across a window's border one import of every window it touches, in place of
+theirs, as up to v0.2.41, instead of a small one of its own beside them.
+`BBHOST_IMPORT_RETIRE=0` keeps them all, `=1` lets them go on any GPU that
+imports by window, `=2` only counts in the log what `=1` would have let go;
+`BBHOST_IMPORT_RETIRE_S=<s>` sets the minute. `BBHOST_IMPORT_RETIRE_AT=loads`
+lets them go at a load instead (by the same minute, once the loading screen
+has been up two seconds), and in play only while the heap they lie in holds
+more than 85% of the driver's budget for it, one 16 MiB window at most every
+four seconds - the default on a smaller integrated GPU under Linux (the Steam
+Deck kit), where a free in play was followed within a second or two by most of
+the submissions in play that took 100 ms or more; `anytime`, the default
+elsewhere, lets them go in play as they come.
+
+The tables bbhost writes for each draw (the ones its descriptors point at) go
+round a ring of 16 MiB, 780 frames or more of the world. Where the game's
+memory goes to the GPU as dma-bufs (AMD's GPUs under Linux, a Steam Deck too),
+the ring is a memory file's, imported the same way: its pages are pinned once.
+Up to v0.2.41 it was 128 MiB of anonymous memory behind a host pointer on
+every GPU, and AMD's Linux driver goes over each page of such a buffer at every
+submission - half of the submitting thread's time on a Steam Deck - and waits
+for the GPU's work when the system moves one of them. `BBHOST_GX_RING_MB=<n>`
+sets the size (1 to 128; 112 by default with `BBHOST_RUN_COMMIT` on, where each
+thread takes 64 KiB at a time), and `BBHOST_GX_RING_FILE=0` goes back to
+anonymous memory. The exit report's `ring at` line counts the laps and the
+waits (none expected).
 
 Since v0.2.40 a smaller integrated GPU under Linux (a Steam Deck) also gives
 the game's constant buffers homes of their own in system memory by default,
 bound by handle instead of looked up on the command processor at each draw:
-112 MiB with the ring their copy-backs are captured in ([rendering.md](rendering.md)).
-Under Windows an integrated GPU keeps them off by default until they are
-measured there, and under Linux so does one with 8 GB of video memory or
-more. `BBHOST_GXVK_HOMES_APU=0` turns them off, `=1` on; the log's
-`gxvk homes:` line says which.
+112 MiB with the ring their copy-backs are captured in ([rendering.md](rendering.md));
+since v0.2.42 one under Windows does too, and so does an integrated GPU with
+8 GB of video memory or more, in its video memory.
+`BBHOST_GXVK_HOMES_APU=0` turns them off, `=1` on; the log's `gxvk homes:` line
+says which. (`BBHOST_GXVK_HOMES=0` and `BBHOST_GXVK_BUFFERS=0` together draw a
+smaller integrated GPU's frame as before these changes, `BBHOST_GXVK_HOMES=0`
+alone one with room.)
 
 Every 1,800 flips (`BBHOST_VRAM_REPORT_FLIPS=<n>` changes it) the log also
 says where the video memory goes: `gpu: video memory (MiB)`
@@ -409,9 +437,7 @@ owner's highest. Render targets never go in the textures' blocks, so that a
 block of textures can empty and be given back; a texture still takes free
 room between the targets before a new block is made
 (`BBHOST_HEAP_CLASSES=strict` keeps the two apart; `BBHOST_HEAP_CLASSES=0`
-and `BBHOST_HEAP_DRAIN=0` turn the split and the draining off);
-`BBHOST_TESS_RING=whole` and `BBHOST_SCRATCH_RETURN=0` keep the tessellation
-ring and the texture upload scratch at their largest from the start. On a GPU
+and `BBHOST_HEAP_DRAIN=0` turn the split and the draining off). On a GPU
 without sparse binding (AMD, integrated GPUs) the vertex data's mirrors are
 made 64 MiB at a time as the game's meshes need them (4 MiB on an
 integrated GPU, 1 MiB on one under Windows; `BBHOST_SHADOW_WINDOW_MB` sets
@@ -465,15 +491,19 @@ block back within seconds of an arrival, and the compaction takes what it
 leaves. The exit line `made in play` counts the image heap blocks that had to
 be made while the game played.
 
-On other GPUs, unless memory is tight, and on an integrated GPU with 8 GB of
+On a graphics card, and on an integrated GPU with 8 GB of
 video memory or more, the game's own immutable vertex and index buffers are
 bound from copies of their own, made in video memory as they are first
 drawn, so the command processor does not look each draw's bytes up; one
 that finds no room keeps the mirrors until a later draw finds room for it
 (`BBHOST_GXVK_ROOM_RETRY=0` leaves it on the mirrors for good, as before;
 `BBHOST_GXVK_BUFFERS=0` goes back to
-the mirrors for all of them; `=1` makes the copies on a smaller integrated
-GPU or with tight memory too). With small video memory the copies have a
+the mirrors for all of them; `=1` makes the copies with
+`BBHOST_TIGHT_MEMORY=1` too). On
+a smaller integrated GPU (a Steam Deck) each buffer's place in the
+game's memory is looked up once and kept, with no copy
+(`BBHOST_GXVK_IN_PLACE=0` makes copies there, `=1` keeps the place on any
+GPU). With small video memory the copies have a
 budget - an eighth of the video memory free at the start,
 from 256 to 512 MiB (`BBHOST_GXVK_BUFFERS_BUDGET_MB=<n>` sets it on any
 card): at the budget a new copy takes the room of copies not drawn for two
@@ -550,6 +580,28 @@ fixes it:
 # /etc/udev/rules.d/70-udmabuf.rules
 KERNEL=="udmabuf", TAG+="uaccess"
 ```
+
+**The picture freezes or stutters while the sound and the game go on.** The
+graphics card is full - a large effect close to the camera is enough on an
+older one. The game makes its frames, but the copy that puts each on the
+screen, or the display's own work on the card, waits behind them. Up to
+v0.2.41 an NVIDIA card with that much to do, or a Radeon of the RX 500 series
+under Windows, showed only part of the frames the game had made, three
+quarters and less. Since v0.2.42 each frame's copy goes right behind it,
+several at a time, and every frame is shown (`BBHOST_PRESENT_COPIES=1`: one at
+a time, as before; `BBHOST_PRESENT_LATER=0`: above 60 fps too a picture goes to
+the display with its copy, not once the copy has run). And where the display
+is late in handing an image back for the next picture, the graphics card waits
+for it before it goes on with the game, as it does in most games, which gives
+the display its turn on the card: 0.2 seconds for one picture at the most, and
+only in play with the game's window in front, not in a loading screen (NVIDIA
+under Windows; `BBHOST_PRESENT_CARD_WAIT=0`: never). The log then says
+`present: the display has not handed a picture's image back`. Every 300 frames
+its `present:` lines count the frames made and never shown (`dropped so far`),
+and the `gpu busy:` line says how long after its frame a picture was ready. If
+it happens all the same, choose a Frame rate the card can hold or a lower
+Resolution with an upscaler, try [Stay borderless](#display-and-frame-rate),
+and send the log.
 
 **The picture stops for seconds in fullscreen on Windows.** The game goes on
 behind it, but the display stops handing the window its images back; the log's
@@ -821,7 +873,8 @@ switch, at any rate) counts the sound thread's passes against the frames in
 the 300-flip report: how many frames began between one pass and the next.
 
 `BBHOST_GAME_FPS=30|60|...|960|0` overrides the setting for a run (any rate
-from 30 to 960, 0 is Display-Limited), `BBHOST_UNCAPPED_FPS=N` sets Display-Limited's rate (30-960) whatever
+from 30 to 960, 0 is Display-Limited; the saved setting, applied as a window
+opens, leaves it), `BBHOST_UNCAPPED_FPS=N` sets Display-Limited's rate (30-960) whatever
 the display says, `BBHOST_TEST_REFRESH_HZ=<hz>` (a test switch, 20-1000) makes every refresh rate asked read
 that rate - the desktop's and the window's display's - so Display-Limited, frame generation's half-refresh
 limit and the flip clock run as on such a monitor (an RDP session's display says 32 Hz), and `BBHOST_FRAME_RATE_LOG=1` logs once a second the frame time the

@@ -162,7 +162,11 @@ struct State {
     bool filter_misses(u64 va, u64 bytes, Way way) {
         if (way == Way::Old) return false;
         if (way == Way::New) {
+            const bool stale = filter.stale(live, armed);  // what the renderer asks before it stops the drawing threads' lookups
+            const u64 builds = filter.builds();
             filter.refresh(live, armed);
+            CHECK((filter.builds() != builds) == stale);
+            CHECK(!filter.stale(live, armed));
             return !filter.meets(va, bytes);
         }
         mutant.refresh(live, armed, way);

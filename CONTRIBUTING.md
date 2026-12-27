@@ -56,6 +56,14 @@ channel. A tag without notes still releases, with GitHub's generated notes,
 but is not announced; write the notes on the release and run *announce
 release* from the Actions page.
 
+To have a release ready before anybody sees it, or to publish several at once,
+tag with `tools/tag_release.sh --staged`: the workflow then leaves the release
+as a draft, with every file in place, and announces nothing.
+`tools/publish_releases.py v0.2.42 v0.3.0 v0.3.1` looks the drafts over, and
+with `--yes` publishes them in that order. Only the last one becomes the latest
+release, which bbhost's update notice and its download of the official plugins
+go by, and only that one is announced.
+
 ## Where code goes
 
 - **System library calls** (HLE) go in the matching `src/hle/*.cpp`; a new

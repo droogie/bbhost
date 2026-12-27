@@ -11,16 +11,11 @@
 // The guards must trip on any range that meets the heap - inside it, over
 // either edge, a byte in - and on nothing else, nor before the heap is known;
 // a trip must hold for the rest of the run, so that every binding of the heap
-// takes the lookups after it. With the switch off nothing may trip or count;
-// with compare the choice is the same and only the binding differs (render.cpp).
-// Stage 1d.2a's choice for a copy-back's source is checked the same way: its
-// edges, its reasons in their order, generated sources against its rule, and
-// its counts (a source outside the heap counts nothing; one after a 1d.1 trip,
-// with the snapshots off, or refused by the arena keeps today's copy).
+// takes the lookups after it.
 // Stage 4's S5 asks the same answers for the draw pool's vertex copies
-// (heap_snap_known): known inside the heap at 1 alone, never past its end,
-// after a trip or before the heap is known.
-// Then twenty deliberate mistakes, each of which must be caught.
+// (heap_snap_known): known inside the heap, never past its end, after a trip
+// or before the heap is known.
+// Then thirteen deliberate mistakes, each of which must be caught.
 // Built with GXVK_HEAPSNAP_TESTING and GXVK_HEAPSNAP_MUTANTS (CMakeLists.txt).
 #include "host/gxvk.h"
 
@@ -33,7 +28,6 @@ int g_heapsnap_mutant = 0;
 namespace {
 
 using u64 = std::uint64_t;
-using gxvk::HeapSnap;
 using gxvk::HeapSnapCase;
 
 int g_failed = 0;
@@ -58,101 +52,6 @@ int model(const HeapSnapCase& c) {
     if (c.check) return gxvk::kHeapSnapCheck;
     if (!c.ring) return gxvk::kHeapSnapNoRing;
     return gxvk::kHeapSnapFast;
-}
-
-// Stage 1d.2a's rule: outside the heap nothing; then the snapshots off, a trip,
-// past the heap's end, no ring, an earlier version, not in one import.
-int copy_model(const gxvk::HeapCopyCase& c) {
-    if (!c.lo || c.src < c.lo || c.src >= c.hi) return gxvk::kHeapCopyNotHeap;
-    if (!c.snapshots) return gxvk::kHeapCopySnapOff;
-    if (c.tripped) return gxvk::kHeapCopyTripped;
-    if (c.src + c.bytes > c.hi) return gxvk::kHeapCopyPastEnd;
-    if (!c.ring) return gxvk::kHeapCopyNoRing;
-    if (c.earlier) return gxvk::kHeapCopyEarlier;
-    if (!c.located) return gxvk::kHeapCopyNotLocated;
-    return gxvk::kHeapCopyFast;
-}
-
-void expect_copy(const gxvk::HeapCopyCase& c, int want, long step, const char* what) {
-    const int got = gxvk::heap_copy_class(c);
-    if (got != want || got != copy_model(c)) fail(what, step);
-}
-
-// The copy-backs' choice: edges, reasons, generated sources, counts.
-void copies(std::mt19937_64& rng, long& step) {
-    const u64 lo = 0x143400040, hi = lo + (160u << 20);
-    gxvk::HeapCopyCase c;
-    c.lo = lo;
-    c.hi = hi;
-    const auto at = [&](u64 src, u64 bytes) {
-        gxvk::HeapCopyCase k = c;
-        k.src = src;
-        k.bytes = bytes;
-        return k;
-    };
-    expect_copy(at(lo, 256), gxvk::kHeapCopyFast, ++step, "a source at the heap's start: taken as it is");
-    expect_copy(at(lo - 16, 64), gxvk::kHeapCopyNotHeap, ++step, "a source below the heap: not the heap's");
-    expect_copy(at(hi - 64, 64), gxvk::kHeapCopyFast, ++step, "a source ending at the heap's end: taken");
-    expect_copy(at(hi - 64, 65), gxvk::kHeapCopyPastEnd, ++step, "a source a byte past the heap's end: today's copy");
-    expect_copy(at(hi, 16), gxvk::kHeapCopyNotHeap, ++step, "a source at the heap's end: not the heap's");
-    gxvk::HeapCopyCase k = at(lo + 4096, 256);
-    k.snapshots = false;
-    k.tripped = true;
-    expect_copy(k, gxvk::kHeapCopySnapOff, ++step, "the snapshots off come first: today's copy");
-    k = at(lo + 4096, 256);
-    k.tripped = true;
-    k.earlier = true;
-    expect_copy(k, gxvk::kHeapCopyTripped, ++step, "a 1d.1 trip: today's copy");
-    k = at(lo + 4096, 256);
-    k.ring = false;
-    expect_copy(k, gxvk::kHeapCopyNoRing, ++step, "no ring yet: today's copy");
-    k = at(lo + 4096, 256);
-    k.earlier = true;
-    k.located = false;
-    expect_copy(k, gxvk::kHeapCopyEarlier, ++step, "an earlier version over the source: today's copy");
-    k = at(lo + 4096, 256);
-    k.located = false;
-    expect_copy(k, gxvk::kHeapCopyNotLocated, ++step, "not in one import: today's copy");
-    std::uniform_int_distribution<int> coin(0, 9);
-    for (int n = 0; n < 20000; ++n) {
-        gxvk::HeapCopyCase g = c;
-        const int where = coin(rng);
-        g.src = where == 0 ? lo - 1 - rng() % 4096 : where == 1 ? hi + rng() % 4096 : where == 2 ? hi - 1 - rng() % 4096 : lo + rng() % (hi - lo);
-        g.src &= ~u64{3};
-        g.bytes = 4 + (rng() % 16384) * 4;
-        g.snapshots = coin(rng) != 0;
-        g.tripped = coin(rng) == 0;
-        g.ring = coin(rng) != 0;
-        g.earlier = coin(rng) == 0;
-        g.located = coin(rng) != 0;
-        if (gxvk::heap_copy_class(g) != copy_model(g)) {
-            fail("a generated source: the copy-backs' choice is not the rule's", ++step);
-            break;
-        }
-    }
-    // The counts, with the heap known and the snapshots on.
-    gxvk::heap_snap_test_reset(HeapSnap::kOn, lo, hi);
-    gxvk::heap_copy_test_reset(gxvk::HeapCopy::kOn);
-    gxvk::heap_snap_region(lo, hi);
-    if (gxvk::heap_copy_decide(lo + 4096, 256, true, false, true) != gxvk::kHeapCopyFast) fail("a source in the heap not taken", ++step);
-    if (gxvk::heap_copy_decide(lo - 4096, 256, true, false, true) != gxvk::kHeapCopyNotHeap) fail("a source outside the heap taken", ++step);
-    if (gxvk::heap_copy_decide(lo + 8192, 256, true, true, true) != gxvk::kHeapCopyEarlier) fail("an earlier version not counted", ++step);
-    gxvk::heap_copy_held(true, 256);
-    gxvk::heap_copy_held(false, 256);
-    gxvk::heap_copy_bound(true);
-    gxvk::heap_copy_bound(true);
-    gxvk::heap_copy_bound(false);
-    auto k2 = gxvk::heap_copy_test_counts();
-    if (k2.fast != 1 || k2.held != 1 || k2.fell[gxvk::kHeapCopyEarlier] != 1 || k2.fell[gxvk::kHeapCopyNotHeld] != 1)
-        fail("the copy-backs' counts: one taken, one held, one earlier, one the arena refused", ++step);
-    if (k2.bound != 2 || k2.bound_wide != 1) fail("the homes' bindings: two snapshotted from the source, one put in place first", ++step);
-    gxvk::heap_written(gxvk::kHeapGuardGpuWrite, lo + 64, 16);  // a 1d.1 guard trips: copies as today from here on
-    if (gxvk::heap_copy_decide(lo + 4096, 256, true, false, true) != gxvk::kHeapCopyTripped) fail("a source taken after a 1d.1 trip", ++step);
-    gxvk::heap_snap_test_reset(HeapSnap::kOff, lo, hi);  // the snapshots off: a home's bindings would read the heap in place
-    gxvk::heap_snap_region(lo, hi);
-    if (gxvk::heap_copy_decide(lo + 4096, 256, true, false, true) != gxvk::kHeapCopySnapOff) fail("a source taken with the snapshots off", ++step);
-    gxvk::heap_copy_test_reset(gxvk::HeapCopy::kOff);
-    if (gxvk::heap_copy_decide(lo + 4096, 256, true, false, true) != gxvk::kHeapCopyNotHeap) fail("the switch off: a source taken", ++step);
 }
 
 void expect_class(const HeapSnapCase& c, int want, long step, const char* what) {
@@ -235,14 +134,12 @@ void generated(u64 lo, u64 hi, std::mt19937_64& rng, long& step) {
     }
 }
 
-// The bindings' counts, the guards and the trip, in one mode.
-void counted(HeapSnap mode, long& step) {
+// The bindings' counts, the guards and the trip.
+void counted(long& step) {
     const u64 lo = 0x143400040, hi = lo + (160u << 20);
-    gxvk::heap_snap_test_reset(mode, lo, hi);
-    const bool on = mode != HeapSnap::kOff;
+    gxvk::heap_snap_test_reset(lo, hi);
     // Before anything: bindings in, out, and refused.
-    const bool in = gxvk::heap_snap_binding(lo + 0x1000, 256, false, false, true, false, true);
-    if (in != on) fail("a binding in the heap: the answers known with the switch on, nothing with it off", ++step);
+    if (!gxvk::heap_snap_binding(lo + 0x1000, 256, false, false, true, false, true)) fail("a binding in the heap: the answers not known", ++step);
     if (gxvk::heap_snap_binding(lo - 0x1000, 256, false, false, true, false, true)) fail("a binding below the heap took the answers", ++step);
     if (gxvk::heap_snap_binding(hi, 256, false, false, true, false, true)) fail("a binding at the heap's end took the answers", ++step);
     if (gxvk::heap_snap_binding(lo + 0x2000, 256, true, false, true, false, true)) fail("a stored-to binding took the answers", ++step);
@@ -250,22 +147,21 @@ void counted(HeapSnap mode, long& step) {
     auto k = gxvk::heap_snap_test_counts();
     u64 fell = 0;
     for (u64 f : k.fell) fell += f;
-    if (k.fast != (on ? 1u : 0u) || fell != (on ? 2u : 0u)) fail("the bindings' counts: one with the answers, two refused, none outside", ++step);
-    // Stage 4's S5 (the draw pool's vertex copies): the answers known for a range in the heap with the switch at 1 alone
-    // (compare keeps today's path), nothing outside it, past its end, empty or over 1 MiB; and nothing counted.
-    const bool known_on = mode == HeapSnap::kOn;
-    if (gxvk::heap_snap_known(lo + 0x1000, 256) != known_on) fail("the pool's answer for a range in the heap: known at 1 alone", ++step);
-    if (gxvk::heap_snap_known(lo, 1u << 20) != known_on) fail("the pool's answer for the heap's first MiB: known at 1 alone", ++step);
+    if (k.fast != 1u || fell != 2u) fail("the bindings' counts: one with the answers, two refused, none outside", ++step);
+    // Stage 4's S5 (the draw pool's vertex copies): the answers known for a range in the heap, nothing outside it, past
+    // its end, empty or over 1 MiB; and nothing counted.
+    if (!gxvk::heap_snap_known(lo + 0x1000, 256)) fail("the pool's answer for a range in the heap: not known", ++step);
+    if (!gxvk::heap_snap_known(lo, 1u << 20)) fail("the pool's answer for the heap's first MiB: not known", ++step);
     if (gxvk::heap_snap_known(lo - 4, 256)) fail("the pool's answer for a range starting below the heap", ++step);
     if (gxvk::heap_snap_known(hi, 16)) fail("the pool's answer for a range at the heap's end", ++step);
     if (gxvk::heap_snap_known(hi - 16, 32)) fail("the pool's answer for a range past the heap's end", ++step);
-    if (gxvk::heap_snap_known(hi - 16, 16) != known_on) fail("the pool's answer for the heap's last bytes: known at 1 alone", ++step);
+    if (!gxvk::heap_snap_known(hi - 16, 16)) fail("the pool's answer for the heap's last bytes: not known", ++step);
     if (gxvk::heap_snap_known(lo + 0x1000, 0)) fail("the pool's answer for an empty range", ++step);
     if (gxvk::heap_snap_known(lo + 0x1000, (1u << 20) + 4)) fail("the pool's answer for a range over 1 MiB", ++step);
     if (gxvk::heap_snap_tripped()) fail("tripped before any guard", ++step);
     const auto k2 = gxvk::heap_snap_test_counts();
     if (k2.fast != k.fast) fail("the pool's answers counted as bindings", ++step);
-    if (on && (k.fell[gxvk::kHeapSnapStored] != 1 || k.fell[gxvk::kHeapSnapPastEnd] != 1)) fail("each refusal counted by its reason", ++step);
+    if (k.fell[gxvk::kHeapSnapStored] != 1 || k.fell[gxvk::kHeapSnapPastEnd] != 1) fail("each refusal counted by its reason", ++step);
     // Guards that must not trip: below, ending at the start, at the end, after.
     gxvk::heap_written(gxvk::kHeapGuardGpuWrite, lo - 0x2000, 0x1000);
     gxvk::heap_written(gxvk::kHeapGuardGpuWrite, lo - 0x40, 0x40);
@@ -274,14 +170,7 @@ void counted(HeapSnap mode, long& step) {
     gxvk::heap_written(gxvk::kHeapGuardUnmap, lo + 0x1000, 0);
     k = gxvk::heap_snap_test_counts();
     if (k.tripped || k.guards[0] + k.guards[1] + k.guards[2] + k.guards[3]) fail("a guard tripped on a range that does not meet the heap", ++step);
-    if (on && !gxvk::heap_snap_binding(lo + 0x3000, 64, false, false, true, false, true))
-        fail("the answers lost without a trip", ++step);
-    if (!on) {
-        gxvk::heap_written(gxvk::kHeapGuardGpuWrite, lo + 0x1000, 64);
-        k = gxvk::heap_snap_test_counts();
-        if (k.tripped || k.guards[0]) fail("the switch off: a guard counted or tripped", ++step);
-        return;
-    }
+    if (!gxvk::heap_snap_binding(lo + 0x3000, 64, false, false, true, false, true)) fail("the answers lost without a trip", ++step);
     // A write one byte into the heap trips it, and the trip holds.
     gxvk::heap_written(gxvk::kHeapGuardGpuWrite, lo - 0x10, 0x11);
     k = gxvk::heap_snap_test_counts();
@@ -298,14 +187,14 @@ void counted(HeapSnap mode, long& step) {
         fail("the heap's last byte, a range over its start and the whole heap: each counted, and the trip held", ++step);
     // Each kind trips by itself.
     for (int what = 0; what < gxvk::kHeapGuards; ++what) {
-        gxvk::heap_snap_test_reset(mode, lo, hi);
+        gxvk::heap_snap_test_reset(lo, hi);
         gxvk::heap_written(static_cast<gxvk::HeapGuard>(what), lo + 0x8000 + static_cast<u64>(what) * 64, 64);
         k = gxvk::heap_snap_test_counts();
         if (!k.tripped || k.guards[what] != 1) fail("a guard kind did not trip on a range inside the heap", ++step);
         if (gxvk::heap_snap_binding(lo + 0x100, 64, false, false, true, false, true)) fail("the answers taken after a guard of its kind", ++step);
     }
     // Before the heap is known nothing trips, and a binding counts nothing.
-    gxvk::heap_snap_test_reset(mode, 0, 0);
+    gxvk::heap_snap_test_reset(0, 0);
     gxvk::heap_written(gxvk::kHeapGuardGpuWrite, lo + 0x1000, 64);
     if (gxvk::heap_snap_binding(lo + 0x1000, 64, false, false, true, false, true)) fail("the answers taken before the heap was known", ++step);
     if (gxvk::heap_snap_known(lo + 0x1000, 64)) fail("the pool's answer taken before the heap was known", ++step);
@@ -323,10 +212,7 @@ long run_all(std::mt19937_64& rng) {
         edges(h[0], h[1], step);
         generated(h[0], h[1], rng, step);
     }
-    counted(HeapSnap::kOff, step);
-    counted(HeapSnap::kOn, step);
-    counted(HeapSnap::kCompare, step);
-    copies(rng, step);
+    counted(step);
     return step;
 }
 
@@ -339,7 +225,7 @@ int main() {
         std::printf("gxvk_heapsnap_test: %d failures in %ld checks\n", g_failed, steps);
         return 1;
     }
-    std::printf("gxvk_heapsnap_test: %ld checks, 3 x 20000 generated bindings and 20000 generated copy-back sources passed\n", steps);
+    std::printf("gxvk_heapsnap_test: %ld checks, 3 x 20000 generated bindings passed\n", steps);
     // The mistakes: each must fail some check.
     const char* const kMutants[] = {"",
                                     "a range one byte past the heap's end taken",
@@ -353,15 +239,8 @@ int main() {
                                     "CPU-written windows ignored",
                                     "no ring ignored",
                                     "a guard that counts but does not trip",
-                                    "a trip ignored by the copy-backs' choice",
-                                    "the heap snapshots off ignored by the copy-backs' choice",
-                                    "an earlier version over the source ignored",
-                                    "no ring ignored by the copy-backs' choice",
-                                    "a source below the heap taken",
-                                    "a source one byte past the heap's end taken",
                                     "the pool's answer known for a range past the heap's end",
-                                    "the pool's answer known after a trip",
-                                    "the pool's answer known with the switch at compare"};
+                                    "the pool's answer known after a trip"};
     int caught = 0;
     const int mutants = static_cast<int>(sizeof kMutants / sizeof kMutants[0]) - 1;
     g_quiet = true;

@@ -178,6 +178,14 @@ met instead of from the seed's stage manifest. The dry run says how long each
 pass should take: about 15 minutes each for all twelve places, then the lift
 checks.
 
+Without a graphics card the check runs on Mesa's software renderer
+(lavapipe: `VK_DRIVER_FILES` naming its ICD, at 640x360), slowly - about
+five minutes a place - but whole: the Forbidden Woods' and Moonside Lake's
+tessellated meshes draw through the game's hull programs there as on a
+graphics card (1,024 native hull pipelines, none refused, no draw failures
+and no validation error in a run of the two), so a change to the
+tessellation path can be checked on any machine.
+
 ## Reading an A/B
 
 `ab` runs the two builds alternately, two rounds each by default. The second

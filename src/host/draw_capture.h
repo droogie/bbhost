@@ -66,27 +66,39 @@ struct CaptureVertexInput {
 //   attributes: the LS is the pipeline's vertex stage and its control point
 //     travels as stage attributes; the control stage is the one made for the
 //     hull shader's constant factors.
-//   hull: the game's own hull shader is the control stage; the LS ran as a
-//     compute pass into the LDS ring before the draw, which then draws one
-//     patch a window (pass-through vertex stage, no index buffer).
+//   hull: the game's own hull shader is the control stage, on a native hull
+//     pipeline (`native`): the LS lifted onto stage I/O is the vertex stage on
+//     the LS's vertex input, the hull lifted the control stage, both in a set
+//     of their own (render.cpp kTessNativeSet: their params and buffers), and
+//     the game's own draw is drawn whole. (A capture of the LS pass, gone,
+//     carried the LDS ring instead; drawreplay still replays one.)
 struct CaptureTess {
     bool present = false;
     bool hull = false;
+    bool native = false;
     bool attrs = false;
     std::uint32_t control_points = 1, attr_vec4s = 0, window = 0;
     bool quads = true, cw = true;
     int spacing = 0;
     float outer[4] = {}, inner[2] = {};
     std::vector<std::uint32_t> vertex_spirv, control_spirv;  // the modules the pipeline was built with
+    // native: the LS's and hull's bindings in their set (each buffer's path, its V# resolved from the captured user
+    // data and memory as the draw did) and their params blocks' bindings; and each buffer's bytes as the draw bound
+    // them - from the first byte the shader reads (its bias in) to the bound range's end - which the capture carries
+    // (a constant buffer in GX's upload heap is in no page the stages reach through the page table).
+    const gcn::TranslateResult* native_ls = nullptr;
+    const gcn::TranslateResult* native_hs = nullptr;
+    std::uint32_t native_set = 0, native_ls_params = 0, native_hs_params = 0;
+    struct NativeBuffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize from = 0, bytes = 0;
+    };
+    std::vector<NativeBuffer> native_ls_buffers, native_hs_buffers;
     const std::vector<std::uint32_t>* ls_words = nullptr;
     const std::vector<std::uint32_t>* ls_fetch_words = nullptr;
     const std::vector<std::uint32_t>* hs_words = nullptr;
     std::uint32_t ls_rsrc1 = 0, ls_rsrc2 = 0, hs_rsrc1 = 0, hs_rsrc2 = 0;
     std::uint32_t ls_user[16] = {}, hs_user[16] = {};
-    // hull: the ring the LS pass wrote, read back before the draw.
-    VkBuffer lds_buffer = VK_NULL_HANDLE;
-    VkDeviceSize lds_offset = 0;
-    std::uint32_t lds_bytes = 0;
     std::uint32_t tess_constants[12] = {};
     // The draw as the game made it, which a pipeline without the ring draws.
     std::uint64_t index_va = 0;
@@ -120,6 +132,10 @@ struct CaptureDraw {
     std::uint64_t index_va = 0;
     std::uint32_t index_type = 0;  // 0: 16-bit, 1: 32-bit
     std::uint64_t indirect_va = 0;
+    // The sun shadow's blur by tiles (host/post_tiles.h): its vertex stage is ours, and takes its places from a list the
+    // params' lds_address points at - the list's words as the draw finds them (post_tiles_read_locked), its header first.
+    bool by_tiles = false;
+    std::vector<std::uint32_t> tiles;
     json::Value registers;  // the decoded draw state, for provenance
     json::Value translate;  // translator options the bound modules were built with
 };
@@ -156,12 +172,9 @@ struct CaptureSessionDeleter {
 };
 using CapturePtr = std::unique_ptr<CaptureSession, CaptureSessionDeleter>;
 
-// True while BBHOST_CAPTURE_DRAW is set and captures remain: the game's hull
-// draws then take the LS pass, which a capture describes, instead of native
-// pipelines (render.cpp).
-bool capture_wanted();
-// The same, for a caller that holds g.mu (the run commit and the list mode ask under it: capture_wanted's own lock
-// there left the command processor waiting on itself with BBHOST_CAPTURE_DRAW set).
+// True while BBHOST_CAPTURE_DRAW is set and captures remain: draws are then
+// drawn in order, by the command processor (render.cpp: no run commit, no
+// pool's commits). Under g.mu (the run commit and the list mode ask under it).
 bool capture_wanted_locked();
 // True when BBHOST_CAPTURE_DRAW selects this draw and captures remain.
 // `lean_ready`: the pipeline's no-fallback variant is built, so the draw will most likely bind it (the `*` mode needs it).

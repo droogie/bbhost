@@ -155,7 +155,8 @@ std::uint32_t g_w = 0, g_h = 0;     // the render size: the scene's, the motion'
 std::uint32_t g_ow = 0, g_oh = 0;   // the output size: the picture's
 bool g_scaled = false;              // the picture is larger than the scene: YEBIS's copy reads it (render scale)
 bool g_output_ready = false;        // a picture of this size was written
-float g_mip_bias = 0.0f;            // the camera's draws' texture LOD bias for this method, quality and size (upscale_pass_mip_bias_locked)
+// The camera's draws' texture LOD bias for this method, quality and size, 0 with no images (upscale_pass_mip_bias_locked; the pool's threads ask too).
+frame_rules::Learned<float> g_mip_bias;
 VkImage g_depth_ended = VK_NULL_HANDLE;  // the image whose view last ended with it (counting a handle given again)
 VkImage g_depth_for = VK_NULL_HANDLE;  // the depth image g_depth_view is of
 VkImageView g_depth_view = VK_NULL_HANDLE;
@@ -492,7 +493,8 @@ struct CapDraw {
     const CapIndices* idx = nullptr;
 };
 struct CapState {
-    bool tried = false, ok = false;
+    bool tried = false;
+    std::atomic<bool> ok{false};    // (asked by the drawing pool's threads too: upscale_capture_on)
     VkBuffer buf = VK_NULL_HANDLE;  // kCapSlots x kCapVertices vec4s
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkDeviceAddress addr = 0;
@@ -563,8 +565,8 @@ VkBuffer cap_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropert
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, want);
     void* m = nullptr;
-    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.device, &mai, nullptr, &memory) != VK_SUCCESS ||
-        vkBindBufferMemory(g.device, buffer, memory, 0) != VK_SUCCESS || (map && vkMapMemory(g.device, memory, 0, VK_WHOLE_SIZE, 0, &m) != VK_SUCCESS)) {
+    if (!allocate_memory_or_host(mai, req.memoryTypeBits, memory) || vkBindBufferMemory(g.device, buffer, memory, 0) != VK_SUCCESS ||
+        (map && vkMapMemory(g.device, memory, 0, VK_WHOLE_SIZE, 0, &m) != VK_SUCCESS)) {
         if (memory) vkFreeMemory(g.device, memory, nullptr);
         memory = VK_NULL_HANDLE;
         vkDestroyBuffer(g.device, buffer, nullptr);
@@ -2279,6 +2281,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
             drop(g_depth_r32);
             g_w = g_h = g_ow = g_oh = 0;
             g_scaled = false;
+            g_mip_bias = 0.0f;
             return false;
         }
         if (motion_only)
@@ -2899,13 +2902,21 @@ void upscale_pass_hudless_bind_locked(std::uint64_t display_va, std::uint32_t di
 // A frame it could not run in starts the next one's history over.
 void upscale_pass_reset_locked() { g_reset = true; }
 
-float upscale_pass_mip_bias_locked() { return g_w && upscaler_method() ? g_mip_bias : 0.0f; }
+float upscale_pass_mip_bias_locked() { return upscaler_method() ? static_cast<float>(g_mip_bias) : 0.0f; }
+float upscale_pass_mip_bias_made() { return g_mip_bias; }
 
 VkImageView upscale_pass_output_view_locked(std::uint32_t scene_w, std::uint32_t scene_h) {
     if (!g_scaled || !g_output_ready || !g_output.view || scene_w != g_w || scene_h != g_h) return VK_NULL_HANDLE;
     // The image this frame's upscale leaves its picture in: sharpened or not,
     // as the setting is now.
     return g_picture_view ? g_picture_view : g_output.view;
+}
+
+bool upscale_pass_picture_locked(VkImageView view, VkFormat& format, VkExtent2D& extent) {
+    if (!view || !g_scaled || !g_output_ready || (view != g_picture_view && view != g_output.view)) return false;
+    format = VK_FORMAT_R16G16B16A16_SFLOAT;  // (each of the images the picture may be in)
+    extent = {g_ow, g_oh};
+    return true;
 }
 
 bool upscale_camera_noted() { return g_cam_noted; }
@@ -3073,14 +3084,9 @@ void upscale_capture_part_draw() { g_cap.part_draws.fetch_add(1, std::memory_ord
 // The meshes the game moves: each index buffer its velocity pass ever drew a
 // mesh from (render.cpp), remembered - the G-buffer draws of the same buffer
 // are captured every frame, the ones the velocity pass left out included.
-std::unordered_set<std::uint64_t> g_cap_moving;  // under g_note_mu
-void upscale_capture_note_moving(std::uint64_t index_va) {
-    std::lock_guard<std::mutex> lk(g_note_mu);
-    g_cap_moving.insert(index_va);
-}
-bool upscale_capture_moving(std::uint64_t index_va) {
-    std::lock_guard<std::mutex> lk(g_note_mu);
-    return g_cap_moving.count(index_va) != 0;
+MovingMeshes& upscale_moving_meshes() {
+    static MovingMeshes* const m = new MovingMeshes;  // (never let go: threads that draw may outlive the statics)
+    return *m;
 }
 
 void upscale_pass_image_gone_locked(VkImage image) {

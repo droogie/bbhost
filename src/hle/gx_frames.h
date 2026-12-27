@@ -16,8 +16,10 @@
 // frame after the flipped one. That is what the flip's submission carries: the
 // command processor is in that frame once it has recorded the flip.
 //
-// The device's queued mode (+0x84) is what has the two threads. Without it the
-// main thread plays and flips a frame itself, before the next one's begin.
+// The device's queued mode (+0x84) is what has the two threads, and the game
+// always sets it. GX has a path without it - the main thread playing and
+// flipping each frame itself, before the next one's begin - which the game
+// never takes; Numbers handles it all the same.
 //
 // tests/gx_frames_test.cpp.
 #pragma once

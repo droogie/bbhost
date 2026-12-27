@@ -100,7 +100,6 @@ struct Record {
     std::uint64_t stamp = 0;  // the newest binding's submission + 1; 0: none
     std::uint32_t gen = 0;
     bool live = false;
-    bool held = false;  // a copy-back's source held in it (arena_hold) since its hand-out
     // BBHOST_GXVK_COPYBACK_CHECK: the pool's node (its first dword is the status a retire's label writes), the
     // hand-out's number, and the submissions that must have completed for that label to have landed (0: not written).
     std::uint64_t node = 0, seq = 0, retire = 0;
@@ -174,17 +173,9 @@ const char* const kWhyName[kWhys] = {"no hand-out holds it", "it runs past its h
 std::atomic<std::uint64_t> g_fell[kWhys] = {};
 std::atomic<std::uint64_t> g_violations_order{0}, g_violations_bytes{0}, g_samples_checked{0}, g_samples_skipped{0};
 std::atomic<std::uint64_t> g_noted[kArenaNotes] = {}, g_noted_bytes[kArenaNotes] = {};
-// Copy-backs' sources held (arena_hold, stage 1d.2a), and those refused by reason (kWhyNoRecord, kWhyStraddle, kWhyProofOff).
-std::atomic<std::uint64_t> g_holds{0}, g_hold_bytes{0}, g_hold_fell[kWhys] = {};
-// Hand-outs over a held source whose copy had not run, which waited for the GPU first (arena_handout); this many
-// within a minute stop the proof for the run (a rate no run has come near: each wait stalls a GX thread).
-constexpr std::uint64_t kHoldWaitsMax = 16;
-std::atomic<std::uint64_t> g_hold_waits{0};
-std::atomic<std::int64_t> g_wait_minute{0};       // the steady clock's minute the count below is of
-std::atomic<std::uint64_t> g_waits_in_minute{0};
 
-// The records are kept for in-place bindings (BBHOST_GXVK_ARENA) or copy-backs from the heap (BBHOST_GXVK_HEAP_COPY).
-bool proof_wanted() { return mode() != Arena::kOff || heap_copy_wanted() || g_check; }
+// The records are kept for in-place bindings (BBHOST_GXVK_ARENA) or the copy-backs' check (BBHOST_GXVK_COPYBACK_CHECK).
+bool proof_wanted() { return mode() != Arena::kOff || g_check; }
 
 // The submissions whose work is done: the landing's count, the retirements'
 // or the host completions', whichever is further. The landing's count raised
@@ -198,7 +189,7 @@ std::uint64_t done_submissions() {
 }
 
 // A hand-out over a record that looks still in flight, by the counts above: the GPU's own timeline read, and read
-// again for a short while. Where the GPU writes the labels (BBHOST_LABEL_LANDING=0, Windows' default) GX reads a
+// again for a short while. Where the GPU writes the labels (BBHOST_LABEL_LANDING=0) GX reads a
 // block's release label the moment the GPU has written it - before bbhost has looked at the timeline (the seen
 // count stays behind until it does) and a moment before the timeline's value itself moves, the label being written
 // inside the submission it ends. (Where the host writes them, the landing's count is raised before they land: no
@@ -207,7 +198,7 @@ std::uint64_t done_submissions() {
 constexpr std::int64_t kCatchUpUs = 5000;
 std::atomic<std::uint64_t> g_catch_ups{0}, g_catch_up_waits{0};  // hand-outs the timeline answered; of them, those that waited
 std::uint64_t catch_up(std::uint64_t need, std::uint64_t done) {
-    if (MUTANT(14) || label_landing::on()) return done;
+    if (MUTANT(8) || label_landing::on()) return done;
     g_catch_ups.fetch_add(1, std::memory_order_relaxed);
     done = std::max(done, host_gpu_submissions_completed());
     if (done >= need) return done;
@@ -389,7 +380,7 @@ void arena_region(std::uint64_t pool, std::uint64_t region, std::uint64_t bytes)
         g_heap_hi.store(hi, std::memory_order_relaxed);
         g_heap_lo.store(lo, std::memory_order_release);
     }
-    heap_snap_region(lo, hi);  // stage 1d.1's snapshots with the lookups' answers known (host/gxvk_heapsnap.cpp), when on
+    heap_snap_region(lo, hi);  // stage 1d.1's snapshots with the lookups' answers known (host/gxvk_heapsnap.cpp)
     if (!proof_wanted() && !census()) return;  // the census counts today's path over the heap
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -408,9 +399,6 @@ void arena_region(std::uint64_t pool, std::uint64_t region, std::uint64_t bytes)
         host_log("gxvk arena: GX's upload heap is 0x%llx, %llu MiB: its bindings %s, under the release proof (BBHOST_GXVK_ARENA=0: today's path)",
                  static_cast<ull>(lo), static_cast<ull>((hi - lo) >> 20),
                  mode() == Arena::kCompare ? "checked as they would be bound in place, and bound as today" : "in place");
-    else if (heap_copy_wanted())
-        host_log("gxvk arena: GX's upload heap is 0x%llx, %llu MiB: its hand-outs recorded for the copy-backs' release proof "
-                 "(BBHOST_GXVK_HEAP_COPY), its bindings as today", static_cast<ull>(lo), static_cast<ull>((hi - lo) >> 20));
 }
 
 bool upload_heap(std::uint64_t* lo, std::uint64_t* hi) {
@@ -429,7 +417,6 @@ bool arena_heap(std::uint64_t* lo, std::uint64_t* hi) {
     return true;
 }
 
-// Whether a live record over [start, end) holds a copy-back's source whose stamp `done` has not reached (under g_mu).
 // The newest stamp among the live records over [start, end) (0: none).
 std::uint64_t newest_over_locked(std::uint64_t start, std::uint64_t end) {
     std::uint64_t p0, p1, newest = 0;
@@ -441,19 +428,6 @@ std::uint64_t newest_over_locked(std::uint64_t start, std::uint64_t end) {
         }
     }
     return newest;
-}
-
-bool held_pending_locked(std::uint64_t start, std::uint64_t end, std::uint64_t done) {
-    if (g_released) return false;
-    std::uint64_t p0, p1;
-    page_range(start, end, p0, p1);
-    for (std::uint64_t p = p0; p <= p1; ++p) {
-        for (const std::uint32_t r : g_pages[p]) {
-            const Record& rec = g_records[r];
-            if (rec.live && rec.held && rec.end > start && rec.start < end && rec.stamp > done) return true;
-        }
-    }
-    return false;
 }
 
 void arena_handout(std::uint64_t pool, std::uint64_t node, bool top) {
@@ -481,32 +455,6 @@ void arena_handout(std::uint64_t pool, std::uint64_t node, bool top) {
     }
     std::uint64_t done = done_submissions();
     std::unique_lock<std::mutex> lk(g_mu);
-    // A held copy-back's source (stage 1d.2a) whose copy has not run yet. GX takes a block back once the end-of-pipe
-    // label it writes when it retires the block has landed - but it retires a context's blocks when UpdateSubresource
-    // kicks the context's command buffer (sub_2aaf700), before the copy-backs that read renames in them are resolved
-    // (sub_2aadf50, a later submission). On the console that copy runs right after the retire; here the version's GPU
-    // copy runs with its own submission, which GX's reclaim can beat. The new owner has written nothing yet: the
-    // hand-out waits until what is recorded has been submitted and has run, as GX's own block reclaim does
-    // (decomp/gx/block_reclaim.cpp), so the source has been read first. kHoldWaitsMax such waits within a minute stop
-    // the proof for the run (copy-backs as today). The wait is outside g_mu: it takes the renderer's lock, which
-    // arena_hold's callers hold.
-    if (heap_copy_wanted() && !MUTANT(11) && held_pending_locked(start, end, done)) {
-        lk.unlock();
-        g_hold_waits.fetch_add(1, std::memory_order_relaxed);
-#ifdef GXVK_ARENA_TESTING
-        const std::int64_t minute = 1;  // (a test's sequences take milliseconds: one minute, never a boundary)
-#else
-        const std::int64_t minute =
-            std::chrono::duration_cast<std::chrono::minutes>(std::chrono::steady_clock::now().time_since_epoch()).count();
-#endif
-        if (g_wait_minute.exchange(minute, std::memory_order_relaxed) != minute) g_waits_in_minute.store(0, std::memory_order_relaxed);
-        const std::uint64_t in_minute = g_waits_in_minute.fetch_add(1, std::memory_order_relaxed) + 1;
-        host_gpu_flush();
-        if (!MUTANT(12)) done = done_submissions();
-        if (in_minute >= kHoldWaitsMax && !MUTANT(13))
-            violation("the hand-outs' waits for held copy-backs' sources reached their limit for a minute", start, end - start, 0, done);
-        lk.lock();
-    }
     if (!g_released) {
         const std::uint64_t need = newest_over_locked(start, end);
         if (need > done) {  // looks early by the counts: what the GPU's timeline says (catch_up)
@@ -552,7 +500,6 @@ void arena_handout(std::uint64_t pool, std::uint64_t node, bool top) {
     rec.end = end;
     rec.stamp = 0;
     rec.live = true;
-    rec.held = false;
     ++g_handout_seq;
     if (g_check) {
         rec.node = node;
@@ -674,70 +621,6 @@ bool arena_bind(std::uint64_t va, std::uint64_t bytes, std::uint64_t serial, Use
     return mode() == Arena::kInPlace;
 }
 
-bool arena_hold(std::uint64_t va, std::uint64_t bytes, std::uint64_t serial) {
-    if (!proof_wanted()) return false;
-    const std::uint64_t lo = g_lo.load(std::memory_order_acquire), hi = g_hi.load(std::memory_order_relaxed);
-    if (!lo || va < lo || va >= hi) return false;  // not the heap's: nothing to count
-    if (!g_in_place.load(std::memory_order_relaxed)) {  // the proof failed: no lookup
-        g_hold_fell[kWhyProofOff].fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    if (bytes > hi - va) {
-        g_hold_fell[kWhyStraddle].fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    const std::uint64_t end = va + std::max<std::uint64_t>(bytes, 1);
-    bool found = false, straddle = false, failed = false;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        const std::uint64_t p = (va - lo) >> kPageShift;
-        if (g_released) {
-            failed = true;
-        } else if (p < g_pages.size()) {
-            for (const std::uint32_t r : g_pages[p]) {
-                Record& rec = g_records[r];
-                if (va < rec.start || va >= rec.end) continue;
-                if (end > rec.end && !MUTANT(8)) {
-                    straddle = true;
-                    break;
-                }
-                if (!MUTANT(9)) rec.stamp = std::max(rec.stamp, serial + 1);
-                rec.held = true;
-                found = true;
-                // The bytes, sampled (BBHOST_GXVK_HEAP_COPY=compare: every one).
-                if (heap_copy_mode() == HeapCopy::kCompare || ++g_sample_tick % kSampleEvery == 0) {
-                    const std::uint64_t done = done_submissions();
-                    check_samples_locked(done);
-                    if (g_sample_n == kSamples) {
-                        g_samples_skipped.fetch_add(1, std::memory_order_relaxed);
-                        g_sample_head = (g_sample_head + 1) % kSamples;
-                        --g_sample_n;
-                    }
-                    Sample& smp = g_samples[(g_sample_head + g_sample_n) % kSamples];
-                    smp = {va, bytes, hash_of(va, bytes), serial, r, rec.gen};
-                    ++g_sample_n;
-                }
-                break;
-            }
-        }
-        if (!g_in_place.load(std::memory_order_relaxed)) {  // a sample just checked found changed bytes
-            release_locked();
-            failed = true;
-        }
-    }
-    if (failed) {
-        g_hold_fell[kWhyProofOff].fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    if (!found && !MUTANT(10)) {
-        g_hold_fell[straddle ? kWhyStraddle : kWhyNoRecord].fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    g_holds.fetch_add(1, std::memory_order_relaxed);
-    g_hold_bytes.fetch_add(bytes, std::memory_order_relaxed);
-    return true;
-}
-
 void arena_no_backing() { g_fell[kWhyNoBacking].fetch_add(1, std::memory_order_relaxed); }
 
 void arena_note(ArenaNote what, std::uint64_t bytes) {
@@ -772,14 +655,8 @@ void arena_test_reset(Arena mode) {
     g_violations_bytes.store(0);
     g_samples_checked.store(0);
     g_samples_skipped.store(0);
-    g_holds.store(0);
-    g_hold_bytes.store(0);
-    for (auto& a : g_hold_fell) a.store(0);
-    g_hold_waits.store(0);
     g_catch_ups.store(0);
     g_catch_up_waits.store(0);
-    g_wait_minute.store(0);
-    g_waits_in_minute.store(0);
 }
 ArenaTestCounts arena_test_counts() {
     ArenaTestCounts c;
@@ -789,9 +666,6 @@ ArenaTestCounts arena_test_counts() {
     c.in_place = g_in_place.load();
     for (int w = 0; w < kWhys; ++w) c.fell += g_fell[w].load();
     c.proof_off = g_fell[kWhyProofOff].load();
-    c.holds = g_holds.load();
-    for (int w = 0; w < kWhys; ++w) c.hold_fell += g_hold_fell[w].load();
-    c.hold_waits = g_hold_waits.load();
     c.unrecorded = g_unrecorded.load();
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -865,12 +739,6 @@ void arena_report() {
     if (mode() != Arena::kOff)
         host_log("gxvk arena: %s; the heap's bindings %s: %s; today's path because %s", placing ? "bound in place" : "compared",
                  placing ? "in place" : "that would be in place", bound.c_str(), fell.c_str());
-    if (heap_copy_wanted())
-        host_log("gxvk arena: copy-backs' sources held %llu (%llu MiB); not held because no hand-out holds it %llu, it runs past its "
-                 "hand-out %llu, the proof failed earlier %llu; hand-outs over a held source whose copy had not run, which waited for "
-                 "the GPU first %llu",
-                 v(g_holds), v(g_hold_bytes) >> 20, v(g_hold_fell[kWhyNoRecord]), v(g_hold_fell[kWhyStraddle]), v(g_hold_fell[kWhyProofOff]),
-                 v(g_hold_waits));
     char after[160] = "";
     if (!g_in_place.load())
         std::snprintf(after, sizeof after, " - in place stopped at the first, and the arena with it: %llu hand-outs and %llu bindings left alone after",

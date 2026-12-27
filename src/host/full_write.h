@@ -29,6 +29,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 
 namespace full_write {
 
@@ -141,8 +142,8 @@ inline int geometry(const Input& in) {
         v[i][0] = static_cast<double>(in.pos[i][0]) / w;
         v[i][1] = static_cast<double>(in.pos[i][1]) / w;
     }
-    // One triangle (a list of 3): it holds the square.
-    if (in.prim == kPrimTriangleList && n == 3) {
+    // One triangle (a list or a strip of 3): it holds the square.
+    if ((in.prim == kPrimTriangleList || in.prim == kPrimTriangleStrip) && n == 3) {
         if (detail::cross(v[0], v[1], v[2]) == 0) return kGeometry;
         return detail::holds_square(v, 3) ? kNone : kGeometry;
     }
@@ -205,7 +206,26 @@ inline bool texel_exact(const Input& in, const float (*uv)[2]) {
     return true;
 }
 
-inline int check(const Input& in) {
+// The same under a nearest filter for an image of another size, `w` x `h`: whether every pixel's centre falls well inside one
+// of its texels, floor((x + 0.5) * w / W) across and the like down, a thirty-second of a texel and more from its edges - so
+// that neither the interpolation's rounding nor the filter's own (a coordinate to 1/256 of a texel) finds another. True of
+// three quarters of the size or of half of it; not of two thirds, where every third pixel falls on an edge.
+inline bool texel_known(const Input& in, const float (*uv)[2], std::uint32_t w, std::uint32_t h) {
+    if (!w || !h || !texel_exact(in, uv)) return false;
+    const auto inside = [](std::uint32_t size, std::uint32_t texels) {
+        const std::uint32_t period = size / std::gcd(size, texels);  // (from there on the same again)
+        for (std::uint32_t x = 0; x < period; ++x) {
+            const double at = (x + 0.5) * texels / size, part = at - std::floor(at);
+            if (part < 1.0 / 32 || part > 31.0 / 32) return false;
+        }
+        return true;
+    };
+    return inside(in.width, w) && inside(in.height, h);
+}
+
+// The state's part: whether anything but the geometry can keep a pixel of the target from being written, or make
+// what is written there depend on what was (kNone, or why not).
+inline int state(const Input& in) {
     if ((in.mask & in.channels) != in.channels) return kMask;
     if (in.blend) return kBlend;
     if (in.depth_rejects) return kDepth;
@@ -225,7 +245,11 @@ inline int check(const Input& in) {
     }
     if (in.area_w < in.width || in.area_h < in.height) return kArea;
     if (in.feedback) return kFeedback;
-    if (in.variant_unknown) return kVariant;
+    return in.variant_unknown ? kVariant : kNone;
+}
+
+inline int check(const Input& in) {
+    if (const int f = state(in); f != kNone) return f;
     if (!in.known_vs) return kShader;
     if (const int g = geometry(in); g != kNone) return g;
     return in.bytes_unknown ? kBytes : kNone;

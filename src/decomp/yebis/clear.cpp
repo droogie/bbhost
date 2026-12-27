@@ -23,12 +23,11 @@
 // game's code does, on a texture of its own on the stack.
 //
 // Two differences are ours on purpose. The view without the mask is cleared by
-// a clear token (BBHOST_YEBIS_CLEAR_TOKEN), not by the compute pass: the
+// a clear token, not by the compute pass: the
 // renderer clears the image a draw into the view draws into, in the stream's
 // order, where the pass's stores went into a texture over the same memory - a
 // dispatch and a storage image a frame, and nothing of it in a target already
-// drawn. The compute pass runs where the token found no room, and with
-// BBHOST_YEBIS_CLEAR_TOKEN=0.
+// drawn. The compute pass runs where the token found no room.
 //
 // And the one decomp/yebis/context.cpp makes for YEBIS's drains and shader
 // waits: the compute clear's wait - the game's yebis_wait_compute written
@@ -113,11 +112,9 @@ u32 call1(u64 fn, u64 a) { return static_cast<u32>(game_function<One>(fn)(a)); }
 // label in the command buffer (the exit report). Relaxed atomics, for leaves.
 std::atomic<std::uint64_t> g_compute_views{0}, g_clear_tokens{0}, g_fast_views{0}, g_token_views{0};
 
-// BBHOST_YEBIS_CLEAR_TOKEN=0: the compute pass, as the game's.
-bool g_by_token = [] {
-    const char* e = std::getenv("BBHOST_YEBIS_CLEAR_TOKEN");
-    return !(e && e[0] == '0');
-}();
+// The views without the mask cleared by token; the decomp test turns it off
+// for some cases to run the compute pass, which the token's refusals run too.
+bool g_by_token = true;
 
 // A colour component as 8-bit unorm, as the fast path makes it: 255 for
 // exactly 1, else floor(c * 256) in double, truncated to an int (the

@@ -6,13 +6,13 @@
 #   tools/build_shaders.sh [src/host/shaders/<file> ...]   (all of them by default)
 # A compute shader name.comp becomes name.spv.h (k_name_spv); a graphics
 # stage name.vert / name.frag becomes name_vert.spv.h / name_frag.spv.h
-# (k_name_vert_spv, k_name_frag_spv), each beside its source (an example plugin's,
-# examples/plugins/render_probe/render_probe.comp, by name). The presenter's and the
-# overlay's stages are not here: host/present_spv.h and host/overlay.cpp carry
-# their own words.
+# (k_name_vert_spv, k_name_frag_spv), each beside its source (a test's stages
+# among them; an example plugin's, examples/plugins/render_probe/render_probe.comp,
+# by name). The presenter's and the overlay's stages are not here:
+# host/present_spv.h and host/overlay.cpp carry their own words.
 set -eu
 cd "$(dirname "$0")/.."
-graphics="src/host/shaders/stream_selftest.vert src/host/shaders/stream_selftest.frag src/host/shaders/capture_motion.vert src/host/shaders/capture_motion.frag src/host/shaders/gbuffer_flat.frag src/host/shaders/occlusion_count.frag src/host/shaders/ssr_composite.vert src/host/shaders/ssr_composite.frag"
+graphics="src/host/shaders/stream_selftest.vert src/host/shaders/stream_selftest.frag src/host/shaders/capture_motion.vert src/host/shaders/capture_motion.frag src/host/shaders/gbuffer_flat.frag src/host/shaders/occlusion_count.frag src/host/shaders/ssr_composite.vert src/host/shaders/ssr_composite.frag src/host/shaders/post_tiles.vert src/host/shaders/glow_regions.vert src/host/shaders/glow_regions_alpha.frag tests/shaders/post_tiles_quad.vert tests/shaders/post_tiles_blur.frag tests/shaders/glow_regions_quad.vert tests/shaders/glow_regions_pass.frag tests/shaders/merge_draws_quad.vert tests/shaders/merge_draws_copy.frag tests/shaders/merge_draws_second.frag tests/shaders/merge_draws_second_half.frag tests/shaders/merge_draws_mix.frag tests/shaders/merge_draws_mix_half.frag tests/shaders/merge_draws_focus.frag tests/shaders/merge_draws_focus_half.frag"
 if [ $# -gt 0 ]; then
     sources="$*"
 else

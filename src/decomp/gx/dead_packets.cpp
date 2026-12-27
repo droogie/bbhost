@@ -660,13 +660,7 @@ GnmDeadMode gnm_dead_writer_mode(std::size_t i) {
     return i < kWriters ? static_cast<GnmDeadMode>(g_mode[i]) : GnmDeadMode::kWrite;
 }
 
-// The census of who calls them (BBHOST_CP_WRITERS=1) and the old hook
-// measurement (BBHOST_GX_DEAD_WRITERS=1) hook the game's own prologues, so
-// with either the game's versions stay.
 void decomp_gx_dead_packets_add() {
-    for (const char* hooked : {"BBHOST_CP_WRITERS", "BBHOST_GX_DEAD_WRITERS"}) {
-        if (const char* e = std::getenv(hooked); e && e[0] == '1') return;
-    }
     static void* const kOurs[kWriters] = {
         reinterpret_cast<void*>(&gnm_acquire_mem_range),
         reinterpret_cast<void*>(&dcb_acquire_mem),

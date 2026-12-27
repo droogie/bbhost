@@ -25,11 +25,6 @@
 #include <mutex>
 #include <string>
 #include <vector>
-#if defined(_WIN32)
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#endif
 
 // Addresses are Binary Ninja's (0x400000 base).
 //
@@ -338,27 +333,6 @@ GUEST_ABI std::int64_t rebuild_call_hook(std::uint64_t, const std::uint64_t* sav
     return 1;
 }
 
-// A page within a rel32 of `at`.
-void* page_near(std::uint64_t at) {
-#if defined(_WIN32)
-    const std::uint64_t reach = 0x7ff00000ull, base = at & ~0xffffull;
-    for (std::uint64_t a = base - 0x10000; a > 0x10000 && base - a < reach; a -= 0x10000)
-        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return p;
-    for (std::uint64_t a = base + 0x10000; a - base < reach; a += 0x10000)
-        if (void* p = VirtualAlloc(reinterpret_cast<void*>(a), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) return p;
-    return nullptr;
-#else
-    void* p = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
-    if (p == MAP_FAILED) return nullptr;
-    const std::int64_t d = static_cast<std::int64_t>(reinterpret_cast<std::uint64_t>(p)) - static_cast<std::int64_t>(at);
-    if (d < INT32_MIN + 0x1000ll || d > INT32_MAX - 0x1000ll) {
-        munmap(p, 0x1000);
-        return nullptr;
-    }
-    return p;
-#endif
-}
-
 bool rel32(std::uint64_t from_end, std::uint64_t to, std::uint8_t* out) {
     const std::int64_t d = static_cast<std::int64_t>(to) - static_cast<std::int64_t>(from_end);
     if (d < INT32_MIN || d > INT32_MAX) return false;
@@ -380,7 +354,7 @@ bool install_keep_stub() {
     }
     const std::uint64_t branch_to = at + 5 + static_cast<std::int8_t>(p[4]);
     const std::uint8_t jcc = p[3] == 0x74 ? 0x84 : 0x85;
-    auto* page = static_cast<std::uint8_t*>(page_near(at));
+    auto* page = static_cast<std::uint8_t*>(engine_exec_page_near(at));
     if (!page) return false;
     const auto base = reinterpret_cast<std::uint64_t>(page);
     const std::uint64_t code_at = base + 64;  // the slot at +0

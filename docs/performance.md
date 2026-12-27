@@ -15,7 +15,7 @@ CPU, and on the CPU by which thread.
 | `cp` | The command processor (`bb-cp0`), which walks those command buffers and makes the draws. |
 | `record` | The recorder (`bb-record`), which replays the draws into Vulkan. |
 | `gpu` | The GPU. |
-| `present` | The presenter (`bb-present`), which puts the frame on the screen. |
+| `present` | The presenter (`bb-present`), which puts the frame on the screen: its copy right behind the frame on the GPU, and above 60 fps its present once that has run (`src/host/present_turns.h`). |
 
 Three verdicts are not stages:
 

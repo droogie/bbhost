@@ -119,22 +119,6 @@ inline bool is_linear(std::uint32_t tiling) { return tiling == 8; }
 inline bool is_1d_thin(std::uint32_t tiling) { return tiling == 13 || tiling == 5; }
 inline bool is_2d_thin(std::uint32_t tiling) { return tiling == 14; }
 
-// The GPU's untile (host/shaders/untile.comp) reads and writes 4-byte words, so it takes elements of 4, 8 and 16 bytes -
-// and rows of one- and two-byte elements where they are whole words in both places: a linear level, its width, pitch
-// and offsets multiples of four bytes (the movies' planes, R8 and R8G8). How many of the level's elements one of the
-// shader's then stands for (its width and pitch divided by it, its element size times it): 1 for those that go as they
-// are, 0 for a level it cannot take.
-inline std::uint32_t gpu_elements_together(std::uint32_t tiling, std::uint32_t esize, std::uint32_t width_e, std::uint32_t pitch_e,
-                                           std::uint64_t src_off, std::uint64_t dst_off, std::uint64_t src_slice_bytes,
-                                           std::uint64_t dst_slice_bytes, std::uint32_t slices) {
-    if (esize == 4 || esize == 8 || esize == 16) return 1;
-    if ((esize != 1 && esize != 2) || !is_linear(tiling)) return 0;
-    const std::uint32_t n = 4 / esize;
-    if (width_e % n || pitch_e % n || ((src_off | dst_off) & 3)) return 0;
-    if (slices > 1 && ((src_slice_bytes | dst_slice_bytes) & 3)) return 0;
-    return n;
-}
-
 // 1D thick tiling: micro tiles of 8x8x4 elements; `src` points at the start
 // of the 4-slice group and `z` is the slice within it.
 inline bool untile_thick_slice(std::uint8_t* dst, const std::uint8_t* src, std::size_t src_avail, std::uint32_t width_e,
@@ -404,28 +388,6 @@ inline bool tile_slice(std::uint8_t* dst, std::size_t dst_avail, const std::uint
     }
     return false;
 }
-
-// BBHOST_TEX_DETILE, decided once the device is known: how an upload's tiled
-// bytes become its image's.
-enum class Mode : int {
-    kCpu,      // detiled on the CPU, straight into the upload's staging
-    kGpu,      // untiled by the GPU at every upload (gpu_untile.cpp), as up to v0.2.40
-    kCompare,  // the CPU's feeds the image, the GPU untiles the same bytes beside it, both compared
-};
-// `detile`: BBHOST_TEX_DETILE (cpu, gpu, compare; null or empty: unset), `gpu_untile`: BBHOST_GPU_UNTILE (an explicit
-// 1 or 2 asks for the GPU's untile, 0 for the CPU's). The CPU's is the default on every device: against the GPU's on a
-// discrete and on an integrated GPU (whose video memory is the system memory a detile and a copy cross twice) it
-// loaded no slower, lost less time to long frames after a load and held less video memory.
-inline Mode mode_from(const char* detile, const char* gpu_untile) {
-    if (detile && *detile) {
-        if (!std::strcmp(detile, "gpu") || !std::strcmp(detile, "0")) return Mode::kGpu;
-        if (!std::strcmp(detile, "compare") || !std::strcmp(detile, "2")) return Mode::kCompare;
-        if (!std::strcmp(detile, "cpu") || !std::strcmp(detile, "1")) return Mode::kCpu;
-    }
-    if (gpu_untile && *gpu_untile) return gpu_untile[0] == '0' ? Mode::kCpu : Mode::kGpu;
-    return Mode::kCpu;
-}
-inline const char* mode_name(Mode m) { return m == Mode::kGpu ? "gpu" : m == Mode::kCompare ? "compare" : "cpu"; }
 
 }  // namespace detile
 }  // namespace gpu

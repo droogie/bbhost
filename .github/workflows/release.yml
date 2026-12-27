@@ -24,7 +24,10 @@
 # (the message: "bbhost v0.2.17", a blank line, the notes verbatim).
 # The release takes them, and the server's bot posts them to the Discord's
 # #releases channel (tools/announce_release.py). A tag without notes gets
-# GitHub's generated notes and no announcement.
+# GitHub's generated notes and no announcement. A staged tag
+# (tools/tag_release.sh --staged) leaves the release as a draft, which only the
+# repository's own people see: tools/publish_releases.py publishes it, alone or
+# with others.
 #
 # Every pull request builds them too, to test the branch before it is merged:
 # the packages are artifacts of the run (kept 14 days; the PR gets a comment
@@ -211,10 +214,16 @@ jobs:
         run: |
           # The release notes are the annotated tag's message after its first
           # line (tools/tag_release.sh). A tag without them gets
-          # GitHub's generated notes and no announcement.
+          # GitHub's generated notes and no announcement. A first line that
+          # ends in "(staged)" leaves the release a draft, announced when it is
+          # published (tools/publish_releases.py, announce-release.yml).
           git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
-          if grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+          subject=$(git tag -l --format='%(contents:subject)' "$GITHUB_REF_NAME")
+          if [ "$subject" = "bbhost $GITHUB_REF_NAME (staged)" ] && grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            gh release create "$GITHUB_REF_NAME" dist/release/* --draft --title "bbhost $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+            echo "staged: a draft, neither published nor announced (tools/publish_releases.py $GITHUB_REF_NAME)"
+          elif grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
             gh release create "$GITHUB_REF_NAME" dist/release/* --title "bbhost $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
             echo "announce=1" >> "$GITHUB_OUTPUT"
           else

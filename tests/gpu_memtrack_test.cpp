@@ -67,6 +67,65 @@ const MemOwnerTotal* find(const std::vector<MemOwnerTotal>& v, const std::string
     }
     return nullptr;
 }
+
+constexpr VkMemoryPropertyFlags kLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+constexpr VkMemoryPropertyFlags kWritten = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+constexpr VkMemoryPropertyFlags kCached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
+struct Type {
+    std::uint32_t heap;
+    VkMemoryPropertyFlags flags;
+};
+// A device's memory: whether each heap is device-local, and the types.
+VkPhysicalDeviceMemoryProperties device(const std::vector<bool>& heaps, const std::vector<Type>& types) {
+    VkPhysicalDeviceMemoryProperties mp{};
+    for (const bool local : heaps) mp.memoryHeaps[mp.memoryHeapCount++].flags = local ? VK_MEMORY_HEAP_DEVICE_LOCAL_BIT : 0;
+    for (const Type& t : types) mp.memoryTypes[mp.memoryTypeCount++] = {t.flags, t.heap};
+    return mp;
+}
+
+// Where an allocation goes when the type it asked for has no room (written_host_type).
+void host_types() {
+    // NVIDIA's: host memory's first type is one the CPU cannot map; the window of video memory the CPU writes comes last.
+    const auto nvidia = device({true, false, true}, {{1, 0}, {0, kLocal}, {1, kWritten}, {1, kWritten | kCached}, {2, kLocal | kWritten}});
+    check(written_host_type(nvidia, ~0u) == 2, "NVIDIA: the first type in host memory the CPU writes");
+    check(written_host_type(nvidia, ~(1u << 2)) == 3, "a type the buffer cannot take is passed over");
+    check(written_host_type(nvidia, 1u << 4) == UINT32_MAX && written_host_type(nvidia, 1u << 0) == UINT32_MAX && written_host_type(nvidia, 0) == UINT32_MAX,
+          "never video memory, nor host memory the CPU cannot write");
+    // A driver that lists the window of video memory first.
+    const auto window_first = device({true, false}, {{0, kLocal}, {0, kLocal | kWritten}, {1, kWritten}, {1, kWritten | kCached}});
+    check(written_host_type(window_first, ~0u) == 2, "a window of video memory listed first is passed over");
+    // Host memory that is visible and not coherent: its writes would need flushing.
+    const auto flushed = device({true, false}, {{0, kLocal}, {1, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | kCached}});
+    check(written_host_type(flushed, ~0u) == UINT32_MAX, "not coherent: not taken");
+    // One heap, the machine's memory (Intel's built-in graphics, the software driver): nowhere else to go.
+    const auto one_heap = device({true}, {{0, kLocal}, {0, kLocal | kWritten}});
+    check(written_host_type(one_heap, ~0u) == UINT32_MAX, "one heap: none");
+}
+
+// BBHOST_TEST_ALLOC_FAIL: one owner's device-local allocations fail, nothing else, and nothing of them is counted.
+void failing_owner() {
+    const std::uint64_t held = bb_memory_local_bytes();
+    bb_memory_test_fail("lists");
+    {
+        MemOwner own("lists");
+        check(alloc(0, 1 * kMiB, 60) == VK_NULL_HANDLE, "the owner's in video memory fail");
+        check(alloc(1, 1 * kMiB, 61) == VK_NULL_HANDLE, "and in the window the CPU writes");
+        check(alloc(2, 1 * kMiB, 62) != VK_NULL_HANDLE, "not in host memory");
+        MemOwner inner("lists of another");
+        check(alloc(1, 1 * kMiB, 63) != VK_NULL_HANDLE, "another owner's do not");
+        bb_memory_test_fail("lists_of_another");
+        check(alloc(1, 1 * kMiB, 66) == VK_NULL_HANDLE, "a name of several words, as a run's settings write it");
+        bb_memory_test_fail("lists");
+    }
+    check(alloc(1, 1 * kMiB, 64) != VK_NULL_HANDLE, "nor those without an owner");
+    check(bb_memory_local_bytes() == held, "a failed one is not counted");
+    for (const char* none : {static_cast<const char*>(nullptr), ""}) {
+        bb_memory_test_fail(none);
+        MemOwner own("lists");
+        check(alloc(1, 1 * kMiB, 65) != VK_NULL_HANDLE, "switched off");
+    }
+}
 }  // namespace
 
 int main() {
@@ -119,6 +178,9 @@ int main() {
     check(alloc(0, 2 * kMiB, 50) != VK_NULL_HANDLE, "within the test limit");
     check(alloc(0, 3 * kMiB, 51) == VK_NULL_HANDLE, "past the test limit");
     check(bb_memory_local_bytes() == 3 * kMiB, "a refused allocation is not counted");
+
+    host_types();
+    failing_owner();
 
     bb_free_memory(VK_NULL_HANDLE, a1, nullptr, kFreeSite);
     bb_free_memory(VK_NULL_HANDLE, a2, nullptr, kFreeSite);

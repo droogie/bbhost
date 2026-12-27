@@ -50,4 +50,46 @@ inline bool pending_fill_takes(const PendingFillFor& f, std::uint64_t base, std:
     return true;
 }
 
+// A copy token from a texture with such a fill still owed to it (pending_fill_takes, for the source's resource): its
+// memory holds none of the fill, so a copy of it gives the destination stale bytes. Where the fill is zeros - the same
+// bytes in every format - and nothing else holds or reads the destination's memory, the destination takes the same
+// clear instead and nothing is copied (gpu.cpp, copy_of_owed_zero_fill_locked); else the copy goes as before. Why, for
+// the exit report.
+enum OwedCopy : int {
+    kOwedClear,       // the destination cleared as the source was, nothing copied
+    kOwedNotTexture,  // the destination is not a live texture's whole memory: copied
+    kOwedNotZero,     // the fill is not zeros (its bytes would depend on the two formats): copied
+    kOwedTarget,      // a target at or over the destination (its image is what draws read there): copied
+    kOwedTwin,        // a twin over or across the destination: copied
+    kOwedGpuWrite,    // a GPU write over the destination still to land (the clear would come before it): copied
+    kOwedGpuRead,     // a read of the destination in place still to run (it would read the clear): copied
+    kOwedWhys
+};
+struct OwedCopyAt {
+    float rgba[4] = {};          // the source's owed fill
+    bool whole_texture = false;  // the destination is a live GX texture's whole memory
+    bool target = false, twin = false, gpu_write = false, gpu_read = false;
+};
+inline int owed_copy_decide(const OwedCopyAt& c) {
+    if (!c.whole_texture) return kOwedNotTexture;
+    for (float v : c.rgba) {
+        if (v != 0.0f) return kOwedNotZero;
+    }
+    if (c.target) return kOwedTarget;
+    if (c.twin) return kOwedTwin;
+    if (c.gpu_write) return kOwedGpuWrite;
+    if (c.gpu_read) return kOwedGpuRead;
+    return kOwedClear;
+}
+inline const char* owed_copy_why_name(int why) {
+    static const char* const kName[kOwedWhys] = {"cleared their destination as the source was",
+                                                 "copied: not into a texture's whole memory",
+                                                 "copied: not zeros",
+                                                 "copied: a target at or over the destination",
+                                                 "copied: a twin over the destination",
+                                                 "copied: a GPU write over the destination still to land",
+                                                 "copied: a read of the destination in place still to run"};
+    return why >= 0 && why < kOwedWhys ? kName[why] : "?";
+}
+
 }  // namespace gpu

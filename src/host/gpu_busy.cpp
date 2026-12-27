@@ -59,6 +59,12 @@
 // timestamp (the profiler resets 8,192 there): no device feature to enable,
 // and nothing on the host between the read and the next use.
 //
+// A picture's way to the screen. The presenter's copy of a frame runs behind
+// whatever the game queued after that frame, or on a queue of its own: how long
+// after the frame's last command buffer the copy had run is the delay the
+// player gets on top of the frame's own, and the 300-flip line gives its mean
+// and its longest ("a picture ready N ms after its frame").
+//
 // Read in: the `frames:` line (BBHOST_FRAME_STATS: `; gpu busy N ms/s (P%)`),
 // the FPS counter (host setting fps_counter: `GPU P%`), and a `gpu busy:`
 // line in the 300-flip report. BBHOST_GPU_BUSY=0 turns all of it off.
@@ -66,6 +72,7 @@
 #include "host/gpu_internal.h"
 #include "host/gxvk_lists.h"
 #include "host/gxvk_rest.h"
+#include "host/present_slots.h"
 #include "host/settings.h"
 #include "log.h"
 
@@ -75,8 +82,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace gpu {
@@ -121,13 +130,23 @@ struct Meter {
     std::uint64_t src_end[kSources] = {}, src_busy[kSources] = {}, spans[kSources] = {};
     std::uint64_t unreadable = 0, early = 0;
     std::chrono::steady_clock::time_point started{};  // when it was turned on
+    // The copies' delay: a submission's end by the timeline value it signals
+    // (its serial + 1), and the copies whose frame's end is not read yet - a
+    // game slot is read up to 16 submissions after it ran.
+    struct End {
+        std::uint64_t value = ~0ull, t1 = 0;
+    };
+    End ends[64], copies[16];
+    unsigned next_copy = 0;
+    std::uint64_t late = 0, late_n = 0, late_most = 0;  // since the last report
 };
 Meter g_meter;
 
-// The presenter's pair: it has one command buffer, and waits for its fence
-// before recording it again.
-VkQueryPool g_present_pool = VK_NULL_HANDLE;
-std::atomic<bool> g_present_written{false};
+// The presenter's pairs, one a slot (host/present_slots.h): it has a command
+// buffer a slot, and waits for the slot's fence before recording it again.
+VkQueryPool g_present_pools[present_slots::kMost] = {};
+bool g_present_written[present_slots::kMost] = {};  // the presenting thread's alone
+std::uint64_t g_present_frame[present_slots::kMost] = {};  // the timeline value its frame was done at (~0: not a new frame); as above
 
 std::uint64_t unwrap_locked(Meter& m, std::uint64_t raw) {
     raw &= m.mask;
@@ -176,9 +195,35 @@ void drain_locked(Meter& m) {
     if (i) m.pending.erase(m.pending.begin(), m.pending.begin() + static_cast<std::ptrdiff_t>(i));
 }
 
+// The end of a submission (`source` kGame) or of a frame's copy, by the timeline value the frame was done at.
+void note_end_locked(Meter& m, int source, std::uint64_t value, std::uint64_t t1) {
+    const auto pair_up = [&m](std::uint64_t frame, std::uint64_t copy) {
+        const std::uint64_t d = copy > frame ? copy - frame : 0;
+        m.late += d;
+        m.late_most = std::max(m.late_most, d);
+        ++m.late_n;
+    };
+    Meter::End& e = m.ends[value % std::size(m.ends)];
+    if (source == kPresenter) {
+        if (e.value == value) {
+            pair_up(e.t1, t1);
+        } else {
+            m.copies[m.next_copy++ % std::size(m.copies)] = {value, t1};
+        }
+        return;
+    }
+    e = {value, t1};
+    for (Meter::End& c : m.copies) {
+        if (c.value != value) continue;
+        pair_up(t1, c.t1);
+        c.value = ~0ull;
+    }
+}
+
 // A command buffer of `source` is done: its two raw timestamps, or `ok`
-// false when they could not be read (a lost device).
-void deliver(int source, std::uint64_t raw0, std::uint64_t raw1, bool ok) {
+// false when they could not be read (a lost device). `value`: note_end_locked's
+// (~0: none).
+void deliver(int source, std::uint64_t raw0, std::uint64_t raw1, bool ok, std::uint64_t value = ~0ull) {
     Meter& m = g_meter;
     std::lock_guard<std::mutex> lk(m.mu);
     if (m.out[source] > 0) --m.out[source];
@@ -197,6 +242,7 @@ void deliver(int source, std::uint64_t raw0, std::uint64_t raw1, bool ok) {
             m.pending.insert(it, s);
             m.delivered[source] = true;
             m.last_start[source] = std::max(m.last_start[source], s.t0);
+            if (value != ~0ull) note_end_locked(m, source, value, s.t1);
         }
     } else {
         ++m.unreadable;
@@ -256,11 +302,15 @@ void busy_init_locked() {
     }
     bool made = true;
     for (int k = 0; k < g.slot_count && made; ++k) made = (g.slots[k].busy_pool = make_pair_pool()) != VK_NULL_HANDLE;
-    if (made) made = (g_present_pool = make_pair_pool()) != VK_NULL_HANDLE;
+    for (VkQueryPool& p : g_present_pools) made = made && (p = make_pair_pool()) != VK_NULL_HANDLE;
     if (!made) {
         for (int k = 0; k < g.slot_count; ++k) {
             if (g.slots[k].busy_pool) vkDestroyQueryPool(g.device, g.slots[k].busy_pool, nullptr);
             g.slots[k].busy_pool = VK_NULL_HANDLE;
+        }
+        for (VkQueryPool& p : g_present_pools) {
+            if (p) vkDestroyQueryPool(g.device, p, nullptr);
+            p = VK_NULL_HANDLE;
         }
         host_log("gpu: busy meter off: no timestamp query pool");
         return;
@@ -368,7 +418,7 @@ void busy_retired_locked(Gpu::Slot& sl, bool ok) {
         }
     }
     sl.busy_upload = false;
-    deliver(kGame, ts[0], ts[1], have);
+    deliver(kGame, ts[0], ts[1], have, sl.serial + 1);
 }
 
 }  // namespace gpu
@@ -376,25 +426,29 @@ void busy_retired_locked(Gpu::Slot& sl, bool ok) {
 using namespace gpu;
 
 void host_gpu_busy_present_begin(void* cmd) {
-    if (!g.busy || !g_present_pool) return;
+    const VkQueryPool pool = g_present_pools[present_slots::current];
+    if (!g.busy || !pool) return;
     const auto c = static_cast<VkCommandBuffer>(cmd);
-    vkCmdResetQueryPool(c, g_present_pool, 0, 2);
-    vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_present_pool, 0);
+    vkCmdResetQueryPool(c, pool, 0, 2);
+    vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, 0);
 }
 
-void host_gpu_busy_present_end(void* cmd) {
-    if (!g.busy || !g_present_pool) return;
-    vkCmdWriteTimestamp(static_cast<VkCommandBuffer>(cmd), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_present_pool, 1);
-    g_present_written.store(true, std::memory_order_relaxed);
+void host_gpu_busy_present_end(void* cmd, std::uint64_t frame_value) {
+    const VkQueryPool pool = g_present_pools[present_slots::current];
+    if (!g.busy || !pool) return;
+    vkCmdWriteTimestamp(static_cast<VkCommandBuffer>(cmd), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 1);
+    g_present_written[present_slots::current] = true;
+    g_present_frame[present_slots::current] = frame_value;
     std::lock_guard<std::mutex> lk(g_meter.mu);
     ++g_meter.out[kPresenter];
 }
 
-void host_gpu_busy_present_done() {
-    if (!g_present_written.exchange(false, std::memory_order_relaxed)) return;
+void host_gpu_busy_present_done(unsigned slot) {
+    if (slot >= present_slots::kMost || !g_present_written[slot]) return;
+    g_present_written[slot] = false;
     std::uint64_t ts[2] = {0, 0};
-    const bool have = read_pair(g_present_pool, ts);
-    deliver(kPresenter, ts[0], ts[1], have);
+    const bool have = read_pair(g_present_pools[slot], ts);
+    deliver(kPresenter, ts[0], ts[1], have, g_present_frame[slot]);
 }
 
 GpuBusy host_gpu_busy() {
@@ -421,11 +475,16 @@ std::string host_gpu_busy_report() {
     const auto t = std::chrono::steady_clock::now();
     const double secs = started ? std::chrono::duration<double>(t - last_t).count() : 0.0;
     started = true;
-    std::uint64_t unreadable = 0, early = 0;
+    std::uint64_t unreadable = 0, early = 0, late = 0, late_n = 0, late_most = 0;
+    double tick_ns = 1.0;
     {
         std::lock_guard<std::mutex> lk(g_meter.mu);
         unreadable = g_meter.unreadable;
         early = g_meter.early;
+        tick_ns = g_meter.tick_ns;
+        late = std::exchange(g_meter.late, 0);
+        late_n = std::exchange(g_meter.late_n, 0);
+        late_most = std::exchange(g_meter.late_most, 0);
     }
     std::string r;
     if (now.on && secs >= 0.5) {  // not the first flips' reports, a few ms apart
@@ -441,6 +500,11 @@ std::string host_gpu_busy_report() {
                       static_cast<unsigned long long>(now.presents - last.presents), static_cast<unsigned long long>(unreadable),
                       static_cast<unsigned long long>(early));
         r = buf;
+        if (late_n) {
+            std::snprintf(buf, sizeof(buf), "; a picture ready %.1f ms after its frame (the longest %.1f)",
+                          static_cast<double>(late) * tick_ns / 1e6 / static_cast<double>(late_n), static_cast<double>(late_most) * tick_ns / 1e6);
+            r += buf;
+        }
     }
     last = now;
     last_t = t;

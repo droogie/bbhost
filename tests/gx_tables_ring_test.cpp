@@ -47,13 +47,14 @@ void guard_test() {
     struct Placed {
         std::uint64_t at, bytes, serial;
     };
-    for (int pass = 0; pass < 2; ++pass) {
+    // The sizes its rule gives, the largest BBHOST_GX_RING_MB may ask for, and a small one; the placements in proportion.
+    for (const std::uint64_t end : {Guard::kBytes, Guard::kChunkedBytes, Guard::kMostBytes, Guard::kSegment * 8}) {
         Guard g;
-        if (pass == 1) g.end = gx_ring::kRingBytes - (16ull << 20);  // (the pool's arena carved off)
+        g.end = end;
         std::uint64_t open = 0, completed = 0, waits = 0, parts_stopped = 0, placed = 0;
         std::deque<Placed> live;                    // placements of recordings not run yet, in order
         std::multimap<std::uint64_t, Placed> by_at;  // the same by where they are
-        constexpr std::uint64_t kLongest = 16ull << 20;
+        const std::uint64_t large = (end >> 7) & ~std::uint64_t{15}, longest = 16 * large;  // (an eighth of the ring)
         const auto ran = [&](std::uint64_t s) { return completed > s; };
         bool in_part = false;
         const auto wait = [&](std::uint64_t s) {
@@ -63,10 +64,10 @@ void guard_test() {
             ++waits;
         };
         for (int step = 0; step < 240000; ++step) {
-            const int phase = (step / 20000) % 4;  // small tables; chunks; recordings of tens of MiB; a GPU far behind
-            const std::uint64_t bytes = phase == 2 && rng() % 8 == 0 ? (1 + rng() % 16) << 20
-                                        : phase == 1                ? 64 << 10
-                                                                    : 16 * (1 + rng() % 1024);
+            const int phase = (step / 20000) % 4;  // small tables; chunks; recordings the size of the ring; a GPU far behind
+            const std::uint64_t bytes = phase == 2 && rng() % 8 == 0 ? (1 + rng() % 16) * large
+                                        : phase == 1                ? (end >> 11) & ~std::uint64_t{15}
+                                                                    : 16 * (1 + rng() % (end >> 17));
             const std::uint64_t align = std::uint64_t{8} << (rng() % 6);
             const bool part = rng() % 5 == 0;
             Guard before = g;
@@ -90,7 +91,7 @@ void guard_test() {
             for (auto it = by_at.lower_bound(at + bytes); it != by_at.begin();) {
                 --it;
                 const Placed& p = it->second;
-                if (p.at + kLongest <= at) break;
+                if (p.at + longest <= at) break;
                 if (p.serial < completed || p.serial == open) continue;  // (run, or the same recording's: never overlapping)
                 check(!(p.at < at + bytes && at < p.at + p.bytes), "bytes a recording not run yet holds handed out again", at, p.serial);
             }
@@ -112,11 +113,28 @@ void guard_test() {
             }
         }
         check(waits > 0 && parts_stopped > 0 && g.laps > 20, "the test met waits, part refusals and laps", waits, g.laps);
+        check(g.overruns == 0, "no recording longer than a lap here", g.overruns, end);
         std::printf("gx_tables_ring_test: guard (end %llu MiB): %llu placements, %llu laps, %llu waits, %llu part refusals\n",
                     static_cast<unsigned long long>(g.end >> 20), static_cast<unsigned long long>(placed),
                     static_cast<unsigned long long>(g.laps), static_cast<unsigned long long>(waits),
                     static_cast<unsigned long long>(parts_stopped));
     }
+}
+
+// A recording longer than a lap - nothing to wait for - is counted, and a run part's draw stops there.
+void overrun_test() {
+    using gx_ring::Guard;
+    Guard g;
+    g.end = Guard::kSegment * 2;
+    int waits = 0;
+    const auto ran = [](std::uint64_t) { return false; };
+    const auto wait = [&](std::uint64_t) { ++waits; };
+    for (int k = 0; k < 4; ++k) check(g.take(Guard::kSegment / 2, 16, 5, false, ran, wait) != Guard::kNone, "a lap of recording 5", k, 0);
+    check(g.overruns == 0 && waits == 0, "a lap alone overruns nothing", g.overruns, waits);
+    check(g.take(64, 16, 5, true, ran, wait) == Guard::kNone && g.overruns == 0, "a part stops at the wrap", g.overruns, 0);
+    check(g.take(64, 16, 5, false, ran, wait) == 0 && g.overruns == 1 && waits == 0, "recording 5 over its own first lap: counted", g.overruns, waits);
+    check(g.take(64, 16, 6, false, ran, wait) == 64 && g.overruns == 1 && waits == 0, "the same segment, the same lap: neither", g.overruns, waits);
+    check(g.take(Guard::kSegment, 16, 7, false, ran, wait) == 128 && g.overruns == 1 && waits == 1, "the next segment: recording 5 waited for", g.overruns, waits);
 }
 
 void arena_test() {
@@ -324,6 +342,7 @@ void arena_rules_test() {
 
 int main() {
     guard_test();
+    overrun_test();
     arena_rules_test();
     arena_test();
     std::printf("gx_tables_ring_test: %d failures\n", g_failures.load());

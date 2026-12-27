@@ -735,7 +735,7 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
                  static_cast<unsigned long long>(now.transfers - last.transfers),
                  static_cast<unsigned long long>(now.transfer_batches - last.transfer_batches), hle_gnm_flush_reasons().c_str());
         {
-            // The labels over the window: the GPU's fills into guest memory (BBHOST_LABEL_LANDING=0, Windows' default)
+            // The labels over the window: the GPU's fills into guest memory (BBHOST_LABEL_LANDING=0)
             // by what they write, the writes the host landed, and the host completions stored in their place.
             static GpuLabelCounts last_l{};
             static DecompGxReclaimCounts last_r{};
@@ -863,6 +863,10 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
         if (const std::string r = hle_fs_overlay_report(); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = rebirth_report(); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = graphics_glare_report(); !r.empty()) host_log("  %s", r.c_str());
+        if (const std::string r = unread_maps_report(); !r.empty()) host_log("  %s", r.c_str());
+        if (const std::string r = host_gpu_post_tiles_report(false); !r.empty()) host_log("  %s", r.c_str());
+        if (const std::string r = host_gpu_glow_regions_report(false); !r.empty()) host_log("  %s", r.c_str());
+        if (const std::string r = host_gpu_merge_draws_report(); !r.empty()) host_log("  %s", r.c_str());
         // The sound thread's passes against the frames, while its wake or its
         // census is placed (engine/sound_wake.h).
         if (const std::string r = sound_wake_report(); !r.empty()) host_log("  %s", r.c_str());

@@ -61,7 +61,8 @@
 // outside its lock is the in-game HUD's, by its update (0x1ff7c20), an EzWork
 // job queued beside the movies' Advance jobs that drives the HUD movie
 // through GFx's Value API. The update now runs under its movie wrapper's
-// lock, as the movie's own jobs run theirs (run_locked below; the hook is in
+// lock, as the movie's own jobs run theirs, from a new movie's first frame on
+// (handle_wrapper and run_locked below; the hook is in
 // engine/sf_text_layout.cpp). Logged as "sf lock:". The guard stays as the
 // check behind it.
 
@@ -232,12 +233,15 @@ bool is_entry_link(std::uint64_t link, std::uint64_t snap, Readable readable) {
 // (`snap`), linked as addToPropagate (0x482a40) links one. The old list's
 // head is neither read nor written: its snapshot may be gone. Returns how
 // many entries were moved; 0 when the entry is on the live list or on none,
-// or its list does not walk back to one head both ways (left as it is).
+// or its list does not walk back to one head both ways (left as it is). The
+// entry was noted at an earlier change of the menu's: its page may have gone
+// to something else since, so it has to lie on one of the snapshot's as its
+// neighbours do.
 template <typename Readable>
 int restrand(std::uint64_t entry, std::uint64_t snap, Readable readable) {
     constexpr int kMax = 64;
     const std::uint64_t link = entry + kEntryPropagate;
-    if (!snap || !readable(link, 16) || !readable(snap + kSnapshotPropagate, 16)) return 0;
+    if (!snap || !is_entry_link(link, snap, readable) || !readable(snap + kSnapshotPropagate, 16)) return 0;
     const std::uint64_t live = snap + kSnapshotPropagate;
     if (rd(link) == 0) return 0;  // on no list
     std::uint64_t members[2 * kMax + 1];
@@ -308,6 +312,23 @@ int destrand(std::uint64_t published, std::uint64_t next, Readable readable) {
 template <class Readable>
 bool wrapper_stale(std::uint64_t movie, std::uint64_t wrapper, Readable readable) {
     return !wrapper || !readable(wrapper + 0x18, 8) || rd(wrapper + 0x18) != movie;
+}
+
+// The wrapper a movie's handle names. What loads a movie for the menus keeps
+// it by a handle: an object (vtable 0x5736b50) with the movie at +0x10 and its
+// wrapper, held while the handle lives, at +0x30, handed on as its second
+// base at +8 (vtable 0x5736b70: one slot, the movie). The in-game HUD's item
+// holds such a handle, so the wrapper is known before the movie's first
+// Advance - which is when the table below learns of it. An object of another
+// class (0x5736b30) hands on the same base and may keep something else there:
+// it counts only when it is a wrapper (`vtable`) that holds this very movie.
+// 0 when the handle names none.
+constexpr std::uint64_t kHandleWrapper = 0x28;  // from the base handed on
+template <class Readable>
+std::uint64_t handle_wrapper(std::uint64_t handle, std::uint64_t movie, std::uint64_t vtable, Readable readable) {
+    if (!movie || !readable(handle + kHandleWrapper, 8)) return 0;
+    const std::uint64_t w = rd(handle + kHandleWrapper);
+    return readable(w, 0x48) && rd(w) == vtable && rd(w + 0x18) == movie ? w : 0;
 }
 
 // The table of movie wrappers seen (engine/sf_text_layout.cpp): an entry a

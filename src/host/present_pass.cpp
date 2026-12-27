@@ -1,9 +1,11 @@
 // The presenter's one pass over the swapchain image (host/present_pass.h).
-// One pipeline, one descriptor set for the display image, dynamic rendering
-// so nothing has to follow the swapchain's images but their views.
+// One pipeline, a descriptor set for the display image (one a picture under
+// way), dynamic rendering so nothing has to follow the swapchain's images but
+// their views.
 
 #include "host/present_pass.h"
 
+#include "host/present_slots.h"
 #include "host/present_spv.h"
 #include "log.h"
 
@@ -17,12 +19,13 @@ VkPipelineLayout g_layout = VK_NULL_HANDLE;
 VkPipeline g_pipeline = VK_NULL_HANDLE;
 VkSampler g_sampler = VK_NULL_HANDLE;
 VkDescriptorPool g_pool = VK_NULL_HANDLE;
-VkDescriptorSet g_set = VK_NULL_HANDLE;
+// A set and a view for each picture whose copy can be under way (host/present_slots.h).
+VkDescriptorSet g_sets[present_slots::kMost] = {};
 // The display image's view for this frame. Made each frame, as FSR's is: the
 // game's display images are render targets the renderer re-creates when the
 // picture's size changes, and a view kept across frames could outlive its
 // image (a handle the driver then hands to the next image made).
-VkImageView g_source_view = VK_NULL_HANDLE;
+VkImageView g_source_views[present_slots::kMost] = {};
 // The last source format asked about, and whether it filters linearly.
 VkFormat g_checked = VK_FORMAT_UNDEFINED;
 bool g_checked_ok = false;
@@ -61,17 +64,19 @@ bool build(VkDevice device) {
     sci.maxLod = 0.0f;
     if (vkCreateSampler(device, &sci, nullptr, &g_sampler) != VK_SUCCESS) return false;
 
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, present_slots::kMost};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 1;
+    dpci.maxSets = present_slots::kMost;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &ps;
     if (vkCreateDescriptorPool(device, &dpci, nullptr, &g_pool) != VK_SUCCESS) return false;
+    VkDescriptorSetLayout layouts[present_slots::kMost];
+    for (VkDescriptorSetLayout& l : layouts) l = g_dsl;
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dsai.descriptorPool = g_pool;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &g_dsl;
-    if (vkAllocateDescriptorSets(device, &dsai, &g_set) != VK_SUCCESS) return false;
+    dsai.descriptorSetCount = present_slots::kMost;
+    dsai.pSetLayouts = layouts;
+    if (vkAllocateDescriptorSets(device, &dsai, g_sets) != VK_SUCCESS) return false;
 
     VkShaderModule vs = make_module(device, present_spv::kVert, sizeof(present_spv::kVert) / 4);
     VkShaderModule fs = make_module(device, present_spv::kFrag, sizeof(present_spv::kFrag) / 4);
@@ -162,17 +167,19 @@ bool present_pass_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_f
 
 void present_pass_shutdown(VkDevice device) {
     if (!device) return;
-    if (g_source_view) vkDestroyImageView(device, g_source_view, nullptr);
+    for (VkImageView& v : g_source_views) {
+        if (v) vkDestroyImageView(device, v, nullptr);
+        v = VK_NULL_HANDLE;
+    }
     if (g_pipeline) vkDestroyPipeline(device, g_pipeline, nullptr);
     if (g_layout) vkDestroyPipelineLayout(device, g_layout, nullptr);
     if (g_pool) vkDestroyDescriptorPool(device, g_pool, nullptr);
     if (g_dsl) vkDestroyDescriptorSetLayout(device, g_dsl, nullptr);
     if (g_sampler) vkDestroySampler(device, g_sampler, nullptr);
-    g_source_view = VK_NULL_HANDLE;
     g_pipeline = VK_NULL_HANDLE;
     g_layout = VK_NULL_HANDLE;
     g_pool = VK_NULL_HANDLE;
-    g_set = VK_NULL_HANDLE;
+    for (VkDescriptorSet& s : g_sets) s = VK_NULL_HANDLE;
     g_dsl = VK_NULL_HANDLE;
     g_sampler = VK_NULL_HANDLE;
     g_device = VK_NULL_HANDLE;
@@ -186,11 +193,13 @@ bool present_pass_begin(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, 
                         const PresentSource* src, const float clear[4]) {
     if (!g_pipeline || !dst_view) return false;
     if (src && (!src->image || !src->width || !src->height || !src->w || !src->h || !source_filters(src->format))) return false;
-    // Last frame's view: its commands are done (the caller waited for the
-    // presenter's fence).
-    if (g_source_view) {
-        vkDestroyImageView(g_device, g_source_view, nullptr);
-        g_source_view = VK_NULL_HANDLE;
+    // The slot's last view: its commands are done (the caller waited for the
+    // slot's fence).
+    VkImageView& view = g_source_views[present_slots::current];
+    const VkDescriptorSet set = g_sets[present_slots::current];
+    if (view) {
+        vkDestroyImageView(g_device, view, nullptr);
+        view = VK_NULL_HANDLE;
     }
     if (src) {
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -198,13 +207,13 @@ bool present_pass_begin(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, 
         vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         vci.format = src->format;  // the blit's conversions: an sRGB target decodes, as it did
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(g_device, &vci, nullptr, &g_source_view) != VK_SUCCESS) {
-            g_source_view = VK_NULL_HANDLE;
+        if (vkCreateImageView(g_device, &vci, nullptr, &view) != VK_SUCCESS) {
+            view = VK_NULL_HANDLE;
             return false;
         }
-        VkDescriptorImageInfo dii{g_sampler, g_source_view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo dii{g_sampler, view, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstSet = g_set;
+        w.dstSet = set;
         w.descriptorCount = 1;
         w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         w.pImageInfo = &dii;
@@ -248,7 +257,7 @@ bool present_pass_begin(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, 
     vkCmdBeginRendering(cmd, &ri);
     if (src) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &g_set, 0, nullptr);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &set, 0, nullptr);
         const VkViewport vp{static_cast<float>(shown.offset.x), static_cast<float>(shown.offset.y), static_cast<float>(shown.extent.width),
                             static_cast<float>(shown.extent.height), 0.0f, 1.0f};
         vkCmdSetViewport(cmd, 0, 1, &vp);

@@ -1,17 +1,14 @@
-// Stage 4b.1a (host/gxvk_lists.h): the pool that looks ahead of the command
-// processor at each GX-native draw a GX thread has stored, through the caches'
-// reader paths (host/cache_rw.h), and the command processor's compare of its
-// own answers with the pool's (BBHOST_GXVK_LISTS=2).
+// The pool (host/gxvk_lists.h): host threads that commit each GX-native draw
+// a GX thread has stored ahead of the command processor (render.cpp
+// lists_commit, through the caches' reader paths, host/cache_rw.h) and cut
+// each list a GX context finished into segments (lists_segment), and their
+// duty (host/gxvk_rest.h).
 //
 // The feed: the recording thread, once it has stored a draw's slot, puts the
-// token's id on a ring (draw_stored). A pool thread takes the next id, holds
-// the slot for reading (hle_gx_native_pin: the command processor's take waits
-// for it), runs the draw's lookups under the shared lock (render.cpp
-// lists_look_draw), writes its answers into the record of the same index as
-// the slot, and gives the slot back. The record of token `id` is written only
-// while its slot is held and read by the command processor only after it took
-// the slot, and the next token of that index cannot be stored before the
-// command processor released this one: the slot's state orders every access.
+// token's id on a ring (draw_stored); a list's close puts the list's. A pool
+// thread takes the next id and commits the draw - holding the slot for reading
+// while it copies it (hle_gx_native_pin_copy: the command processor's take
+// waits for it) - or cuts the list.
 #include "host/gxvk_list_token.h"
 #include "host/gxvk_lists.h"
 #include "host/gxvk_lists_internal.h"
@@ -53,25 +50,11 @@
 
 namespace gxvk_lists {
 
-thread_local constinit bool t_cp_look = false;
-const unsigned g_look_every = [] {
-    const char* e = std::getenv("BBHOST_GXVK_LISTS_SAMPLE");
-    const long n = e ? std::strtol(e, nullptr, 10) : 1;
-    return static_cast<unsigned>(n < 1 ? 1 : n > 4096 ? 4096 : n);
-}();
-
 namespace {
 
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using ull = unsigned long long;
-
-static_assert(static_cast<int>(kLookProgram) == cache_rw::kPrograms && static_cast<int>(kLookFetch) == cache_rw::kFetch &&
-                  static_cast<int>(kLookPaths) == cache_rw::kPaths && static_cast<int>(kLookPlan) == cache_rw::kPlans &&
-                  static_cast<int>(kLookView) == cache_rw::kViews && static_cast<int>(kLookSampler) == cache_rw::kSamplers &&
-                  static_cast<int>(kLookKinds) == cache_rw::kCaches,
-              "a lookup's kind is its cache");
-const char* const kKindName[kLookKinds] = {"programs", "fetch shaders", "translations", "stage plans", "views", "samplers"};
 
 void pause() {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -79,12 +62,6 @@ void pause() {
 #endif
 }
 
-// A counter one thread writes and the report reads.
-struct Count {
-    std::atomic<u64> n{0};
-    void add(u64 k = 1) { n.store(n.load(std::memory_order_relaxed) + k, std::memory_order_relaxed); }
-    u64 get() const { return n.load(std::memory_order_relaxed); }
-};
 // A counter several threads write.
 struct Shared {
     std::atomic<u64> n{0};
@@ -242,29 +219,6 @@ std::string late_text(const gxvk_rest::State& s) {
     return b;
 }
 
-// ---- the answers -----------------------------------------------------------
-// One record per token slot (the slot ring's size and index).
-constexpr u64 kLookSlots = 16384;
-struct LookRecord {
-    u64 id = 0;
-    u64 gen[cache_rw::kCaches] = {};
-    LookSink sink;
-};
-std::atomic<LookRecord*> g_look{nullptr};
-
-// The pool's counts (its threads').
-Shared g_looked, g_late, g_lost, g_look_ns;
-Shared g_kind_looked[kLookKinds], g_kind_found[kLookKinds];
-
-// The command processor's (compare mode).
-Count g_cmp_draws, g_cmp_no_record, g_cmp_empty, g_cmp_lost;
-// equal; not made yet (the pool found none, and the cache was written since); missed (the pool found none, and
-// nothing was written between: a reader path that does not see an entry the command processor's does); changed
-// since; different (both found one, nothing written between: must stay 0); the pool's only.
-enum { kEqual, kNotMade, kMissed, kChanged, kDifferent, kPoolOnly, kClasses };
-Count g_cmp[kLookKinds][kClasses];
-std::atomic<int> g_diff_logs{0}, g_miss_logs{0};
-
 // ---- the pool's threads ------------------------------------------------------
 std::once_flag g_started;
 // The pool's parking: its threads sleep on g_park_cv while the feed is empty, counted in g_sleepers, which a
@@ -280,35 +234,6 @@ std::atomic<u64> g_next_report{0};
 
 void report_line(bool at_exit);
 
-void look(u64 id) {
-    GxDrawObjects o;
-    const GpuDrawInputs* in = hle_gx_native_pin(id, &o);
-    if (!in) {
-        g_late.add();  // the command processor took it first, or its slot moved on
-        return;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    LookRecord& r = g_look.load(std::memory_order_relaxed)[id & (kLookSlots - 1)];  // made before the pool's threads
-    r.sink.n = 0;
-    r.sink.lost = 0;
-    {
-        cache_rw::Read rd;
-        for (int c = 0; c < cache_rw::kCaches; ++c) r.gen[c] = cache_rw::gen(c);
-        gpu::lists_look_draw(*in, o, r.sink);
-    }
-    r.id = id;
-    hle_gx_native_unpin(id);
-    g_looked.add();
-    if (r.sink.lost) g_lost.add(r.sink.lost);
-    for (u32 i = 0; i < r.sink.n; ++i) {
-        const int kind = static_cast<int>(r.sink.e[i].key >> 56);
-        if (kind >= kLookKinds) continue;
-        g_kind_looked[kind].add();
-        if (r.sink.e[i].answer) g_kind_found[kind].add();
-    }
-    g_look_ns.add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
-}
-
 void pool_main_loop(int index);
 void pool_main(int index) {
     char name[16];
@@ -318,7 +243,7 @@ void pool_main(int index) {
     host_thread_place(HostThreadRole::GpuFeed, name);
     if (g_times) hw_open();
     pool_main_loop(index);
-    if (splice()) gpu::lists_thread_end();  // its statistics merged (the exit's lines come after the join)
+    gpu::lists_thread_end();  // its statistics merged (the exit's lines come after the join)
 }
 void pool_main_loop(int index) {
     unsigned idle = 0;
@@ -340,9 +265,8 @@ void pool_main_loop(int index) {
                 g_sleepers.fetch_add(1, std::memory_order_seq_cst);
                 if (g_feed_next.load(std::memory_order_seq_cst) >= g_feed_pos.load(std::memory_order_seq_cst) &&
                     !g_stop.load(std::memory_order_acquire))
-                    g_park_cv.wait_for(lk, resting()   ? std::chrono::microseconds(100000)  // (nothing is fed meanwhile)
-                                           : segments() ? std::chrono::microseconds(500)
-                                                        : std::chrono::microseconds(2000));
+                    g_park_cv.wait_for(lk, resting() ? std::chrono::microseconds(100000)  // (nothing is fed meanwhile)
+                                                     : std::chrono::microseconds(500));
                 g_sleepers.fetch_sub(1, std::memory_order_seq_cst);
                 idle = 0;
                 if (p0) {
@@ -395,16 +319,12 @@ void pool_main_loop(int index) {
             list_token::publish(program);
             continue;
         }
-        if (splice()) {
-            // The slot two entries on - the other pool thread most likely takes the next - asked for while this draw
-            // is committed: a GX thread's core wrote its lines, and the copy that starts a commit waited for them.
-            const Feed& ahead = g_feed[(pos + 2) & (kFeed - 1)];
-            if (ahead.seq.load(std::memory_order_relaxed) == pos + 3 && ahead.kind.load(std::memory_order_relaxed) == detail::kFeedDraw)
-                hle_gx_native_prefetch(ahead.id.load(std::memory_order_relaxed), false);
-            gpu::lists_commit(id);  // stage 4b.1b
-        } else {
-            look(id);
-        }
+        // The slot two entries on - the other pool thread most likely takes the next - asked for while this draw is
+        // committed: a GX thread's core wrote its lines, and the copy that starts a commit waited for them.
+        const Feed& ahead = g_feed[(pos + 2) & (kFeed - 1)];
+        if (ahead.seq.load(std::memory_order_relaxed) == pos + 3 && ahead.kind.load(std::memory_order_relaxed) == detail::kFeedDraw)
+            hle_gx_native_prefetch(ahead.id.load(std::memory_order_relaxed), false);
+        gpu::lists_commit(id);  // stage 4b.1b
     }
 }
 
@@ -418,7 +338,6 @@ std::atomic<bool> g_off_ready{false};
 bool choose_pool_cpus(int n) {
     const char* e = std::getenv("BBHOST_GXVK_LIST_CPUS");
     if (e && std::strcmp(e, "off") == 0) return false;
-    if (!splice() && !(e && std::strcmp(e, "auto") == 0)) return false;
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return false;
@@ -459,22 +378,10 @@ bool choose_pool_cpus(int n) {
 #endif
 
 void start() {
-    g_look.store(new LookRecord[kLookSlots], std::memory_order_release);
     const int n = pool_threads();
-    if (segments()) {
-        host_log("gxvk-lists: stage 4b.2's pool: %d thread%s commit each stored GX-native draw ahead of the command processor and build "
-                 "each list's segments, which it splices with one op each (BBHOST_GXVK_LISTS=%s)",
-                 n, n == 1 ? "" : "s", segments_compare() ? "segments-compare: drawn in order too, and compared" : "segments");
-    } else if (splice()) {
-        host_log("gxvk-lists: stage 4b.1b's pool: %d thread%s commit each stored GX-native draw ahead of the command processor, which "
-                 "splices them (BBHOST_GXVK_LISTS=%s)",
-                 n, n == 1 ? "" : "s", splice_compare() ? "splice-compare: drawn in order too, and compared" : "splice");
-    } else {
-        host_log("gxvk-lists: stage 4b.1a's pool: %d thread%s look ahead of the command processor at each stored GX-native draw "
-                 "(BBHOST_GXVK_LISTS=%d%s, 1 draw in %u)",
-                 n, n == 1 ? "" : "s", pool_mode(), pool_mode() == 2 ? ": the command processor compares its answers with the pool's" : "",
-                 g_look_every);
-    }
+    host_log("gxvk-lists: stage 4b.2's pool: %d thread%s commit each stored GX-native draw ahead of the command processor and build "
+             "each list's segments, which it splices with one op each (BBHOST_GXVK_LISTS=%s)",
+             n, n == 1 ? "" : "s", segments_compare() ? "segments-compare: drawn in order too, and compared" : "segments");
 #if !defined(_WIN32)
     const bool pinned = choose_pool_cpus(n < 4 ? n : 4);
 #endif
@@ -490,44 +397,22 @@ void start() {
     g_ready.store(true, std::memory_order_release);
 }
 
-std::string pct(u64 a, u64 b) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.2f%%", b ? 100.0 * static_cast<double>(a) / static_cast<double>(b) : 0.0);
-    return buf;
-}
-
 // The counters a line reports, taken at once; the periodic lines report the last window's (the difference from
 // the previous line's), the exit line the whole run's.
 struct Snap {
-    u64 looked = 0, look_ns = 0, fed = 0, late = 0, lapped = 0, skipped = 0, lost = 0;
-    u64 kind_looked[kLookKinds] = {}, kind_found[kLookKinds] = {};
+    u64 fed = 0, lapped = 0, skipped = 0;
     u64 writes = 0, writes_waited = 0, reads = 0, reads_waited = 0;
-    u64 cmp_draws = 0, cmp_no_record = 0, cmp_empty = 0, cmp_lost = 0;
-    u64 cmp[kLookKinds][kClasses] = {};
 };
 Snap snap_now() {
     Snap n;
-    n.looked = g_looked.get();
-    n.look_ns = g_look_ns.get();
     n.fed = g_fed.load();
-    n.late = g_late.get();
     n.lapped = g_feed_lapped.get();
     n.skipped = g_feed_skipped.get();
-    n.lost = g_lost.get();
-    for (int k = 0; k < kLookKinds; ++k) {
-        n.kind_looked[k] = g_kind_looked[k].get();
-        n.kind_found[k] = g_kind_found[k].get();
-        for (int c = 0; c < kClasses; ++c) n.cmp[k][c] = g_cmp[k][c].get();
-    }
     const cache_rw::Counts c = cache_rw::counts();
     n.writes = c.writes;
     n.writes_waited = c.writes_waited;
     n.reads = c.reads;
     n.reads_waited = c.reads_waited;
-    n.cmp_draws = g_cmp_draws.get();
-    n.cmp_no_record = g_cmp_no_record.get();
-    n.cmp_empty = g_cmp_empty.get();
-    n.cmp_lost = g_cmp_lost.get();
     return n;
 }
 Snap minus(const Snap& a, const Snap& b) {
@@ -587,72 +472,23 @@ void report_line(bool at_exit) {
         g_last_snap = now;
         g_last_flip = flip;
     }
-    std::string kinds;
-    for (int k = 0; k < kLookKinds; ++k) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "%s %llu (%s found)%s", kKindName[k], static_cast<ull>(d.kind_looked[k]),
-                      pct(d.kind_found[k], d.kind_looked[k]).c_str(), k + 1 < kLookKinds ? ", " : "");
-        kinds += buf;
-    }
-    if (splice()) {
-        host_log("gxvk-lists (%s): stage 4b.1b: %s", what, host_gpu_splice_report(!at_exit).c_str());
-        if (const std::string cmp = host_gpu_splice_compare_report(); !cmp.empty()) host_log("gxvk-lists (%s): stage 4b.1b: %s", what, cmp.c_str());
-        if (const std::string frames = host_gpu_call_frames_report(); !frames.empty()) host_log("gxvk-lists (%s): frames: %s", what, frames.c_str());
-        if (segments()) {
-            host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(false).c_str());
-            host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(true).c_str());
-        }
-        if (g_times) {
-            for (int part = 0; part < 5; ++part)
-                host_log("gxvk-lists (%s): %s%s", what, host_gpu_lists_times_report(part, g_parked_ticks.get(), g_parks.get()).c_str(),
-                         part == 1 ? hw_line().c_str() : "");
-        }
-        if (g_rest_on && (g_pool_duty.rests.load(std::memory_order_relaxed) || at_exit))
-            host_log("gxvk-lists (%s): %s", what, duty_text(g_pool_duty, "the pool", resting()).c_str());
-        return;
-    }
-    host_log("gxvk-lists (%s): the pool looked at %llu draws, %.2f us a draw (fed %llu; the command processor first %llu; feed lapped "
-             "%llu, skipped %llu; answers past a record %llu); its lookups: %s; cache_rw: writes %llu (%llu waited for a reader), "
+    host_log("gxvk-lists (%s): stage 4b.1b: %s", what, host_gpu_splice_report(!at_exit).c_str());
+    if (const std::string cmp = host_gpu_splice_compare_report(); !cmp.empty()) host_log("gxvk-lists (%s): stage 4b.1b: %s", what, cmp.c_str());
+    if (const std::string frames = host_gpu_call_frames_report(); !frames.empty()) host_log("gxvk-lists (%s): frames: %s", what, frames.c_str());
+    host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(false).c_str());
+    host_log("gxvk-lists (%s): stage 4b.2: %s", what, host_gpu_segment_report(true).c_str());
+    host_log("gxvk-lists (%s): the feed: %llu draws fed (lapped %llu, skipped %llu); cache_rw: writes %llu (%llu waited for a reader), "
              "reads %llu (%llu waited for the writer)",
-             what, static_cast<ull>(d.looked), d.looked ? static_cast<double>(d.look_ns) / 1000.0 / static_cast<double>(d.looked) : 0.0,
-             static_cast<ull>(d.fed), static_cast<ull>(d.late), static_cast<ull>(d.lapped), static_cast<ull>(d.skipped),
-             static_cast<ull>(d.lost), kinds.c_str(), static_cast<ull>(d.writes), static_cast<ull>(d.writes_waited),
-             static_cast<ull>(d.reads), static_cast<ull>(d.reads_waited));
-    if (pool_mode() != 2) return;
-    std::string cmp;
-    u64 different = 0, missed = 0;
-    for (int k = 0; k < kLookKinds; ++k) {
-        char buf[200];
-        std::snprintf(buf, sizeof(buf), "%s %llu equal / %llu not made yet / %llu missed / %llu changed since / %llu different / %llu the "
-                      "pool's only%s",
-                      kKindName[k], static_cast<ull>(d.cmp[k][kEqual]), static_cast<ull>(d.cmp[k][kNotMade]), static_cast<ull>(d.cmp[k][kMissed]),
-                      static_cast<ull>(d.cmp[k][kChanged]), static_cast<ull>(d.cmp[k][kDifferent]), static_cast<ull>(d.cmp[k][kPoolOnly]),
-                      k + 1 < kLookKinds ? "; " : "");
-        cmp += buf;
-        different += d.cmp[k][kDifferent];
-        missed += d.cmp[k][kMissed];
+             what, static_cast<ull>(d.fed), static_cast<ull>(d.lapped), static_cast<ull>(d.skipped), static_cast<ull>(d.writes),
+             static_cast<ull>(d.writes_waited), static_cast<ull>(d.reads), static_cast<ull>(d.reads_waited));
+    if (g_times) {
+        for (int part = 0; part < 5; ++part)
+            host_log("gxvk-lists (%s): %s%s", what, host_gpu_lists_times_report(part, g_parked_ticks.get(), g_parks.get()).c_str(),
+                     part == 1 ? hw_line().c_str() : "");
     }
-    host_log("gxvk-lists (%s): the command processor compared %llu draws with the pool's answers (no record %llu, none to compare %llu, "
-             "its notes past %d %llu): %llu different, %llu missed; %s",
-             what, static_cast<ull>(d.cmp_draws), static_cast<ull>(d.cmp_no_record), static_cast<ull>(d.cmp_empty), 128,
-             static_cast<ull>(d.cmp_lost), static_cast<ull>(different), static_cast<ull>(missed), cmp.c_str());
+    if (g_rest_on && (g_pool_duty.rests.load(std::memory_order_relaxed) || at_exit))
+        host_log("gxvk-lists (%s): %s", what, duty_text(g_pool_duty, "the pool", resting()).c_str());
 }
-
-// The command processor's notes for the draw under way (compare mode).
-constexpr u32 kCpMost = 128;
-thread_local u64 t_cp_id = 0;
-thread_local u32 t_cp_n = 0;
-thread_local LookEntry t_cp_e[kCpMost];
-// Its notes by key, for the draw's compare: an open-addressed table whose
-// slots are told current by the draw's stamp.
-constexpr u32 kCpTable = 256;
-struct CpSlot {
-    u64 stamp = 0, key = 0, answer = 0;
-};
-thread_local CpSlot t_cp_table[kCpTable];
-thread_local u64 t_cp_stamp = 0;
-
-u32 slot_of(u64 key) { return static_cast<u32>((key * 0x9e3779b97f4a7c15ull) >> 56) & (kCpTable - 1); }
 
 }  // namespace
 
@@ -666,7 +502,7 @@ void settle(bool homes_bind, const char* homes_why, const char* refused) {
         if (env < 0) {
             // Unset: stage 4b.2's segments where the homes bind by handle (their spliced share needs them), off elsewhere.
             if (!n) {
-                host_log("gxvk-lists: segments off - %u hardware threads, the pool needs 8 or more", hw);
+                host_log("gxvk-lists: segments off - %u hardware threads, the pool needs %u or more", hw, kPoolMinCpus);
             } else if (!homes_bind) {
                 // (No why: the homes are off by their default, whose line said why and names both switches.)
                 if (homes_why) host_log("gxvk-lists: segments off - %s (BBHOST_GXVK_LISTS=segments: on all the same)", homes_why);
@@ -677,14 +513,13 @@ void settle(bool homes_bind, const char* homes_why, const char* refused) {
         } else if (env > 0 && !n) {
             host_log("gxvk-lists: BBHOST_GXVK_LISTS asks for the pool, which has no threads here (%u hardware threads): off", hw);
             mode = 0;
-        } else if (env >= 3 && !homes_bind) {
+        } else if (env > 0 && !homes_bind) {
             host_log("gxvk-lists: the homes are off (%s): most draws read a copy version and are not committed",
                      homes_why ? homes_why : "by their default here, as their line says");
         }
-        if (mode >= 3 && n && refused) {
+        if (mode && n && refused) {
             // Its threads would take each stored draw, check it (list_config_ok_locked, about 1 us) and refuse it, from
-            // two cores kept for them: bindless or the heap in place turned on (host/draw_path.h). (BBHOST_GXVK_LISTS=1
-            // or 2, the lookups, commit nothing: they stay.)
+            // two cores kept for them: bindless or the heap in place turned on (host/draw_path.h).
             host_log("gxvk-lists: the pool not started - %s here has it refuse every draw it would commit, so the command processor "
                      "draws them all in order (its threads would only check each draw and refuse it)",
                      refused);
@@ -695,7 +530,7 @@ void settle(bool homes_bind, const char* homes_why, const char* refused) {
         // Stage 4b.5's list tokens (host/gxvk_list_token.h): every list a program, the pool working or not - the pool's
         // where it cuts segments (with the heads marked), else built by the submission that carries the list's spans.
         g_list_token.store(1, std::memory_order_release);
-        const bool pool_builds = mode >= 5 && n;
+        const bool pool_builds = mode && n;
         host_log("gxvk-lists: stage 4b.5's list tokens: every list's program %s, run by the command processor in place of the list's spans",
                  pool_builds ? "the pool's when it has it ready (its segments' heads marked), else built by the submission that carries the "
                                "list's spans"
@@ -1148,7 +983,7 @@ void draw_stored(std::uint64_t id, std::uint64_t ctx, std::uint64_t token_va, bo
     } else {
         detail::feed_push(id, detail::kFeedDraw);
     }
-    if (segments() && ctx && ctx != detail::g_immediate.load(std::memory_order_relaxed)) {
+    if (ctx && ctx != detail::g_immediate.load(std::memory_order_relaxed)) {  // (fed: the pool is on, so are its segments)
         // Stage 4b.2: into its context's open list record (this thread's while it records the context).
         if (detail::CtxSlot* s = detail::ctx_slot(ctx)) {
             std::uint32_t open = s->open.load(std::memory_order_relaxed);
@@ -1185,90 +1020,6 @@ void draw_stored(std::uint64_t id, std::uint64_t ctx, std::uint64_t token_va, bo
         g_park_cv.notify_one();
     }
     g_fed.add();
-}
-
-void cp_look_begin(std::uint64_t id) {
-    t_cp_look = true;
-    t_cp_id = id;
-    t_cp_n = 0;
-}
-
-void cp_note_slow(LookKind kind, std::uint64_t key, std::uint64_t answer) {
-    if (t_cp_n < kCpMost) {
-        t_cp_e[t_cp_n++] = {look_key(kind, key), answer};
-    } else {
-        g_cmp_lost.add();
-    }
-}
-
-void cp_look_end() {
-    t_cp_look = false;
-    const LookRecord* const look = g_look.load(std::memory_order_acquire);
-    if (!look) {
-        g_cmp_no_record.add();
-        return;
-    }
-    const LookRecord& r = look[t_cp_id & (kLookSlots - 1)];
-    if (r.id != t_cp_id) {
-        g_cmp_no_record.add();
-        return;
-    }
-    if (!r.sink.n || !t_cp_n) {
-        g_cmp_empty.add();
-        return;
-    }
-    g_cmp_draws.add();
-    const u64 stamp = ++t_cp_stamp;
-    for (u32 i = 0; i < t_cp_n; ++i) {
-        const LookEntry& e = t_cp_e[i];
-        for (u32 s = slot_of(e.key), probe = 0; probe < kCpTable; ++probe, s = (s + 1) & (kCpTable - 1)) {
-            CpSlot& c = t_cp_table[s];
-            if (c.stamp != stamp || c.key == e.key) {  // the draw's last answer for a key stands
-                c = {stamp, e.key, e.answer};
-                break;
-            }
-        }
-    }
-    for (u32 i = 0; i < r.sink.n; ++i) {
-        const LookEntry& e = r.sink.e[i];
-        const int kind = static_cast<int>(e.key >> 56);
-        if (kind >= kLookKinds) continue;
-        const CpSlot* found = nullptr;
-        for (u32 s = slot_of(e.key), probe = 0; probe < kCpTable; ++probe, s = (s + 1) & (kCpTable - 1)) {
-            const CpSlot& c = t_cp_table[s];
-            if (c.stamp != stamp) break;
-            if (c.key == e.key) {
-                found = &c;
-                break;
-            }
-        }
-        if (!found) {
-            g_cmp[kind][kPoolOnly].add();
-            continue;
-        }
-        const bool written = cache_rw::gen(kind) != r.gen[kind];
-        if (found->answer == e.answer) {
-            g_cmp[kind][kEqual].add();
-        } else if (!e.answer) {
-            g_cmp[kind][written ? kNotMade : kMissed].add();
-            if (!written && g_miss_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
-                host_log("gxvk-lists: compare: token %llu's %s key 0x%014llx: the pool found none, the command processor 0x%llx, with "
-                         "no write between (flip %llu)",
-                         static_cast<ull>(t_cp_id), kKindName[kind], static_cast<ull>(e.key & 0x00ffffffffffffffull),
-                         static_cast<ull>(found->answer), static_cast<ull>(hle_video_flip_count()));
-            }
-        } else if (written) {
-            g_cmp[kind][kChanged].add();
-        } else {
-            g_cmp[kind][kDifferent].add();
-            if (g_diff_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
-                host_log("gxvk-lists: compare: token %llu's %s key 0x%014llx: the pool answered 0x%llx, the command processor 0x%llx, "
-                         "with no write between (flip %llu)",
-                         static_cast<ull>(t_cp_id), kKindName[kind], static_cast<ull>(e.key & 0x00ffffffffffffffull),
-                         static_cast<ull>(e.answer), static_cast<ull>(found->answer), static_cast<ull>(hle_video_flip_count()));
-            }
-        }
-    }
 }
 
 void pool_report(bool at_exit) {

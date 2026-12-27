@@ -347,16 +347,15 @@ struct Surface {
     std::size_t total_dst = 0;
     // Texture quality (quality_drop): the guest's first `drop` levels are left out of the image, whose level 0 is
     // the guest's level `drop` - the guest's level l is the image's l - drop, and the image is width >> drop by
-    // height >> drop. `levels` keeps the guest's whole chain; `src_skip` is where the levels the image has start in
-    // its memory (a level's slices all lie before the next level's), so an upload's copy of the tiled bytes starts
-    // there. Never on a texture the GPU writes: what is about to be is made again at full size (texture_full_size_locked).
+    // height >> drop. `levels` keeps the guest's whole chain. Never on a texture the GPU writes: what is about to be is
+    // made again at full size (texture_full_size_locked).
     std::uint32_t drop = 0;
-    std::size_t src_skip = 0;
     std::uint64_t content_hash = 0;   // the sampled hash, checked on every bind
     std::uint64_t exact_hash = 0;     // the whole surface; the slow catch-up
     bool hashed = true;               // its last upload took the two hashes (not one known by identity: no_identity_hash)
     // A GX texture made without data and not mapped since, when this surface was made for it.
     bool nodata = false;
+    bool made_with_fill = false;  // its image made with its resource's pending fill's colour (nodata_first_content_locked)
     std::uint64_t exact_at_ms = 0;
     std::uint64_t checked_at_ms = 0;
     // The command buffer (Gpu::record_serial) this surface was last brought
@@ -614,7 +613,6 @@ void compute_levels(Surface& sf, std::uint32_t count, std::uint32_t block) {
     }
     sf.total_src = src;
     sf.total_dst = dst;
-    sf.src_skip = sf.drop && sf.drop < sf.levels.size() ? sf.levels[sf.drop].src_off : 0;
 }
 
 // Where texture work goes on the command processor, microseconds: creating a
@@ -663,18 +661,10 @@ struct TexturePrep {
     std::uint32_t slices = 1, esize = 0, width = 0, height = 0, tiling = 0;
     std::size_t total_src = 0, total_dst = 0;
     std::uint32_t drop = 0;     // the surface's (Surface::drop): levels before it are not untiled
-    std::size_t src_skip = 0;   // ... nor copied into src_copy, which starts at the first level untiled
     std::uint64_t content_hash = 0, exact_hash = 0;
-    bool hash_only = false;     // the GPU untiles this upload; the prep only hashes the source
     // A texture known by its GX resource's identity (by_identity): nothing compares a hash of its memory, so none is
     // taken (BBHOST_TEX_IDENTITY_HASH=1 takes them, with the 1-in-64 check that reads them).
     bool no_hash = false;
-    // Window imports (BBHOST_IMPORT_WINDOWS=1): the tiled bytes copied here as
-    // well, the GPU untile's source in place of an import of guest memory.
-    // BBHOST_TEX_DETILE=compare: the copy the GPU's untile reads, and the CPU's detile reads it too (from_copy) - one
-    // snapshot of the tiled bytes for both.
-    std::uint8_t* src_copy = nullptr;
-    bool from_copy = false;
     // A large slice's rows split across the untile pool: an upload something waits for. Not one made ahead, which
     // has frames of lead: the prep pool's threads each detile a texture of their own.
     bool bands = true;
@@ -684,8 +674,8 @@ struct TexturePrep {
     std::uint32_t dump_name = 0, dxgi = 0, block = 1, layers = 1;
     bool cube = false;
     std::atomic<int> state{0};  // 0 queued, 1 running, 2 done; changed under PrepPool's mutex
-    // Stage 2d's census (prep_census::tag): where the upload came from and what the prep does.
-    std::uint8_t origin = 0, kind = 0;
+    // Stage 2d's census (prep_census::tag): where the upload came from.
+    std::uint8_t origin = 0;
     // A replacement's upload (Surface::repl): its levels are read from the file into dst, nothing untiled.
     std::shared_ptr<const texture_mods::Source> repl;
 };
@@ -789,7 +779,7 @@ std::uint32_t dxgi_format(VkFormat f) {
 
 // BBHOST_TEX_DUMP=<folder>: every texture made with data that its TPF names, written once, as the CPU detiled
 // it, into <folder>/<pack>/<entry>.dds (host/dds.h) - an area's textures as the game loads them, by name. On the
-// thread that detiled it; the CPU's detile only (BBHOST_TEX_DETILE=cpu or compare). A debug tool, off by default.
+// thread that detiled it. A debug tool, off by default.
 const std::string g_tex_dump_dir = [] {
     const char* e = std::getenv("BBHOST_TEX_DUMP");
     return e && *e ? std::string(e) : std::string();
@@ -839,7 +829,7 @@ void dump_dds(const TexturePrep& p) {
     if (ok) g_tex_dump_bytes.fetch_add(file.size(), std::memory_order_relaxed);
 }
 
-// The CPU's detiles (BBHOST_TEX_DETILE=cpu or compare): by whether the upload was made ahead (its copy recorded once
+// The CPU's detiles: by whether the upload was made ahead (its copy recorded once
 // the detile is done) or is waited for at its submission; their bytes and microseconds, and on which threads.
 std::atomic<std::uint64_t> g_detiled[2] = {}, g_detiled_bytes[2] = {}, g_detile_us[2] = {}, g_detile_us_max[2] = {};
 std::atomic<std::uint64_t> g_detile_on_pool_us{0};  // of all the detiling, what the prep pool's own threads did
@@ -873,28 +863,7 @@ void run_prep(TexturePrep& p) {
     }
     auto t0 = std::chrono::steady_clock::now();
     bool untiled = true;
-    // BBHOST_TEX_DETILE=compare (from_copy): the bytes both detilers read are taken once into this thread's buffer,
-    // then copied to the staging the GPU's untile reads; the CPU's detile reads the buffer, not that staging - upload
-    // staging is often write-combined, memory the CPU reads back at a tenth of its speed or less.
-    thread_local std::vector<std::uint8_t> t_snapshot;
-    const std::uint8_t* snapshot = nullptr;
-    if (p.src_copy) {
-        const std::size_t n = p.total_src - p.src_skip;
-        if (p.from_copy && !p.hash_only) {
-            if (t_snapshot.size() < n) t_snapshot.resize(n);
-            std::memcpy(t_snapshot.data(), p.src + p.src_skip, n);
-            std::memcpy(p.src_copy, t_snapshot.data(), n);
-            snapshot = t_snapshot.data();
-        } else {
-            std::memcpy(p.src_copy, p.src + p.src_skip, n);
-        }
-    }
-    if (p.hash_only) {
-        if (!p.no_hash) upload_hashes(p);
-        return;
-    }
-    // A level's tiled bytes: from the guest memory, or from the snapshot (which starts at the first level untiled).
-    auto tiled = [&](std::size_t off) { return snapshot ? snapshot + (off - p.src_skip) : p.src + off; };
+    auto tiled = [&](std::size_t off) { return p.src + off; };
     for (std::size_t l = p.drop; l < p.levels.size() && untiled; ++l) {
         const Surface::Level& lv = p.levels[l];
         for (std::uint32_t sl = 0; sl < p.slices && untiled; ++sl) {
@@ -906,7 +875,6 @@ void run_prep(TexturePrep& p) {
                                          lv.pitch_e, p.esize, p.bands, sl);
         }
     }
-    if (snapshot && t_snapshot.capacity() > (std::size_t{64} << 20)) std::vector<std::uint8_t>().swap(t_snapshot);  // not kept past 64 MiB
     const std::uint64_t us = us_since(t0);
     g_tex_untile_us.fetch_add(us, std::memory_order_relaxed);
     const int k = p.ahead ? 0 : 1;
@@ -1045,22 +1013,17 @@ void blocked(Class c) {
     if (on()) g_waits[c].fetch_add(1, std::memory_order_relaxed);
 }
 // Stage 2d's census: every prep by where its upload came from - a bind's first upload (the command processor), made
-// ahead at the GX resource's creation (the creating thread), or a re-upload - and what it does: copy the tiled bytes
-// into staging for the GPU's untile (window imports), untile on the CPU, or only hash (the GPU untiles from guest
-// memory); queued, and the waits that blocked - at the submission (a batch's) or at a refresh (settle_prep) - with how
-// long they blocked.
+// ahead at the GX resource's creation (the creating thread), or a re-upload; queued, and the waits that blocked - at
+// the submission (a batch's) or at a refresh (settle_prep) - with how long they blocked.
 enum Origin : int { kOrBind, kOrAhead, kOrAgain, kOrigins };
-enum Kind : int { kKindWindowCopy, kKindCpuUntile, kKindHashOnly, kKinds };
 const char* const kOriginName[kOrigins] = {"a bind's first upload", "made ahead at creation", "a re-upload"};
-const char* const kKindName[kKinds] = {"copy for the GPU untile (window imports)", "CPU untile", "hash only"};
-std::atomic<std::uint64_t> g_queued[kOrigins][kKinds] = {}, g_queued_bytes[kOrigins][kKinds] = {};
-std::atomic<std::uint64_t> g_blocked[2][kOrigins][kKinds] = {}, g_blocked_us[2][kOrigins][kKinds] = {}, g_blocked_max_us[2] = {};
+std::atomic<std::uint64_t> g_queued[kOrigins] = {}, g_queued_bytes[kOrigins] = {};
+std::atomic<std::uint64_t> g_blocked[2][kOrigins] = {}, g_blocked_us[2][kOrigins] = {}, g_blocked_max_us[2] = {};
 void tag(TexturePrep& p, int origin, std::size_t bytes) {
     p.origin = static_cast<std::uint8_t>(origin);
-    p.kind = static_cast<std::uint8_t>(!p.hash_only ? kKindCpuUntile : p.src_copy ? kKindWindowCopy : kKindHashOnly);
     if (!on()) return;
-    g_queued[p.origin][p.kind].fetch_add(1, std::memory_order_relaxed);
-    g_queued_bytes[p.origin][p.kind].fetch_add(bytes, std::memory_order_relaxed);
+    g_queued[p.origin].fetch_add(1, std::memory_order_relaxed);
+    g_queued_bytes[p.origin].fetch_add(bytes, std::memory_order_relaxed);
 }
 // A wait at `site` (0 the submission's, 1 a refresh's) for p, timed when it blocks.
 void timed_wait(TexturePrep& p, int site) {
@@ -1071,8 +1034,8 @@ void timed_wait(TexturePrep& p, int site) {
     const auto t0 = std::chrono::steady_clock::now();
     PrepPool::get().wait(p);
     const std::uint64_t us = us_since(t0);
-    g_blocked[site][p.origin][p.kind].fetch_add(1, std::memory_order_relaxed);
-    g_blocked_us[site][p.origin][p.kind].fetch_add(us, std::memory_order_relaxed);
+    g_blocked[site][p.origin].fetch_add(1, std::memory_order_relaxed);
+    g_blocked_us[site][p.origin].fetch_add(us, std::memory_order_relaxed);
     for (std::uint64_t m = g_blocked_max_us[site].load(std::memory_order_relaxed);
          us > m && !g_blocked_max_us[site].compare_exchange_weak(m, us, std::memory_order_relaxed);) {
     }
@@ -1099,110 +1062,6 @@ void settle_prep(Surface& sf, int site = prep_census::kSettleOther) {
         sf.exact_hash = sf.prep->exact_hash;
     }
     sf.prep.reset();
-}
-
-// BBHOST_TEX_DETILE: how an upload's tiled bytes become its image's (host/detile.h, detile::mode_from).
-// cpu - the default: the prep pool detiles the guest's tiled bytes straight into the upload's
-//   staging span, and the image is copied from there; a texture made ahead records that copy once the detile is done
-//   (PendingUpload::linear), anything else is waited for by the submission that copies it. Every tiling mode and
-//   element size goes this way: no untile scratch in video memory, no tiled bytes fetched by the GPU, no import of a
-//   texture's memory to read them through. A source with a GPU write still to land on it is untiled by the GPU
-//   through its import, as before (the CPU would read it too early; counted).
-// gpu - as up to v0.2.40: the GPU untiles every upload it can
-//   (gpu_untile.cpp), under BBHOST_GPU_UNTILE - 1 (default) where it can, 0 on the CPU always (waited for by the
-//   submission), 2 both, the GPU's feeding the image and the CPU's compared with it once the command buffer retired.
-//   An explicit BBHOST_GPU_UNTILE=1 or 2 asks for this mode, 0 for the CPU's, when BBHOST_TEX_DETILE is not set.
-// compare - as cpu, and the GPU untiles the same tiled bytes beside it: the prep takes them into a buffer of its
-//   thread's, copies that into staging for the GPU's untile (into a span of its own) and detiles the buffer, and the
-//   two are compared byte for byte once the submission retired (untile_checks_run_locked); the CPU's feeds the image.
-// Decided at the first upload.
-detile::Mode detile_mode() {
-    static const detile::Mode m = [] {
-        const char* d = std::getenv("BBHOST_TEX_DETILE");
-        const char* u = std::getenv("BBHOST_GPU_UNTILE");
-        const detile::Mode v = detile::mode_from(d, u);
-        host_log("texture: detile on the %s (%s)", v == detile::Mode::kGpu ? "GPU" : v == detile::Mode::kCompare ? "CPU, compared with the GPU's" : "CPU",
-                 d && *d ? "BBHOST_TEX_DETILE"
-                 : u && *u ? "BBHOST_GPU_UNTILE"
-                           : "the default; BBHOST_TEX_DETILE=gpu untiles on the GPU as up to v0.2.40");
-        return v;
-    }();
-    return m;
-}
-bool detile_on_cpu() { return detile_mode() != detile::Mode::kGpu; }
-// BBHOST_GPU_UNTILE's level in the GPU's mode (1 unless set), 0 in the CPU's.
-int gpu_untile_level() {
-    static const int env = [] {
-        const char* e = std::getenv("BBHOST_GPU_UNTILE");
-        return e && *e ? std::atoi(e) : 1;
-    }();
-    return detile_on_cpu() ? 0 : env;
-}
-// BBHOST_UNTILE_VRAM (on unless 0): the GPU untile read the surface's tiled
-// bytes where they live - guest memory, imported host memory across the
-// bus, element by element in tile order - and wrote its linear result to the
-// host-visible staging, which the image copy then read back across the bus.
-// In a Central Yharnam warp tour the untile was 4.5-24 ms of every slow
-// command buffer, the image copy of the same bytes 0.3-1.3: the render
-// thread waited for the command processor, which waited for the GPU, which
-// was untiling. Now the tiled bytes cross the bus once, in one copy, into
-// device-local scratch; the untile works scratch to scratch and the image
-// copy reads scratch.
-const bool g_untile_vram = [] {
-    const char* e = std::getenv("BBHOST_UNTILE_VRAM");
-    return !(e && e[0] == '0');
-}();
-std::atomic<std::uint64_t> g_untiled_vram{0}, g_untiled_vram_bytes{0};
-std::atomic<std::uint64_t> g_staged_src_pending{0};  // window imports: sources read through their import, a GPU write pending
-std::atomic<std::uint64_t> g_gpu_untiled{0}, g_gpu_untiled_bytes{0}, g_gpu_untile_declined{0};
-
-// The passes that untile `sf` on the GPU into `dst`, or false when a level
-// cannot be: thick or unknown tiling (and 3D surfaces), an element size the
-// shader does not copy (detile::gpu_elements_together), source bytes outside
-// one imported mapping, or a linear or 1D level whose elements would reach
-// past its slice (the CPU makes that surface zeros; it keeps those).
-bool gpu_untile_plan(const Surface& sf, VkDeviceAddress dst, std::vector<UntileGpuPass>& passes, VkDeviceAddress src_copy = 0) {
-    if (sf.type == 10 || sf.thick || (sf.base & 3)) return false;
-    // src_copy: the surface's bytes copied whole to device-local memory, the
-    // same layout from there (from its first level untiled: src_skip); else
-    // read in place through the import.
-    const VkDeviceAddress src = src_copy ? src_copy : guest_device_address(sf.base, sf.total_src);
-    if (!src) return false;
-    const std::size_t skip = src_copy ? sf.src_skip : 0;
-    const MacroMode mm = macro_mode_for(sf.esize);
-    for (std::size_t l = sf.drop; l < sf.levels.size(); ++l) {
-        const Surface::Level& lv = sf.levels[l];
-        const std::uint32_t together = detile::gpu_elements_together(lv.tiling, sf.esize, lv.w_e, lv.pitch_e, lv.src_off - skip, lv.dst_off,
-                                                                     lv.src_slice_bytes, lv.dst_slice_bytes, sf.slices);
-        if (!together) return false;
-        UntileGpuPass pass;
-        // (host/detile.h's modes: the other 2D modes, refused there, are not untiled here either)
-        if (detile::is_linear(lv.tiling)) pass.mode = 0;
-        else if (detile::is_1d_thin(lv.tiling)) pass.mode = 1;
-        else if (detile::is_2d_thin(lv.tiling)) pass.mode = 2;
-        else return false;
-        const std::uint64_t es = sf.esize;
-        if (pass.mode == 0 && lv.h_e && ((static_cast<std::uint64_t>(lv.h_e) - 1) * lv.pitch_e + lv.w_e) * es > lv.src_slice_bytes) return false;
-        if (pass.mode == 1 && lv.h_e && lv.w_e) {
-            const std::uint64_t tpr = (lv.pitch_e + 7) / 8;
-            const std::uint64_t last_tile = static_cast<std::uint64_t>((lv.h_e - 1) / 8) * tpr + (lv.w_e - 1) / 8;
-            if ((last_tile + 1) * 64 * es > lv.src_slice_bytes) return false;
-        }
-        pass.src = src + lv.src_off - skip;
-        pass.dst = dst + lv.dst_off;
-        pass.src_slice_bytes = lv.src_slice_bytes;
-        pass.dst_slice_bytes = lv.dst_slice_bytes;
-        pass.width_e = lv.w_e / together;
-        pass.height_e = lv.h_e;
-        pass.pitch_e = lv.pitch_e / together;
-        pass.esize = sf.esize * together;
-        pass.slices = sf.slices;
-        pass.bank_height = mm.bank_height;
-        pass.aspect = mm.aspect;
-        pass.banks = mm.banks;
-        passes.push_back(pass);
-    }
-    return !passes.empty();
 }
 
 void check_stale_upload(const Surface& sf);
@@ -1243,120 +1102,18 @@ void static_changed(Surface& sf) {
     ++g_static_epoch;
     ++g_static_changes;
 }
-// An upload's GPU work: what upload_surface (or a made-ahead upload's record) planned, recorded by
-// record_upload_locked.
+// An upload's GPU work, recorded by record_upload_locked: its levels as the CPU detiled them, in upload staging.
 struct UploadRecord {
-    bool in_vram = false, on_gpu = false;
-    Located vram_src;                  // in_vram: the tiled bytes (upload staging the prep fills, or the import)
-    DevBuffer vram;                    // in_vram: the scratch span - the tiled copy, then the linear result
-    VkDeviceSize vram_off = 0;
-    std::uint64_t vram_src_span = 0;
-    DevBuffer staging;                 // otherwise: the linear result (the GPU untile's or the CPU's)
+    DevBuffer staging;
     VkDeviceSize staging_offset = 0;
-    DevBuffer cpu_copy;                // BBHOST_GPU_UNTILE=2: the CPU's untile of the same upload, compared later
-    std::vector<UntileGpuPass> passes;
-    // BBHOST_TEX_DETILE=compare: the CPU's detile (at `detiled`, in `staging`) feeds the image; the GPU untiles the
-    // same tiled bytes (the prep's copy) into `check` (from `check_off`) by `check_passes`, and the two are compared
-    // once this recording retired.
-    const std::uint8_t* detiled = nullptr;
-    DevBuffer check;
-    VkDeviceSize check_off = 0;
-    std::vector<UntileGpuPass> check_passes;
 };
 
-// BBHOST_TEX_DETILE=compare: the uploads whose CPU detile was compared with the GPU's untile of the same bytes, and those
-// the GPU's could not take (thick or 3D tiling, an element size its shader does not copy, no untile pipeline, no
-// staging for its result).
-std::atomic<std::uint64_t> g_detile_compared{0}, g_detile_not_compared{0};
-// The GPU's untile of the tiled bytes at `tiled` (a staging span's device address: the prep's copy, from the first
-// level untiled) planned into a staging span of its own, beside the CPU's detile that feeds the image.
-void plan_detile_check_locked(const Surface& sf, UploadRecord& u, VkDeviceAddress tiled) {
-    std::vector<UntileGpuPass> passes;
-    if (!untile_gpu_available_locked() || !acquire_staging_locked(u.check, sf.total_dst, u.check_off) ||
-        !gpu_untile_plan(sf, u.check.address + u.check_off, passes, tiled)) {
-        u.check = DevBuffer{};
-        g_detile_not_compared.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    u.check_passes = std::move(passes);
-    g_detile_compared.fetch_add(1, std::memory_order_relaxed);
-}
-
-// The upload recorded into the current recording: the tiled bytes across the bus into scratch, the GPU's untile,
-// the copy into the image. `undefined`: the image holds nothing yet.
+// The upload recorded into the current recording: the copy of its levels from staging into the image. `undefined`:
+// the image holds nothing yet.
 void record_upload_locked(Surface& sf, const UploadRecord& u, VkImageAspectFlags aspect, bool undefined) {
     const auto t_part = std::chrono::steady_clock::now();
     begin_recording_locked();
     render_end_pass_locked();
-    if (u.in_vram) {
-        // Whatever wrote the guest bytes on the GPU before this is done, then
-        // they cross the bus once.
-        VkMemoryBarrier rb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        rb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        rb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &rb, 0, nullptr, 0, nullptr);
-        static const std::string fetch_name = "tex-fetch";
-        profile_begin_locked(&fetch_name);
-        const VkBufferCopy fetch{u.vram_src.offset, u.vram_off, sf.total_src - sf.src_skip};
-        vkCmdCopyBuffer(g_cmd(), u.vram_src.buffer, u.vram.buffer, 1, &fetch);
-        profile_end_locked();
-        VkMemoryBarrier fb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        fb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        fb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fb, 0, nullptr, 0, nullptr);
-        g_untiled_vram.fetch_add(1, std::memory_order_relaxed);
-        g_untiled_vram_bytes.fetch_add(sf.total_src - sf.src_skip, std::memory_order_relaxed);
-    }
-    if (u.on_gpu && !u.in_vram) {
-        // Read where it is, through the import: whatever wrote the guest bytes on the GPU before this is done first - a
-        // copy token's copy is in a batch of transfers still open, which this closes, so that a later copy into the same
-        // memory waits for the read as well.
-        transfer_flush_locked();
-        VkMemoryBarrier rb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        rb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        rb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &rb, 0, nullptr, 0, nullptr);
-    }
-    if (u.on_gpu) {
-        if (u.cpu_copy.map) {
-            // A compare: the GPU's span starts from zeros as the CPU's copy
-            // did, so elements neither writes (past a 2D slice) agree.
-            vkCmdFillBuffer(g_cmd(), u.staging.buffer, u.staging_offset, (sf.total_dst + 3) & ~std::size_t{3}, 0);
-            VkMemoryBarrier fb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            fb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            fb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fb, 0, nullptr, 0,
-                                 nullptr);
-            g.slots[g.slot].untile_checks.push_back(
-                {static_cast<const std::uint8_t*>(u.staging.map), static_cast<const std::uint8_t*>(u.cpu_copy.map), sf.total_dst, sf.base});
-        }
-        // BBHOST_GPU_PROFILE: the untile and the copy as entries of their own.
-        static const std::string untile_name = "tex-untile";
-        profile_begin_locked(&untile_name);
-        for (const UntileGpuPass& pass : u.passes) untile_gpu_record_locked(pass);
-        profile_end_locked();
-        VkMemoryBarrier ub{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        ub.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        ub.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &ub, 0, nullptr, 0, nullptr);
-        g_gpu_untiled.fetch_add(1, std::memory_order_relaxed);
-        g_gpu_untiled_bytes.fetch_add(sf.total_dst, std::memory_order_relaxed);
-    }
-    if (u.check.buffer && u.detiled) {
-        // The GPU's untile of the same tiled bytes into a span of its own, from zeros (the CPU writes zeros where a
-        // 2D element lies past its slice, the GPU's shader nothing), compared with the CPU's once this command buffer
-        // has retired (its staging, both spans, is not reused before that).
-        vkCmdFillBuffer(g_cmd(), u.check.buffer, u.check_off, (sf.total_dst + 3) & ~std::size_t{3}, 0);
-        VkMemoryBarrier fb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        fb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        fb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fb, 0, nullptr, 0, nullptr);
-        static const std::string check_name = "tex-untile-check";
-        profile_begin_locked(&check_name);
-        for (const UntileGpuPass& pass : u.check_passes) untile_gpu_record_locked(pass);
-        profile_end_locked();
-        g.slots[g.slot].untile_checks.push_back({static_cast<const std::uint8_t*>(u.check.map), u.detiled, sf.total_dst, sf.base});
-    }
     const std::uint32_t layers = sf.type == 10 ? 1 : sf.layers;
     const std::uint32_t nlevels = static_cast<std::uint32_t>(sf.levels.size());
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -1374,7 +1131,7 @@ void record_upload_locked(Surface& sf, const UploadRecord& u, VkImageAspectFlags
         const Surface::Level& lv = sf.levels[l];
         for (std::uint32_t sl = 0; sl < layers; ++sl) {
             VkBufferImageCopy r{};
-            r.bufferOffset = (u.in_vram ? u.vram_off + u.vram_src_span : u.staging_offset) + lv.dst_off + sl * lv.dst_slice_bytes;
+            r.bufferOffset = u.staging_offset + lv.dst_off + sl * lv.dst_slice_bytes;
             r.imageSubresource = {aspect, l - sf.drop, sl, 1};
             r.imageExtent = {std::max(1u, sf.width >> l), (sf.type == 8 || sf.type == 12) ? 1u : std::max(1u, sf.height >> l),
                              sf.type == 10 ? std::max(1u, sf.depth >> l) : 1u};
@@ -1383,7 +1140,7 @@ void record_upload_locked(Surface& sf, const UploadRecord& u, VkImageAspectFlags
     }
     static const std::string upload_copy_name = "tex-upload-copy";
     profile_begin_locked(&upload_copy_name);
-    vkCmdCopyBufferToImage(g_cmd(), u.in_vram ? u.vram.buffer : u.staging.buffer, sf.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    vkCmdCopyBufferToImage(g_cmd(), u.staging.buffer, sf.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            static_cast<std::uint32_t>(regions.size()), regions.data());
     profile_end_locked();
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1395,7 +1152,7 @@ void record_upload_locked(Surface& sf, const UploadRecord& u, VkImageAspectFlags
     g_tex_record_us.fetch_add(us_since(t_part), std::memory_order_relaxed);
 }
 
-// An upload's prep: the surface's source and layout (the caller says where the untile goes, or that it only hashes).
+// An upload's prep: the surface's source and layout (the caller says where the detile goes).
 std::shared_ptr<TexturePrep> new_prep(const Surface& sf, const std::uint8_t* src) {
     auto prep = std::make_shared<TexturePrep>();
     prep->src = src;
@@ -1409,7 +1166,6 @@ std::shared_ptr<TexturePrep> new_prep(const Surface& sf, const std::uint8_t* src
     prep->total_src = sf.total_src;
     prep->total_dst = sf.total_dst;
     prep->drop = sf.drop;
-    prep->src_skip = sf.src_skip;
     prep->identity = by_identity(sf);
     prep->repl = sf.repl;
     if (!g_tex_dump_dir.empty() && sf.type != 10 && !sf.repl) {
@@ -1440,30 +1196,25 @@ void uploaded(Surface& sf) {
     }
 }
 
-// Stage 2d, BBHOST_GXVK_AHEAD_DEFER: 1 (the default) a texture made ahead at its GX resource's creation whose tiled
-// bytes reach the GPU through upload staging (window imports) has its upload's GPU work - the copy into scratch, the
-// untile and the image copy - recorded once the prep pool has copied those bytes into staging: at the first
-// submission after that, or before anything uses the image (a binding, an upload token, a fill, a move, a dump), which
-// waits for the copy if it is still running. Recorded at the creation, as with 0, the submission it went into waited
-// for the copy: an arrival makes hundreds ahead at once, and most are never bound. 1 also drops the carry's wait for
+// Stage 2d, BBHOST_GXVK_AHEAD_DEFER: 1 (the default) a texture made ahead at its GX resource's creation has its
+// upload's GPU work - the copy into the image - recorded once the prep pool has detiled its bytes into staging: at the
+// first submission after that, or before anything uses the image (a binding, an upload token, a fill, a move, a dump),
+// which waits for the detile if it is still running. Recorded at the creation, as with 0, the submission it went into
+// waited for the detile: an arrival makes hundreds ahead at once, and most are never bound. 1 also drops the carry's wait for
 // the upload it has just queued (carry_surface_locked takes its hashes again at once). 2 as 1, and counts every
 // binding that meets an image whose upload is still to be recorded (none should).
 const int g_ahead_defer = [] {
     const char* e = std::getenv("BBHOST_GXVK_AHEAD_DEFER");
     return e && *e ? std::atoi(e) : 1;
 }();
-// Made ahead with window imports: it may wait for its copy with its recording, and does.
+// Made ahead: it may wait for its detile with its recording, and does.
 thread_local bool t_defer_ok = false;
 
 struct PendingUpload {
-    std::shared_ptr<TexturePrep> prep;  // copies the tiled bytes into the span, and hashes them
+    std::shared_ptr<TexturePrep> prep;  // detiles the tiled bytes into the span (its image's levels, as the copy into
+                                        // it reads them), and hashes them
     DevBuffer chunk;                    // the upload staging chunk the span is in, held (staging_hold_locked)
     VkDeviceSize offset = 0;            // the span's offset in it
-    // BBHOST_TEX_DETILE=cpu or compare: the prep detiles into the span, which holds the image's levels as the copy
-    // into it reads them - the record is that copy alone. Compare mode: the tiled bytes' copy follows at `tiled_at`
-    // (its offset in the chunk), and the GPU untiles it beside.
-    bool linear = false;
-    VkDeviceSize tiled_at = 0;
     std::uint64_t base = 0;             // its surface's
     std::uint64_t made_in = 0;          // the submission it was made in (Gpu::flushes)
     bool dropped = false;               // its surface went first: the hold ends once the prep has written the span
@@ -1478,7 +1229,7 @@ const char* const kSiteName[kSites] = {"a submission", "a binding",  "the creati
                                        "a fill",       "a move",     "a dump",              "a shader's store"};
 std::atomic<std::uint64_t> g_deferred{0}, g_deferred_bytes{0}, g_recorded[kSites] = {}, g_waited[kSites] = {}, g_wait_us[kSites] = {};
 std::atomic<std::uint64_t> g_bound_in_made{0};  // recorded at a binding in the submission they were made in
-std::atomic<std::uint64_t> g_dropped{0}, g_no_scratch{0}, g_failed{0}, g_most{0}, g_met_pending{0}, g_lost{0};
+std::atomic<std::uint64_t> g_dropped{0}, g_most{0}, g_met_pending{0}, g_lost{0};
 std::atomic<std::uint64_t> g_part_stops{0};  // run parts' draws (BBHOST_RUN_COMMIT) that stopped at one, recorded in order
 // BBHOST_GXVK_AHEAD_DEFER=2: a binding that found its image's upload still to be recorded (`where`). A run part's
 // draw that stopped (BBHOST_RUN_COMMIT) leaves it for its commit in order, which records it: not counted.
@@ -1490,35 +1241,12 @@ void met_pending(const Surface& sf, const char* where) {
 }
 }  // namespace ahead_defer
 
-// p's upload (its prep done) recorded into the current recording, through scratch as upload_surface would have.
-// Without scratch (video memory down to the reserve) the untile reads the staged copy and writes upload staging (the
-// layout is one the GPU untile takes: defer_upload_locked asked). False: no staging for that.
-bool record_pending_upload_locked(Surface& sf, const PendingUpload& p) {
+// p's upload (its prep done) recorded into the current recording.
+void record_pending_upload_locked(Surface& sf, const PendingUpload& p) {
     UploadRecord u;
-    if (p.linear) {
-        u.staging = p.chunk;
-        u.staging_offset = p.offset;
-        u.detiled = static_cast<const std::uint8_t*>(p.chunk.map) + p.offset;
-        if (p.tiled_at) plan_detile_check_locked(sf, u, p.chunk.address + p.tiled_at);
-        record_upload_locked(sf, u, VK_IMAGE_ASPECT_COLOR_BIT, true);
-        return true;
-    }
-    u.on_gpu = true;
-    const std::size_t src_bytes = sf.total_src - sf.src_skip;  // what the span holds (from the first level untiled)
-    u.vram_src_span = (src_bytes + 255) & ~std::uint64_t{255};
-    if (acquire_scratch_locked(u.vram, u.vram_src_span + sf.total_dst, u.vram_off) &&
-        gpu_untile_plan(sf, u.vram.address + u.vram_off + u.vram_src_span, u.passes, u.vram.address + u.vram_off)) {
-        u.in_vram = true;
-        u.vram_src = Located{p.chunk.buffer, p.offset, src_bytes};
-    } else {
-        u.passes.clear();
-        ahead_defer::g_no_scratch.fetch_add(1, std::memory_order_relaxed);
-        if (!acquire_staging_locked(u.staging, sf.total_dst, u.staging_offset) ||
-            !gpu_untile_plan(sf, u.staging.address + u.staging_offset, u.passes, p.chunk.address + p.offset))
-            return false;
-    }
+    u.staging = p.chunk;
+    u.staging_offset = p.offset;
     record_upload_locked(sf, u, VK_IMAGE_ASPECT_COLOR_BIT, true);
-    return true;
 }
 
 // Before anything uses sf's image: its made-ahead upload recorded, its copy waited for if still running (`site`).
@@ -1533,19 +1261,9 @@ void record_pending_locked(Surface& sf, int site) {
         ahead_defer::g_waited[site].fetch_add(1, std::memory_order_relaxed);
         ahead_defer::g_wait_us[site].fetch_add(us_since(t0), std::memory_order_relaxed);
     }
-    const bool recorded = record_pending_upload_locked(sf, *p);
-    staging_hold_end_locked(p->chunk, recorded);
+    record_pending_upload_locked(sf, *p);
+    staging_hold_end_locked(p->chunk, true);
     p->done = true;
-    if (!recorded) {
-        // No staging for the untile's result: the image would stay UNDEFINED, so the surface fails, as an upload with
-        // no staging does (a replacement's file is left out: the game's texture next, texture_view_uncached).
-        if (sf.repl) texture_mods::exclude(*sf.repl, "no staging for its upload");
-        sf.failed = true;
-        if (ahead_defer::g_failed.fetch_add(1, std::memory_order_relaxed) < 4)
-            host_log("texture: made ahead 0x%llx %ux%u: no upload staging to record its upload in; the surface fails",
-                     static_cast<unsigned long long>(sf.base), sf.width, sf.height);
-        return;
-    }
     ahead_defer::g_recorded[site].fetch_add(1, std::memory_order_relaxed);
     if (site == ahead_defer::kAtBind && p->made_in == g.flushes) ahead_defer::g_bound_in_made.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1561,68 +1279,43 @@ void drop_pending_locked(PendingUpload& p) {
     p.done = true;
 }
 
-// Made ahead with window imports (upload_surface): the tiled bytes copied into upload staging by the prep pool, and
-// the upload's GPU work recorded once that is done. False: not here (upload_surface goes on as before).
-bool defer_upload_locked(Surface& sf, const std::uint8_t* src) {
-    std::vector<UntileGpuPass> probe;
-    if (!gpu_untile_plan(sf, 256, probe, 256)) return false;  // a layout the GPU untile takes (the addresses come later)
-    DevBuffer span;
-    VkDeviceSize offset = 0;
-    if (!acquire_staging_locked(span, sf.total_src - sf.src_skip, offset)) return false;
-    auto p = std::make_shared<PendingUpload>();
-    p->chunk = staging_hold_locked(span.buffer);
-    if (!p->chunk.buffer) return false;  // (the span goes with this recording, unused)
-    p->offset = offset;
-    p->base = sf.base;
-    p->made_in = g.flushes;
-    std::shared_ptr<TexturePrep> prep = new_prep(sf, src);
-    prep->src_copy = static_cast<std::uint8_t*>(span.map);
-    prep->hash_only = true;
-    prep->no_hash = !sf.hashed;
-    prep_census::tag(*prep, prep_census::kOrAhead, sf.total_src);
-    PrepPool::get().submit(prep);
-    sf.prep = prep;
-    p->prep = std::move(prep);
-    sf.pending = p;
-    g_pending_uploads.push_back(std::move(p));
-    ahead_defer::g_deferred.fetch_add(1, std::memory_order_relaxed);
-    ahead_defer::g_deferred_bytes.fetch_add(sf.total_src - sf.src_skip, std::memory_order_relaxed);
-    if (g_pending_uploads.size() > ahead_defer::g_most.load(std::memory_order_relaxed))
-        ahead_defer::g_most.store(g_pending_uploads.size(), std::memory_order_relaxed);
-    return true;
-}
-
-// BBHOST_TEX_DETILE=cpu or compare: a texture made ahead takes a staging span of its image's size, held until
-// its record (as defer_upload_locked's), and the prep pool detiles the guest's tiled bytes straight into it; the
-// upload's GPU work - one copy into the image - is recorded once that is done, at the next submission
-// (textures_record_ahead_locked) or before anything uses the image (record_pending_locked), which waits for it.
-// Compare mode: the span holds the tiled bytes' copy after the image's levels, the prep detiles that copy, and the
-// record has the GPU untile it beside. False: no staging for it (upload_surface goes on, waited for at the submission).
+// A texture made ahead takes a staging span of its image's size, held until its record, and the prep pool detiles the
+// guest's tiled bytes straight into it; the upload's GPU work - one copy into the image - is recorded once that is
+// done, at the next submission (textures_record_ahead_locked) or before anything uses the image
+// (record_pending_locked), which waits for it. False: no staging for it (upload_surface goes on, waited for at the
+// submission).
 std::atomic<std::uint64_t> g_detile_deferred{0}, g_detile_deferred_bytes{0}, g_detile_pending_gpu{0}, g_detile_at_once{0};
-std::atomic<std::uint64_t> g_detile_pending_gpu_ahead{0};
 std::atomic<std::uint64_t> g_detile_read_early{0};  // ... of them read by the CPU all the same, before the write: uploaded again
-std::atomic<int> g_detile_pending_logged{0};
+// An upload with a GPU write still to land on its own bytes waits for that write's submission and is detiled on the
+// CPU after it, and such a texture is not made ahead (upload_surface, textures_create_ahead_locked). Those waits, by
+// whether a loading screen was up (1) or not (0): how many, the time waited in all and the longest.
+std::atomic<std::uint64_t> g_detile_waited[2] = {}, g_detile_wait_us[2] = {}, g_detile_wait_us_max[2] = {};
+std::atomic<std::uint64_t> g_detile_page_only{0};  // ... and those whose pages alone had a write (a neighbour's): not waited for
+std::atomic<int> g_detile_wait_logged{0};
+// BBHOST_TEST_UPLOAD_WAIT=<n> (a test): every n-th upload a bind makes takes the wait above as if a GPU write were
+// still to land on it in the recording under way - submitted in the middle of its draw, waited for, then detiled -
+// so that path runs where no write ever asks for it. Counted apart.
+const std::uint64_t g_test_upload_wait = [] {
+    const char* e = std::getenv("BBHOST_TEST_UPLOAD_WAIT");
+    return e ? std::strtoull(e, nullptr, 10) : 0ull;
+}();
+std::atomic<std::uint64_t> g_test_uploads_seen{0}, g_test_upload_waits{0}, g_test_upload_waits_carried{0};
+// A carried surface's upload (carry_surface_locked, its levels the old image had not) under way on this thread: with
+// BBHOST_TEST_UPLOAD_WAIT it always takes the test's wait, the path where an old image is copied from after it.
+thread_local bool t_carry_upload = false;
 bool no_identity_hash(const Surface& sf);
-bool defer_detile_locked(Surface& sf, const std::uint8_t* src, bool compare) {
-    const std::size_t linear = (sf.total_dst + 255) & ~std::size_t{255};
-    const std::size_t tiled = compare ? sf.total_src - sf.src_skip : 0;
+bool defer_detile_locked(Surface& sf, const std::uint8_t* src) {
     DevBuffer span;
     VkDeviceSize offset = 0;
-    if (!acquire_staging_locked(span, linear + tiled, offset)) return false;
+    if (!acquire_staging_locked(span, (sf.total_dst + 255) & ~std::size_t{255}, offset)) return false;
     auto p = std::make_shared<PendingUpload>();
     p->chunk = staging_hold_locked(span.buffer);
     if (!p->chunk.buffer) return false;  // (the span goes with this recording, unused)
     p->offset = offset;
-    p->linear = true;
-    p->tiled_at = compare ? offset + linear : 0;
     p->base = sf.base;
     p->made_in = g.flushes;
     std::shared_ptr<TexturePrep> prep = new_prep(sf, src);
     prep->dst = static_cast<std::uint8_t*>(span.map);
-    if (compare) {
-        prep->src_copy = static_cast<std::uint8_t*>(span.map) + linear;
-        prep->from_copy = true;
-    }
     prep->no_hash = no_identity_hash(sf);
     prep->bands = false;
     prep->ahead = true;
@@ -1703,31 +1396,24 @@ bool seed_from_target_locked(Surface& sf, bool first) {
     return true;
 }
 
-// BBHOST_TEX_DETILE=cpu or compare: the upload detiled on the CPU into staging and copied into the image from there.
-// Made ahead, its copy is recorded once the detile is done (defer_detile_locked); otherwise it is recorded now and the
-// detile runs on the prep pool, waited for by the submission that copies it (textures_before_submit) - or here, with
-// the prep pool off (BBHOST_TEX_ASYNC=0).
+// The upload detiled on the CPU into staging and copied into the image from there. Made ahead, its copy is recorded
+// once the detile is done (defer_detile_locked); otherwise it is recorded now and the detile runs on the prep pool,
+// waited for by the submission that copies it (textures_before_submit) - or here, with the prep pool off
+// (BBHOST_TEX_ASYNC=0).
 bool detile_upload_locked(Surface& sf, const std::uint8_t* src, VkImageAspectFlags aspect, bool undefined, bool first, bool deferrable) {
-    const bool compare = detile_mode() == detile::Mode::kCompare && !sf.repl;
     const auto t_part = std::chrono::steady_clock::now();
-    if (deferrable && g_ahead_defer && first && t_force_async && defer_detile_locked(sf, src, compare)) {
+    if (deferrable && g_ahead_defer && first && t_force_async && defer_detile_locked(sf, src)) {
         g_tex_staging_us.fetch_add(us_since(t_part), std::memory_order_relaxed);
         uploaded(sf);
         return true;
     }
-    const std::size_t linear = (sf.total_dst + 255) & ~std::size_t{255};
-    const std::size_t tiled = compare ? sf.total_src - sf.src_skip : 0;
     DevBuffer staging;
     VkDeviceSize staging_offset = 0;
-    if (!acquire_staging_locked(staging, linear + tiled, staging_offset)) return false;
+    if (!acquire_staging_locked(staging, (sf.total_dst + 255) & ~std::size_t{255}, staging_offset)) return false;
     g_tex_staging_us.fetch_add(us_since(t_part), std::memory_order_relaxed);
     g_detile_at_once.fetch_add(1, std::memory_order_relaxed);
     std::shared_ptr<TexturePrep> prep = new_prep(sf, src);
     prep->dst = static_cast<std::uint8_t*>(staging.map);
-    if (compare) {
-        prep->src_copy = static_cast<std::uint8_t*>(staging.map) + linear;
-        prep->from_copy = true;
-    }
     prep->no_hash = !sf.hashed;
     if (g_tex_async || t_force_async) {
         prep_census::tag(*prep, t_force_async ? prep_census::kOrAhead : first ? prep_census::kOrBind : prep_census::kOrAgain, sf.total_src);
@@ -1745,8 +1431,6 @@ bool detile_upload_locked(Surface& sf, const std::uint8_t* src, VkImageAspectFla
     UploadRecord u;
     u.staging = staging;
     u.staging_offset = staging_offset;
-    u.detiled = static_cast<const std::uint8_t*>(staging.map);
-    if (compare) plan_detile_check_locked(sf, u, staging.address + staging_offset + linear);
     record_upload_locked(sf, u, aspect, undefined);
     uploaded(sf);
     return true;
@@ -1812,144 +1496,95 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
     const auto* src = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(sf.base));
     // A texture known by identity takes no hashes (no_identity_hash); every path below keeps to it.
     sf.hashed = !no_identity_hash(sf);
-    // BBHOST_TEX_DETILE=cpu or compare (detile_mode): detiled on the CPU, straight into staging. A source with a GPU
-    // write still to land on it - a copy-back the GPU has not run yet, which the CPU would read too early - is untiled
-    // by the GPU through its import below, as up to v0.2.40 (counted). The checks (BBHOST_UNTILE_CHECK) and the probe
-    // (BBHOST_TEX_PROBE) keep their own way below, on the CPU.
-    // That untile reads the source through its import straight into upload staging: no untile scratch in the CPU's mode.
-    int gpu_untile = gpu_untile_level();
-    const bool untile_vram = g_untile_vram && !detile_on_cpu();
+    // Detiled on the CPU, straight into staging (detile_upload_locked). A source with a GPU write still to land on its
+    // own bytes - a copy into its memory the GPU has not run yet (a target copied into a texture made without data, at a
+    // load), which the CPU would read too early - first waits for that write's submission, submitted now if it is the
+    // recording under way; one whose pages alone hold a write (a neighbour's: the exact table, host/vertex_recorded.h)
+    // waits for nothing. Counted and timed by whether a loading screen was up. The checks (BBHOST_UNTILE_CHECK) and the
+    // probe (BBHOST_TEX_PROBE) keep their own way below.
     const bool writes_pending = gpu_writes_pending_locked(sf.base, sf.total_src);
-    if (detile_on_cpu() && !g_untile_check && sf.base != tex_probe_base()) {
-        if (!writes_pending) return detile_upload_locked(sf, src, aspect, undefined, first, deferrable);
+    if (!g_untile_check && sf.base != tex_probe_base()) {
+        if (!writes_pending) {
+            if (g_test_upload_wait && !t_force_async &&
+                (t_carry_upload || g_test_uploads_seen.fetch_add(1, std::memory_order_relaxed) % g_test_upload_wait == 0)) {
+                const std::uint64_t serial = g.flushes;  // as if a write were still to land in the recording under way
+                submit_in_draw_locked();
+                wait_submission_locked(serial);
+                g_test_upload_waits.fetch_add(1, std::memory_order_relaxed);
+                if (t_carry_upload && g_test_upload_waits_carried.fetch_add(1, std::memory_order_relaxed) < 4) {
+                    host_log("texture: BBHOST_TEST_UPLOAD_WAIT: carried surface 0x%llx %ux%u (%zu levels) took the wait in its upload, its old "
+                             "image copied from after it in the next recording (flip %llu)", static_cast<unsigned long long>(sf.base), sf.width,
+                             sf.height, sf.levels.size(), static_cast<unsigned long long>(hle_video_flip_count()));
+                }
+            }
+            return detile_upload_locked(sf, src, aspect, undefined, first, deferrable);
+        }
+        std::uint64_t serial = 0;
+        if (!gpu_writes_exact_pending_locked(sf.base, sf.total_src, nullptr, nullptr, &serial)) {
+            g_detile_page_only.fetch_add(1, std::memory_order_relaxed);
+            return detile_upload_locked(sf, src, aspect, undefined, first, deferrable);
+        }
+        if (t_force_async) {
+            // Made ahead anyway (a region's upload made it): read now, and uploaded again at its next bind in another
+            // recording, until one finds the write landed.
+            sf.gx_dirty = true;
+            sf.cp_dirty = true;  // (the next upload is that write's: census_upload)
+            sf.cp_dirty_serial = g.flushes;
+            g_detile_read_early.fetch_add(1, std::memory_order_relaxed);
+            return detile_upload_locked(sf, src, aspect, undefined, first, deferrable);
+        }
+        const bool loading = loading_screen_now();
+        const std::uint64_t behind = serial >= g.completed_submits ? serial + 1 - g.completed_submits : 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        // The write is in the recording under way: submitted now, in the middle of the draw whose bind asked for the
+        // upload - none of the sweeps that might take what it has resolved (submit_in_draw_locked).
+        if (serial >= g.flushes) submit_in_draw_locked();
+        wait_submission_locked(serial);
+        const std::uint64_t us = us_since(t0);
         g_detile_pending_gpu.fetch_add(1, std::memory_order_relaxed);
-        if (t_force_async) g_detile_pending_gpu_ahead.fetch_add(1, std::memory_order_relaxed);
-        if (g_detile_pending_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        g_detile_waited[loading].fetch_add(1, std::memory_order_relaxed);
+        g_detile_wait_us[loading].fetch_add(us, std::memory_order_relaxed);
+        for (std::uint64_t m = g_detile_wait_us_max[loading].load(std::memory_order_relaxed);
+             us > m && !g_detile_wait_us_max[loading].compare_exchange_weak(m, us, std::memory_order_relaxed);) {
+        }
+        if (g_detile_wait_logged.fetch_add(1, std::memory_order_relaxed) < (loading ? 8 : 24)) {
             GxResourceInfo r;
             const bool gx = gx_resource_at(sf.base, std::max<std::size_t>(sf.total_src, 1), &r);
-            host_log("texture: 0x%llx %ux%u vkformat %d (%zu KiB, %s, %s) has a GPU write still to land on its memory: the GPU reads it "
-                     "after that, through its import", static_cast<unsigned long long>(sf.base), sf.width, sf.height, static_cast<int>(sf.format),
-                     sf.total_src >> 10, t_force_async ? "made ahead" : first ? "a bind's first upload" : "uploaded again",
-                     !gx ? "no GX resource" : r.initial_data ? "made with data" : "made without data");
+            host_log("texture: 0x%llx %ux%u vkformat %d (%zu KiB, %s, %s) had a GPU write still to land on its bytes (%llu submissions "
+                     "behind): detiled on the CPU after %.2f ms waiting for it, %s (flip %llu)",
+                     static_cast<unsigned long long>(sf.base), sf.width, sf.height, static_cast<int>(sf.format), sf.total_src >> 10,
+                     first ? "a bind's first upload" : "uploaded again",
+                     !gx ? "no GX resource" : r.initial_data ? "made with data" : "made without data", static_cast<unsigned long long>(behind),
+                     us / 1000.0, loading ? "at a loading screen" : "IN PLAY", static_cast<unsigned long long>(hle_video_flip_count()));
         }
-        gpu_untile = 1;
+        return detile_upload_locked(sf, src, aspect, undefined, first, deferrable);
     }
-    DevBuffer staging;
-    auto t_part = std::chrono::steady_clock::now();
-    VkDeviceSize staging_offset = 0;
-    // The device-local route (g_untile_vram): the guest bytes as a copy
-    // source, and one scratch span holding the tiled copy then the linear
-    // result. Taken only where the GPU untile would run anyway.
-    Located vram_src;
-    DevBuffer vram;
-    VkDeviceSize vram_off = 0;
-    // The tiled bytes the image's levels come from: all of them, or from the
-    // first a reduced texture keeps (Surface::src_skip).
-    const std::size_t src_bytes = sf.total_src - sf.src_skip;
-    const std::uint64_t vram_src_span = (src_bytes + 255) & ~std::uint64_t{255};
-    std::vector<UntileGpuPass> passes;
-    bool in_vram = false;
-    // Window imports (BBHOST_IMPORT_WINDOWS=1): the tiled bytes reach the GPU
-    // through upload staging, copied by the prep pass (which reads them for
-    // its hashes anyway; the submission waits for it), not through an import
-    // of guest memory; without the device-local route the CPU untiles. Not
-    // while a GPU write is still to land on them (a copy-back the GPU has not
-    // run yet): the CPU's copy would miss it, where the import is read after
-    // it in queue order - such a source goes through its import as before.
-    const bool staged_src = !imports_whole() && !writes_pending;
-    if (!imports_whole() && !staged_src) g_staged_src_pending.fetch_add(1, std::memory_order_relaxed);
-    DevBuffer src_stage;
-    VkDeviceSize src_stage_off = 0;
-    const ImportSite site("a texture's source");
-    if (deferrable && g_ahead_defer && first && t_force_async && staged_src && gpu_untile == 1 && untile_vram && !g_untile_check &&
-        sf.base != tex_probe_base() && untile_gpu_available_locked() && defer_upload_locked(sf, src)) {
-        g_tex_staging_us.fetch_add(us_since(t_part), std::memory_order_relaxed);
-        uploaded(sf);
-        return true;
-    }
-    if (gpu_untile == 1 && untile_vram && !g_untile_check && sf.base != tex_probe_base() && untile_gpu_available_locked() &&
-        (staged_src || guest_device_address(sf.base, sf.total_src))) {
-        if (staged_src) {
-            vram_src = acquire_staging_locked(src_stage, src_bytes, src_stage_off) ? Located{src_stage.buffer, src_stage_off, src_bytes}
-                                                                                   : Located{};
-        } else {
-            vram_src = locate(sf.base + sf.src_skip, src_bytes);
-        }
-        if (vram_src.buffer && vram_src.avail >= src_bytes && acquire_scratch_locked(vram, vram_src_span + sf.total_dst, vram_off)) {
-            in_vram = gpu_untile_plan(sf, vram.address + vram_off + vram_src_span, passes, vram.address + vram_off);
-            if (!in_vram) passes.clear();
-        }
-    }
-    if (!in_vram && !acquire_staging_locked(staging, sf.total_dst, staging_offset)) return false;
-    g_tex_staging_us.fetch_add(us_since(t_part), std::memory_order_relaxed);
-    std::shared_ptr<TexturePrep> prep = new_prep(sf, src);
-    prep->dst = static_cast<std::uint8_t*>(staging.map);  // null on the device-local route: the prep only hashes
-    if (in_vram && staged_src) prep->src_copy = static_cast<std::uint8_t*>(src_stage.map);  // (the map is the placement's own)
-    // On the GPU where it can: the prep only hashes the source, off this
-    // thread, and nothing waits for it before the submission - unless it
-    // also copies the source into staging (window imports).
-    const bool on_gpu = in_vram || (!staged_src && gpu_untile && !g_untile_check && sf.base != tex_probe_base() &&
-                                    untile_gpu_available_locked() && gpu_untile_plan(sf, staging.address + staging_offset, passes));
-    if (gpu_untile && !on_gpu) g_gpu_untile_declined.fetch_add(1, std::memory_order_relaxed);
-    // A write still to land that the GPU's untile cannot follow (a tiling or an element size it does not take): the CPU reads
-    // the memory now, as it was before the write. It is uploaded again at its next bind in another recording, until one
-    // finds the write landed.
-    if (writes_pending && !on_gpu) {
+    // The checks and the probe: the memory as it is now, detiled here, on this thread. One with a GPU write still to land
+    // on it is read before the write and uploaded again at its next bind in another recording, until one finds the
+    // write landed.
+    if (writes_pending) {
         sf.gx_dirty = true;
         sf.cp_dirty = true;  // (the next upload is that write's: census_upload)
         sf.cp_dirty_serial = g.flushes;
         g_detile_read_early.fetch_add(1, std::memory_order_relaxed);
     }
-    DevBuffer cpu_copy;  // BBHOST_GPU_UNTILE=2: the CPU's untile of the same upload, compared later
-    if (on_gpu && gpu_untile == 2) {
-        VkDeviceSize cpu_offset = 0;
-        if (acquire_staging_locked(cpu_copy, sf.total_dst, cpu_offset)) {
-            std::memset(cpu_copy.map, 0, sf.total_dst);
-            prep->dst = static_cast<std::uint8_t*>(cpu_copy.map);
-            run_prep(*prep);  // untiles into the copy and hashes
-            sf.content_hash = prep->content_hash;
-            sf.exact_hash = prep->exact_hash;
-        } else {
-            cpu_copy = DevBuffer{};
-        }
-    }
+    auto t_part = std::chrono::steady_clock::now();
+    DevBuffer staging;
+    VkDeviceSize staging_offset = 0;
+    if (!acquire_staging_locked(staging, sf.total_dst, staging_offset)) return false;
+    g_tex_staging_us.fetch_add(us_since(t_part), std::memory_order_relaxed);
+    std::shared_ptr<TexturePrep> prep = new_prep(sf, src);
+    prep->dst = static_cast<std::uint8_t*>(staging.map);
     prep->no_hash = !sf.hashed;
-    if (on_gpu) {
-        // Only hashing, and no hash to take: nothing for the prep to do.
-        if (!cpu_copy.map && !(prep->no_hash && !prep->src_copy)) {
-            prep->hash_only = true;
-            prep_census::tag(*prep, t_force_async ? prep_census::kOrAhead : first ? prep_census::kOrBind : prep_census::kOrAgain, sf.total_src);
-            PrepPool::get().submit(prep);
-            if (prep->src_copy) g_batch_preps.push_back(prep);  // the staged source is read by this submission
-            sf.prep = prep;
-        }
-    } else
-    // The checks compare two snapshots of the memory; the probe reads it
-    // here: both as the command processor always did.
-    if ((g_tex_async || t_force_async) && !g_untile_check && sf.base != tex_probe_base()) {
-        prep_census::tag(*prep, t_force_async ? prep_census::kOrAhead : first ? prep_census::kOrBind : prep_census::kOrAgain, sf.total_src);
-        PrepPool::get().submit(prep);
-        g_batch_preps.push_back(prep);
-        sf.prep = prep;
-    } else {
-        const auto t_inline = std::chrono::steady_clock::now();
-        run_prep(*prep);
-        g_tex_untile_inline_us.fetch_add(us_since(t_inline), std::memory_order_relaxed);
-        g_tex_untile_inline.fetch_add(1, std::memory_order_relaxed);
-        sf.content_hash = prep->content_hash;
-        sf.exact_hash = prep->exact_hash;
-    }
+    const auto t_inline = std::chrono::steady_clock::now();
+    run_prep(*prep);
+    g_tex_untile_inline_us.fetch_add(us_since(t_inline), std::memory_order_relaxed);
+    g_tex_untile_inline.fetch_add(1, std::memory_order_relaxed);
+    sf.content_hash = prep->content_hash;
+    sf.exact_hash = prep->exact_hash;
     UploadRecord u;
-    u.in_vram = in_vram;
-    u.on_gpu = on_gpu;
-    u.vram_src = vram_src;
-    u.vram = vram;
-    u.vram_off = vram_off;
-    u.vram_src_span = vram_src_span;
     u.staging = staging;
     u.staging_offset = staging_offset;
-    u.cpu_copy = cpu_copy;
-    u.passes = std::move(passes);
     record_upload_locked(sf, u, aspect, undefined);
     uploaded(sf);
     return true;
@@ -2969,7 +2604,12 @@ bool carry_surface_locked(Surface& dst, const Surface& src) {
     const bool partial = dst.levels.size() > nlevels;
     static const bool no_partial = [] { const char* e = std::getenv("BBHOST_CARRY_LEVELS"); return e && *e == '0'; }();
     if (partial && no_partial) return false;
-    if (partial && !upload_surface(dst, VK_IMAGE_ASPECT_COLOR_BIT, true)) return false;
+    if (partial) {
+        t_carry_upload = true;
+        const bool uploaded = upload_surface(dst, VK_IMAGE_ASPECT_COLOR_BIT, true);
+        t_carry_upload = false;
+        if (!uploaded) return false;
+    }
     begin_recording_locked();
     render_end_pass_locked();
     auto barrier = [](VkImage img, VkImageLayout from, VkAccessFlags src_access, VkAccessFlags dst_access) {
@@ -3671,8 +3311,36 @@ const int g_nodata = [] {
 // New surfaces of textures made without data: [0] in all, [1] mapped since (uploaded), [2] seeded from a target drawn
 // there, [3] cleared, [4] zeros copied in (compressed), [5] over a drawn target's memory (an upload would have been
 // "STALE?"); the census's: [6] memory as made, [7] written through GX since, [8] written otherwise, [9] not hashed as made.
-std::atomic<std::uint64_t> g_nodata_n[10] = {};
+std::atomic<std::uint64_t> g_nodata_n[11] = {};  // [10]: made with their resource's pending fill's colour
 std::atomic<int> g_nodata_logged{0};
+
+// A new surface's image cleared to `rgba` (zero_new_surface_locked's zero, or its resource's pending fill's colour): a
+// format a clear takes (float_clearable).
+void clear_new_surface_locked(Surface& sf, const float rgba[4]) {
+    begin_recording_locked();
+    render_end_pass_locked();
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = sf.image;
+    b.subresourceRange = range;
+    b.srcAccessMask = 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    VkClearColorValue v{};
+    const bool bgra = sf.format == VK_FORMAT_B8G8R8A8_UNORM;
+    v.float32[0] = bgra ? rgba[2] : rgba[0];
+    v.float32[1] = rgba[1];
+    v.float32[2] = bgra ? rgba[0] : rgba[2];
+    v.float32[3] = rgba[3];
+    rec().clear_color_image(sf.image, VK_IMAGE_LAYOUT_GENERAL, v, 1, &range);
+    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
 
 void zero_new_surface_locked(Surface& sf) {
     begin_recording_locked();
@@ -3713,7 +3381,7 @@ void zero_new_surface_locked(Surface& sf) {
 }
 
 // The 2D-thin census: new surfaces in a 2D thin tiling whose level 0 is wider or taller than one macro tile - where
-// the 2D address (detile::tiled2d_offset, shaders/untile.comp) takes a whole macro tile's bytes as the stride between
+// the 2D address (detile::tiled2d_offset) takes a whole macro tile's bytes as the stride between
 // macro tiles and the bank from the coordinates whole, so past the first macro tile its elements land past the slice
 // and come out black - by whether a GX texture made with data (its texels the file's), and the first logged by name.
 std::atomic<std::uint64_t> g_2d_new[3] = {}, g_2d_multi[3] = {};  // [made with data, made without, other]
@@ -3735,6 +3403,8 @@ void census_2d_locked(const Surface& sf) {
     }
 }
 
+bool fill_at_make_on();  // (BBHOST_FILL_AT_MAKE, beside take_pending_fill_locked below)
+bool float_clearable(VkFormat f);  // (below, beside textures_fill_surfaces_locked)
 // True: the surface's first content is made here (no upload); false: upload_surface uploads it.
 bool nodata_first_content_locked(Surface& sf) {
     if (!by_identity(sf) || g_nodata == kNodataUpload || !sf.total_src) return false;
@@ -3743,6 +3413,31 @@ bool nodata_first_content_locked(Surface& sf) {
     g_nodata_n[0].fetch_add(1, std::memory_order_relaxed);
     const RtImage* over = rt_overlapping_locked(sf.base, sf.total_src);
     if (over) g_nodata_n[5].fetch_add(1, std::memory_order_relaxed);
+    // The fill its resource was cleared with, which met no image (host/fill_pending.h), its last write: the image is made
+    // with the fill's colour. Not uploaded from the memory the fill never wrote - noted as a GPU write over it all the
+    // same, so the upload would have waited for it - nor cleared again by take_pending_fill_locked once it is in the
+    // cache. A format a clear does not take keeps the upload and that clear after it.
+    float rgba[4];
+    if (g_nodata != kNodataCensus && fill_at_make_on() && sf.block == 1 && float_clearable(sf.format) && sf.image &&
+        render_pending_fill_for_locked(sf.base, sf.total_src, r.gen, r.write_seq, rgba)) {
+        clear_new_surface_locked(sf, rgba);
+        sf.nodata = true;
+        sf.made_with_fill = true;
+        sf.gpu_written = true;  // the image is the storage from here, as a fill over a texture makes it (textures_fill_surfaces_locked)
+        sf.watched = false;
+        sf.hashed = false;
+        sf.exact_at_ms = sf.checked_at_ms = now_ms();
+        g_nodata_n[10].fetch_add(1, std::memory_order_relaxed);
+        tex_event(sf.base, sf.total_src, "made without data 0x%llx %ux%u vkformat %d: made with its pending fill's colour %g %g %g %g, not uploaded",
+                  static_cast<unsigned long long>(sf.base), sf.width, sf.height, static_cast<int>(sf.format), rgba[0], rgba[1], rgba[2], rgba[3]);
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            host_log("texture: 0x%llx %ux%u vkformat %d made without data after the fill its GX resource was cleared with: made with the "
+                     "fill's colour %g %g %g %g, not uploaded", static_cast<unsigned long long>(sf.base), sf.width, sf.height,
+                     static_cast<int>(sf.format), rgba[0], rgba[1], rgba[2], rgba[3]);
+        }
+        return true;
+    }
     // A Map or a copy wrote its memory since, or a copy is still to land on it: that is its content.
     if (gx_written::first_content_from_memory(r.write_seq, gpu_writes_pending_locked(sf.base, sf.total_src))) {
         g_nodata_n[1].fetch_add(1, std::memory_order_relaxed);
@@ -3824,7 +3519,6 @@ void make_replacement(Surface& sf, std::shared_ptr<const texture_mods::Source> s
         sf.levels.push_back(lv);
     }
     sf.total_dst = dst;
-    sf.src_skip = 0;
     sf.slice_dst_bytes = sf.levels[0].dst_slice_bytes;
     sf.repl = std::move(src);
     g_repl_made.fetch_add(1, std::memory_order_relaxed);
@@ -4088,6 +3782,18 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
     }
     auto it = g_surfaces.find(base);
     Surface replaced;  // what this lookup replaces, for carry_surface_locked
+    // The replaced image and its views go behind the recording that last reads them: queued as this lookup ends - after
+    // the new surface is made and a carry has copied from it - however it ends. An upload in between may submit in the
+    // middle of its draw (upload_surface, a GPU write waited for), and the destruction queued before it would have gone
+    // out with that recording while the carry's copy from the old image is in the next.
+    struct DeferReplaced {
+        Surface* s = nullptr;
+        ~DeferReplaced() {
+            if (!s) return;
+            for (auto& v : s->views) defer_destroy_view(v.second);
+            if (s->image) defer_destroy_image(s->image, s->memory);
+        }
+    } defer_replaced;
     bool have_replaced = false;
     bool replaced_other_gen = false;  // ... and it was another resource's image: nothing of it is carried
     if (it != g_surfaces.end()) {
@@ -4158,12 +3864,11 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
                       static_cast<unsigned long long>(base), static_cast<int>(sf.format), sf.width, sf.height, sf.levels.size(),
                       sf.gpu_written ? " gpu-written" : "", static_cast<int>(image_fmt), width, height, want_levels, dfmt, type,
                       base_level, last_level, storage ? " storage" : "", sf.drop != want_drop ? ", texture quality" : "");
-            replaced = sf;  // its image lives until this submission retires
+            replaced = sf;  // its image lives until the recording that last reads it retires (defer_replaced)
             have_replaced = true;
             replaced_other_gen = other_gen;
+            defer_replaced.s = &replaced;
             bump_view_epoch();
-            for (auto& v : sf.views) defer_destroy_view(v.second);
-            defer_destroy_image(sf.image, sf.memory);
             note_surface_erased(it->second);
             g_surfaces.erase(it);
             it = g_surfaces.end();
@@ -4558,7 +4263,7 @@ struct alignas(64) IdViewEntry {
 static_assert(sizeof(IdViewEntry) == 64, "an entry is one line");
 IdViewEntry g_id_views[id_views::kPlaces];
 id_views::TargetPlaces<id_views::kPlaces> g_id_view_targets;  // those of render targets (exchange_target_memos_locked)
-// Stage 4b.1a's readers' copy of each entry's key and view (texture_view_find), written with the entry under
+// The pool's readers' copy of each entry's key and view (its draws' views), written with the entry under
 // cache_rw's lock and nowhere else: the command processor writes an entry's own line at every refresh (refreshed,
 // fast, static_epoch, recheck_ms, key_dim), and a reader on that line took it from the command processor's cache
 // each time.
@@ -4788,8 +4493,6 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
         dims_ok = e.dims_ok;
         dim = e.dim;
         arrayed = e.arrayed;
-        gxvk_lists::cp_note(gxvk_lists::kLookView, id | static_cast<std::uint64_t>(flags) << 32,
-                            reinterpret_cast<std::uint64_t>(e.view));  // stage 4b.1a's compare
         return e.view;
     }
     if (run_part_stop(kRunStopImages)) return VK_NULL_HANDLE;  // made in order (BBHOST_RUN_COMMIT)
@@ -4845,8 +4548,6 @@ VkImageView texture_view_by_id(std::uint32_t id, const std::uint32_t* w, bool st
         }
         if (slot) *slot = e.slot;
         if (base) *base = e.base;
-        gxvk_lists::cp_note(gxvk_lists::kLookView, id | static_cast<std::uint64_t>(flags) << 32,
-                            reinterpret_cast<std::uint64_t>(view));  // stage 4b.1a's compare
     }
     return view;
 }
@@ -4904,16 +4605,6 @@ bool texture_view_splice_again(std::uint32_t id, std::uint8_t flags, VkImageView
     const VkImageView now = texture_view_by_id(id, w, (flags & 1) != 0, dims_ok, dim, arrayed, (flags & 2) != 0, (flags & 4) != 0, nullptr, nullptr);
     g_splice_view_again[now == view ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
     return now == view;
-}
-
-// Stage 4b.1a's reader path (host/cache_rw.h, under its shared lock): the view
-// the entry for `id` holds while it stands - no refresh asked, nothing counted
-// or made; null when it is not made yet (the command processor makes it, and
-// refreshes its surface, in order).
-VkImageView texture_view_find(std::uint32_t id, std::uint8_t flags) {
-    const IdViewPub* const e = id_view_pub(id);
-    if (!e || e->epoch != static_cast<std::uint32_t>(g_view_epoch) || e->flags != flags) return VK_NULL_HANDLE;
-    return e->view;
 }
 
 bool texture_key_dims_by_id(std::uint32_t id, std::uint8_t flags, bool depth, std::uint32_t& dim, bool& arrayed) {
@@ -5008,24 +4699,21 @@ void textures_census_report() {
         using namespace prep_census;
         std::string q, b;
         for (int o = 0; o < kOrigins; ++o) {
-            for (int k = 0; k < kKinds; ++k) {
-                char t[200];
-                if (const std::uint64_t n = g_queued[o][k].load()) {
-                    std::snprintf(t, sizeof t, "%s%s, %s %llu (%llu MiB)", q.empty() ? "" : "; ", kOriginName[o], kKindName[k],
-                                  static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_queued_bytes[o][k].load() >> 20));
-                    q += t;
-                }
-                for (int site = 0; site < 2; ++site) {
-                    if (const std::uint64_t n = g_blocked[site][o][k].load()) {
-                        std::snprintf(t, sizeof t, "%s%s: %s, %s %llu (%.1f ms)", b.empty() ? "" : "; ", site ? "a refresh" : "the submission",
-                                      kOriginName[o], kKindName[k], static_cast<unsigned long long>(n),
-                                      static_cast<double>(g_blocked_us[site][o][k].load()) / 1000.0);
-                        b += t;
-                    }
+            char t[200];
+            if (const std::uint64_t n = g_queued[o].load()) {
+                std::snprintf(t, sizeof t, "%s%s %llu (%llu MiB)", q.empty() ? "" : "; ", kOriginName[o], static_cast<unsigned long long>(n),
+                              static_cast<unsigned long long>(g_queued_bytes[o].load() >> 20));
+                q += t;
+            }
+            for (int site = 0; site < 2; ++site) {
+                if (const std::uint64_t n = g_blocked[site][o].load()) {
+                    std::snprintf(t, sizeof t, "%s%s: %s %llu (%.1f ms)", b.empty() ? "" : "; ", site ? "a refresh" : "the submission",
+                                  kOriginName[o], static_cast<unsigned long long>(n), static_cast<double>(g_blocked_us[site][o].load()) / 1000.0);
+                    b += t;
                 }
             }
         }
-        host_log("gxvk census: texture preps queued by where their upload came from and what they do: %s", q.empty() ? "none" : q.c_str());
+        host_log("gxvk census: texture preps queued by where their upload came from: %s", q.empty() ? "none" : q.c_str());
         std::string st;
         for (int k = 0; k < kSettleSites; ++k) {
             char t[96];
@@ -5137,19 +4825,11 @@ VkSampler sampler_for(const std::uint32_t* s, bool compare) {
     };
     static Memo memo[64];  // under g.mu
     Memo& m = memo[(s[0] ^ (s[1] * 31u) ^ (s[2] * 17u) ^ (s[3] * 7u) ^ (compare ? 1u : 0u)) & 63];
-    if (m.sampler && m.compare == compare && std::memcmp(m.w, s, 16) == 0) {
-        if (gxvk_lists::compare() && gxvk_lists::t_cp_look) {  // stage 4b.1a's compare: the answer by its key
-            std::uint64_t key = fnv1a(s, 16);
-            key = fnv1a(&compare, 1, key);
-            gxvk_lists::cp_note(gxvk_lists::kLookSampler, key, reinterpret_cast<std::uint64_t>(m.sampler));
-        }
-        return m.sampler;
-    }
+    if (m.sampler && m.compare == compare && std::memcmp(m.w, s, 16) == 0) return m.sampler;
     std::uint64_t key = fnv1a(s, 16);
     key = fnv1a(&compare, 1, key);
     auto it = g_samplers.find(key);
     if (it != g_samplers.end()) {
-        gxvk_lists::cp_note(gxvk_lists::kLookSampler, key, reinterpret_cast<std::uint64_t>(it->second));  // stage 4b.1a's compare
         if (run_part()) return it->second;  // a run part's draw writes no memo (BBHOST_RUN_COMMIT)
         std::memcpy(m.w, s, 16);
         m.compare = compare;
@@ -5223,14 +4903,13 @@ VkSampler sampler_for(const std::uint32_t* s, bool compare) {
         g_samplers[key] = out;
     }
     if (out) g_sampler_records[out] = sci;
-    gxvk_lists::cp_note(gxvk_lists::kLookSampler, key, reinterpret_cast<std::uint64_t>(out));  // stage 4b.1a's compare
     return out;
 }
 
 VkSampler sampler_with_lod_bias(VkSampler base, float bias) {
     if (!base || bias == 0.0f) return base;
     // By the sampler and the bias in 1/256ths (the S#'s own steps). Read by a
-    // run part's draw, written in order (under g.mu).
+    // run part's draw and the pool's, written in order, under the readers' lock.
     static std::map<std::pair<VkSampler, std::int32_t>, VkSampler> biased;
     const auto key = std::make_pair(base, static_cast<std::int32_t>(bias * 256.0f + (bias < 0.0f ? -0.5f : 0.5f)));
     if (const auto it = biased.find(key); it != biased.end()) return it->second;
@@ -5247,6 +4926,7 @@ VkSampler sampler_with_lod_bias(VkSampler base, float bias) {
         else
             out = base;
     }
+    cache_rw::Write cw(cache_rw::kSamplers);  // stage 4b.1b's readers see it whole
     biased[key] = out;
     return out;
 }
@@ -5353,8 +5033,8 @@ VkSampler sampler_filtered(VkSampler base) {
 VkSampler sampler_nearest(VkSampler base) { return sampler_filtered<false>(base); }
 VkSampler sampler_linear(VkSampler base) { return sampler_filtered<true>(base); }
 
-// Stage 4b.1a's reader path (under cache_rw's shared lock): the sampler made
-// for these words, null when it is not made yet.
+// The reader path (under cache_rw's shared lock: a pool thread's list-mode
+// draw): the sampler made for these words, null when it is not made yet.
 VkSampler sampler_find(const std::uint32_t* s, bool compare) {
     std::uint64_t key = fnv1a(s, 16);
     key = fnv1a(&compare, 1, key);
@@ -5388,6 +5068,7 @@ void surface_queue_writeback(std::uint64_t base) {
 // built for it. Resolved the way a bind resolves it (so the first bind finds
 // the surface, its upload already queued to the prep pool).
 std::atomic<std::uint64_t> g_ahead_surfaces{0}, g_ahead_already{0}, g_ahead_failed{0}, g_ahead_held{0};
+std::atomic<std::uint64_t> g_ahead_write_pending{0};  // not made ahead: a GPU write still to land on the resource's bytes
 
 // While video memory is down to the reserve and a block (where the image heap
 // may no longer grow for textures, and the eviction looks for room), none is
@@ -5428,6 +5109,14 @@ std::atomic<std::uint64_t> g_ahead_replaced_gen{0}, g_ahead_adopted{0};
 
 bool textures_create_ahead_locked(const std::uint32_t* w, std::uint64_t gen, bool deferrable) {
     const std::uint64_t base = tsharp_base(w);
+    // A GPU write still to land on the resource's own bytes (a copy into its memory the GPU has not run): the thread
+    // that makes textures ahead does not wait for it with the renderer's lock held - its first bind makes it, by when
+    // the write has most likely landed (else that bind's upload waits for it: upload_surface).
+    if (GxResourceInfo r; gx_resource_at(base, 1, &r) && r.memory == base &&
+                          gpu_writes_exact_pending_locked(base, std::max<std::uint64_t>(r.bytes, 1))) {
+        g_ahead_write_pending.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     if (auto old = g_surfaces.find(base); old != g_surfaces.end()) {
         // Another resource's image (the memory's previous owner, whose
         // destruction may not have retired it yet): this resource gets its
@@ -5511,6 +5200,31 @@ bool float_clearable(VkFormat f) {
             return false;
     }
 }
+int textures_wait_preps_over_locked(std::uint64_t va, std::uint64_t bytes) {
+    if (!bytes || !surface_pages(va, va + bytes)) return 0;
+    int waited = 0;
+    const auto settle = [&](const std::shared_ptr<TexturePrep>& p) {
+        if (!p || prep_done(*p)) return;
+        prep_census::timed_wait(*p, 0);
+        ++waited;
+    };
+    const std::uint64_t end = va + bytes;
+    const std::uint64_t first = va > kLargeSurfaceSrc ? va - kLargeSurfaceSrc : 0;
+    for (auto kv = g_surfaces.lower_bound(first); kv != g_surfaces.end() && kv->first < end; ++kv) {
+        Surface& sf = kv->second;
+        if (sf.total_src > kLargeSurfaceSrc || !sf.total_src || sf.base + sf.total_src <= va) continue;  // (the large ones below)
+        settle(sf.prep);
+        if (sf.pending) settle(sf.pending->prep);
+    }
+    const std::uint64_t large_first = va > g_max_large_src ? va - g_max_large_src : 0;
+    for (auto kv = g_large_surfaces.lower_bound(large_first); kv != g_large_surfaces.end() && kv->first < end; ++kv) {
+        Surface& sf = *kv->second;
+        if (sf.base + sf.total_src <= va) continue;
+        settle(sf.prep);
+        if (sf.pending) settle(sf.pending->prep);
+    }
+    return waited;
+}
 int textures_fill_surfaces_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]) {
     if (!bytes || !surface_pages(va, va + bytes)) return 0;
     int cleared = 0;
@@ -5569,8 +5283,9 @@ const bool g_fill_at_make = [] {
     const char* e = std::getenv("BBHOST_FILL_AT_MAKE");
     return !(e && e[0] == '0');
 }();
+bool fill_at_make_on() { return g_fill_at_make; }
 void take_pending_fill_locked(const Surface& sf) {
-    if (!g_fill_at_make || !sf.total_src) return;
+    if (!g_fill_at_make || !sf.total_src || sf.made_with_fill) return;  // (one made with the fill's colour has it)
     GxResourceInfo r;
     if (!gx_resource_at(sf.base, 1, &r) || r.memory != sf.base || r.type < 2) return;
     float rgba[4];
@@ -6053,6 +5768,7 @@ bool textures_copy_image_region_locked(const GpuImageCopy& c) {
     if (dst.rt) {
         g_image_copy_rt_dst.fetch_add(1, std::memory_order_relaxed);
         dst.rt->fill_last = false;  // written: a fill is no longer its last write
+        render_rt_written_locked(*dst.rt);
     }
     begin_recording_locked();
     render_end_pass_locked();
@@ -6260,6 +5976,7 @@ int textures_copy_resource_locked(std::uint64_t src, std::uint64_t src_gen, std:
     if (to_rt) {
         to_rt->initialised = true;
         to_rt->fill_last = false;
+        render_rt_written_locked(*to_rt);
         tex_event(dst, static_cast<std::uint64_t>(to_w) * to_h * 4, "resource copy into target 0x%llx %ux%u from texture 0x%llx (generation %llu): image to image",
                   static_cast<unsigned long long>(dst), to_w, to_h, static_cast<unsigned long long>(src), static_cast<unsigned long long>(src_gen));
     } else {
@@ -6547,15 +6264,20 @@ void textures_follow_mods_locked() {
     host_log("texture mods: %zu textures made again at their next bind (their files changed, or were indexed after they were made)", gone);
 }
 
-void textures_before_submit() {
+void textures_before_submit(bool in_draw) {
     g_coarse_ms = now_ms();
-    textures_follow_quality_locked();
-    textures_follow_mods_locked();
+    if (!in_draw) {
+        textures_follow_quality_locked();
+        textures_follow_mods_locked();
+    }
     for (const std::shared_ptr<TexturePrep>& p : g_batch_preps) {
         if (prep_census::on() && !prep_done(*p)) prep_census::blocked(prep_census::kBatch);
         prep_census::timed_wait(*p, 0);
     }
     g_batch_preps.clear();
+    // In the middle of a draw (submit_in_draw_locked) nothing more: the draw holds views it resolved, and the surfaces
+    // under them may be the very ones a retirement, sweep, eviction or drain would take.
+    if (in_draw) return;
     retire_surfaces_locked();
     image_reuse_sweep_locked();
     evict_cold_surfaces_locked();
@@ -7694,6 +7416,37 @@ void textures_swap_target_views_locked(std::uint64_t a, std::uint64_t b) {
     exchange_target_memos_locked(a, b);
 }
 
+bool live_surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes, int* stale) {
+    if (stale) *stale = 0;
+    if (!bytes || !surface_pages(va, va + bytes)) return false;
+    // Each surface over [va, end), as surfaces_may_cover_locked finds them - the ordinary ones within kLargeSurfaceSrc,
+    // then the large ones - told live or stale by host/vertex_recorded.h's surfaces_cover.
+    const std::uint64_t end = va + bytes;
+    const std::uint64_t first = va > kLargeSurfaceSrc ? va - kLargeSurfaceSrc : 0;
+    const std::uint64_t large_first = va > g_max_large_src ? va - g_max_large_src : 0;
+    auto kv = g_surfaces.lower_bound(first);
+    auto lk = g_large_surfaces.lower_bound(large_first);
+    const auto next = [&](vtx_recorded::SurfaceOver& out) {
+        const Surface* sf = nullptr;
+        for (; !sf && kv != g_surfaces.end() && kv->first < end; ++kv) {
+            const Surface& s = kv->second;
+            if (s.total_src <= kLargeSurfaceSrc && s.total_src && s.base + s.total_src > va) sf = &s;
+        }
+        for (; !sf && lk != g_large_surfaces.end() && lk->first < end; ++lk) {
+            if (lk->second->base + lk->second->total_src > va) sf = lk->second;
+        }
+        if (!sf) return false;
+        out = vtx_recorded::SurfaceOver{};
+        out.by_identity = by_identity(*sf);
+        out.gen = sf->gx_gen;
+        GxResourceInfo r;
+        out.resource_live = out.by_identity && out.gen && gx_resource_at(sf->gx_memory ? sf->gx_memory : sf->base, 1, &r) && r.alive &&
+                            r.gen == sf->gx_gen;
+        return true;
+    };
+    return vtx_recorded::surfaces_cover(next, stale);
+}
+
 bool surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes) {
     if (!bytes || !surface_pages(va, va + bytes)) return false;
     // The pages hold a surface: whether one overlaps these bytes themselves,
@@ -7711,15 +7464,30 @@ bool surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes) {
     return false;
 }
 
+bool surfaces_hold_gpu_content_locked(std::uint64_t va, std::size_t bytes) {
+    if (!bytes || !surface_pages(va, va + bytes)) return false;
+    const std::uint64_t end = va + bytes;
+    const std::uint64_t first = va > kLargeSurfaceSrc ? va - kLargeSurfaceSrc : 0;
+    for (auto kv = g_surfaces.lower_bound(first); kv != g_surfaces.end() && kv->first < end; ++kv) {
+        const Surface& sf = kv->second;
+        if (sf.total_src <= kLargeSurfaceSrc && sf.total_src && sf.base + sf.total_src > va && sf.gpu_written) return true;
+    }
+    const std::uint64_t large_first = va > g_max_large_src ? va - g_max_large_src : 0;
+    for (auto kv = g_large_surfaces.lower_bound(large_first); kv != g_large_surfaces.end() && kv->first < end; ++kv) {
+        if (kv->second->base + kv->second->total_src > va && kv->second->gpu_written) return true;
+    }
+    return false;
+}
+
 std::atomic<std::uint64_t> g_fill_marks_skipped{0};  // surfaces under a fill, not marked dirty (the fill wrote no memory)
 std::atomic<std::uint64_t> g_marks_outside_resource{0};  // GX textures a write reached only past their resource's memory
 // The census of what marks GX textures written: by source, with the first
 // ones logged (surface, write range, resource range).
 std::map<const char*, std::uint64_t> g_identity_marks;  // under g.mu; the sources are literals
 int g_identity_marks_logged = 0;
-int mark_surfaces_dirty_locked(std::uint64_t va, std::size_t bytes, bool memory_written, const char* source) {
+int mark_surfaces_dirty_locked(std::uint64_t va, std::size_t bytes, bool memory_written, const char* source, bool by_gpu) {
     if (!bytes) return 0;
-    shadow_written_locked(va, bytes, true);  // GPU copies and fills land here too
+    shadow_written_locked(va, bytes, by_gpu);  // GPU copies and fills land here too (and the command processor's own)
     // A copy into a GX texture's memory writes that texture as a Map does: its write sequence moves (engine/gx_written.h)
     // - also for one with no image yet, whose first content is then its memory's (nodata_first_content_locked).
     if (memory_written) gx_note_memory_written(va, bytes);
@@ -7776,8 +7544,8 @@ int mark_surfaces_dirty_locked(std::uint64_t va, std::size_t bytes, bool memory_
         // surface really changed. Forcing the upload instead made a single
         // 16 MiB copy re-upload every texture it covered, every frame.
         // A texture known by identity: the copy wrote its resource's memory (the write sequence moved above), and the
-        // write is uploaded at its next bind, as a Map's is (gx_dirty) - through the GPU's untile after the copy, which
-        // the upload finds still to land. Its hashes, which it no longer takes (no_identity_hash), cannot tell: one taken
+        // write is uploaded at its next bind, as a Map's is (gx_dirty) - detiled on the CPU once the copy has landed
+        // (upload_surface waits for it). Its hashes, which it no longer takes (no_identity_hash), cannot tell: one taken
         // here would see the frame before, and the movies' planes uploaded every second frame.
         if (by_identity(sf)) {
             sf.gx_dirty = true;
@@ -8147,11 +7915,13 @@ void textures_report() {
              g_level_aliases.size(), static_cast<unsigned long long>(g_level_alias_copies.load()));
     host_log("texture: untiles on the binding thread %llu in %llu ms (the rest on the prep pool)",
              static_cast<unsigned long long>(g_tex_untile_inline.load()), static_cast<unsigned long long>(g_tex_untile_inline_us.load() / 1000));
-    host_log("texture: ahead: surfaces created at their resource's creation %llu (%llu the cache already had, %llu failed); "
+    host_log("texture: ahead: surfaces created at their resource's creation %llu (%llu the cache already had, %llu failed, %llu left to "
+             "their first bind for a GPU write still to land on them); "
              "found by their first bind %llu (%llu before their untile was done), replaced at it %llu; surfaces retired with their resource %llu "
              "(%llu MiB), kept for a live resource %llu",
              static_cast<unsigned long long>(g_ahead_surfaces.load()), static_cast<unsigned long long>(g_ahead_already.load()),
-             static_cast<unsigned long long>(g_ahead_failed.load()), static_cast<unsigned long long>(g_ahead_used.load()),
+             static_cast<unsigned long long>(g_ahead_failed.load()), static_cast<unsigned long long>(g_ahead_write_pending.load()),
+             static_cast<unsigned long long>(g_ahead_used.load()),
              static_cast<unsigned long long>(g_ahead_bind_before_prep.load()), static_cast<unsigned long long>(g_ahead_replaced.load()),
              static_cast<unsigned long long>(g_retired_surfaces.load()), static_cast<unsigned long long>(g_retired_bytes.load() >> 20),
              static_cast<unsigned long long>(g_retire_kept_live.load()));
@@ -8170,17 +7940,15 @@ void textures_report() {
                 waited += t;
             }
         }
-        host_log("texture: ahead, uploads recorded once their copy was done (BBHOST_GXVK_AHEAD_DEFER=%d%s): %llu (%llu MiB); recorded at a "
+        host_log("texture: ahead, uploads recorded once their detile was done (BBHOST_GXVK_AHEAD_DEFER=%d%s): %llu (%llu MiB); recorded at a "
                  "submission %llu, before a use %llu (%s; %llu bindings in the submission they were made in), dropped with their surface %llu; "
-                 "waited for their copy: %s; no scratch at the record %llu, failed %llu; pending at most %llu; run parts stopped at one "
-                 "%llu; bindings that met one still to be recorded %llu, lost without a drop %llu",
+                 "waited for their detile: %s; pending at most %llu; run parts stopped at one %llu; bindings that met one still to be "
+                 "recorded %llu, lost without a drop %llu",
                  g_ahead_defer, g_ahead_defer ? "" : ", off: recorded at their creation",
                  static_cast<unsigned long long>(g_deferred.load()), static_cast<unsigned long long>(g_deferred_bytes.load() >> 20),
                  static_cast<unsigned long long>(g_recorded[kAtSubmission].load()), static_cast<unsigned long long>(before_use), at.c_str(),
                  static_cast<unsigned long long>(g_bound_in_made.load()), static_cast<unsigned long long>(g_dropped.load()),
-                 waited.empty() ? "none" : waited.c_str(), static_cast<unsigned long long>(g_no_scratch.load()),
-                 static_cast<unsigned long long>(g_failed.load()),
-                 static_cast<unsigned long long>(g_most.load()), static_cast<unsigned long long>(g_part_stops.load()),
+                 waited.empty() ? "none" : waited.c_str(), static_cast<unsigned long long>(g_most.load()), static_cast<unsigned long long>(g_part_stops.load()),
                  static_cast<unsigned long long>(g_met_pending.load()), static_cast<unsigned long long>(g_lost.load()));
     }
     host_log("texture: made by a bind on the binding thread, none made ahead to find: %llu (%llu MiB) - %llu held back from ahead creation "
@@ -8229,18 +7997,23 @@ void textures_report() {
              static_cast<unsigned long long>(g_prep_wait_us.load() / 1000), static_cast<unsigned long long>(g_prep_inline.load()));
     {
         using ull = unsigned long long;
-        host_log("texture: detiled on the CPU (BBHOST_TEX_DETILE=%s): made ahead %llu (%llu MiB), each copied into its image once detiled; at "
+        host_log("texture: detiled on the CPU: made ahead %llu (%llu MiB), each copied into its image once detiled; at "
                  "once %llu, waited for by the submission that copies it; %llu MiB in all, %.1f ms of detiling (made ahead %.1f ms, the longest "
                  "%.1f; at once %.1f ms, the longest %.1f), %.1f ms of it on the prep pool's threads; with a GPU write still to land on "
-                 "their memory, read by the GPU after it %llu (%llu of them made ahead), but %llu of them by the CPU before it and uploaded "
-                 "again; compared with the GPU's untile of the same bytes %llu (%s), not comparable %llu",
-                 detile::mode_name(detile_mode()), static_cast<ull>(g_detile_deferred.load()), static_cast<ull>(g_detile_deferred_bytes.load() >> 20),
+                 "their bytes %llu (detiled on the CPU once it landed): waited for at a loading screen %llu (%.1f ms in all, the longest "
+                 "%.1f), in play %llu (%.1f ms, the longest %.1f); with one on their pages alone (not waited for) %llu; made to wait by "
+                 "BBHOST_TEST_UPLOAD_WAIT %llu (%llu of them a carried surface's); read by the CPU "
+                 "before a write and uploaded again %llu",
+                 static_cast<ull>(g_detile_deferred.load()), static_cast<ull>(g_detile_deferred_bytes.load() >> 20),
                  static_cast<ull>(g_detile_at_once.load()), static_cast<ull>((g_detiled_bytes[0].load() + g_detiled_bytes[1].load()) >> 20),
                  (g_detile_us[0].load() + g_detile_us[1].load()) / 1000.0, g_detile_us[0].load() / 1000.0, g_detile_us_max[0].load() / 1000.0,
                  g_detile_us[1].load() / 1000.0, g_detile_us_max[1].load() / 1000.0, g_detile_on_pool_us.load() / 1000.0,
-                 static_cast<ull>(g_detile_pending_gpu.load()), static_cast<ull>(g_detile_pending_gpu_ahead.load()),
-                 static_cast<ull>(g_detile_read_early.load()), static_cast<ull>(g_detile_compared.load()), untile_gpu_report().c_str(),
-                 static_cast<ull>(g_detile_not_compared.load()));
+                 static_cast<ull>(g_detile_pending_gpu.load()),
+                 static_cast<ull>(g_detile_waited[1].load()), g_detile_wait_us[1].load() / 1000.0, g_detile_wait_us_max[1].load() / 1000.0,
+                 static_cast<ull>(g_detile_waited[0].load()), g_detile_wait_us[0].load() / 1000.0, g_detile_wait_us_max[0].load() / 1000.0,
+                 static_cast<ull>(g_detile_page_only.load()), static_cast<ull>(g_test_upload_waits.load()),
+                 static_cast<ull>(g_test_upload_waits_carried.load()),
+                 static_cast<ull>(g_detile_read_early.load()));
         std::uint64_t cp_textures = 0, cp_writes = 0;
         gx_memory_written_counts(&cp_textures, &cp_writes);
         host_log("texture: hashes taken at uploads: of textures known by identity %llu, of the rest %llu (BBHOST_TEX_IDENTITY_HASH%s); refreshes "
@@ -8255,9 +8028,9 @@ void textures_report() {
         using ull = unsigned long long;
         auto n = [](int k) { return static_cast<ull>(g_nodata_n[k].load()); };
         host_log("texture: made without data (BBHOST_TEX_NODATA=%s): new surfaces %llu - written since (a Map or a copy), uploaded %llu; "
-                 "seeded from a target drawn there %llu; images cleared to zero instead of uploaded %llu, zeros copied in (compressed) %llu; "
-                 "over a drawn target's memory %llu%s",
-                 g_nodata == kNodataSkip ? "skip" : g_nodata == kNodataUpload ? "upload" : "census", n(0), n(1), n(2), n(3), n(4), n(5),
+                 "seeded from a target drawn there %llu; made with their resource's pending fill's colour %llu; images cleared to zero "
+                 "instead of uploaded %llu, zeros copied in (compressed) %llu; over a drawn target's memory %llu%s",
+                 g_nodata == kNodataSkip ? "skip" : g_nodata == kNodataUpload ? "upload" : "census", n(0), n(1), n(2), n(10), n(3), n(4), n(5),
                  g_nodata == kNodataCensus ? "" : " (census: BBHOST_TEX_NODATA=census)");
         if (g_nodata == kNodataCensus) {
             host_log("texture: census: made without data, at the first upload: memory as made %llu, written through GX's Map since %llu, written with "
@@ -8281,23 +8054,9 @@ void textures_report() {
                      static_cast<ull>(g_repl_ahead_held_most.load() >> 20));
         }
         if (!g_tex_dump_dir.empty()) {
-            host_log("texture: dump (BBHOST_TEX_DUMP=%s): %llu DDS files (%llu MiB), %llu failed%s", g_tex_dump_dir.c_str(),
-                     static_cast<ull>(g_tex_dump_files.load()), static_cast<ull>(g_tex_dump_bytes.load() >> 20), static_cast<ull>(g_tex_dump_failed.load()),
-                     detile_on_cpu() ? "" : " - none: the dump writes what the CPU detiles, and the GPU untiles (BBHOST_TEX_DETILE=cpu)");
+            host_log("texture: dump (BBHOST_TEX_DUMP=%s): %llu DDS files (%llu MiB), %llu failed", g_tex_dump_dir.c_str(),
+                     static_cast<ull>(g_tex_dump_files.load()), static_cast<ull>(g_tex_dump_bytes.load() >> 20), static_cast<ull>(g_tex_dump_failed.load()));
         }
-    }
-    if (gpu_untile_level() || g_gpu_untiled.load()) {
-        host_log("texture: untiled on the GPU (%s): %llu uploads (%llu MiB), %llu left to the CPU, %llu (%llu MiB) "
-                 "through device-local scratch (BBHOST_UNTILE_VRAM); %s",
-                 detile_on_cpu() ? "in the CPU's mode, sources with a GPU write still to land" : gpu_untile_level() == 2 ? "BBHOST_GPU_UNTILE=2" : "BBHOST_GPU_UNTILE=1",
-                 static_cast<unsigned long long>(g_gpu_untiled.load()), static_cast<unsigned long long>(g_gpu_untiled_bytes.load() >> 20),
-                 static_cast<unsigned long long>(g_gpu_untile_declined.load()), static_cast<unsigned long long>(g_untiled_vram.load()),
-                 static_cast<unsigned long long>(g_untiled_vram_bytes.load() >> 20), untile_gpu_report().c_str());
-    }
-    if (!imports_whole()) {
-        host_log("texture: window imports: tiled sources copied through upload staging, but %llu with a GPU write still to land on "
-                 "them read through their import",
-                 static_cast<unsigned long long>(g_staged_src_pending.load()));
     }
     {
         // Who takes the faults still in the ring (the last 16384), as Binary

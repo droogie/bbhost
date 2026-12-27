@@ -1,0 +1,53 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// Which of the screen's 8x8 regions the glow's passes have to draw
+// (BBHOST_GLOW_REGIONS; host/glow_regions.h says why the others need not be):
+// those a texel that is not black comes within `reach` of.
+//
+// A workgroup looks at a tile of 16x16 texels of the glow's first image. If one
+// of them is anything but (0, 0, 0, 1) - 8-bit values, so the comparison is
+// exact - the tile's bits are added to the two words the vertex stage reads
+// (shaders/glow_regions.vert): region x + 8 y is bit x + 8 y. The arithmetic is
+// regions_of_tile's in the header, which the unit test checks.
+//
+// Compiled offline (tools/build_shaders.sh) into glow_regions.spv.h.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D light;  // by the view the game's own copy of it binds
+layout(set = 0, binding = 1, std430) buffer Regions {
+    uint lit[2];  // cleared before the dispatch
+};
+layout(push_constant) uniform Sort {
+    uvec2 size;   // the image, in texels
+    uvec2 reach;  // how far its light goes, in texels
+};
+
+shared uint found;
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) found = 0u;
+    barrier();
+    const uvec2 at = gl_GlobalInvocationID.xy * 2u;
+    bool any_lit = false;
+    for (uint k = 0u; k < 4u; ++k) {
+        const uvec2 p = at + uvec2(k & 1u, k >> 1);
+        if (p.x < size.x && p.y < size.y && texelFetch(light, ivec2(p), 0) != vec4(0.0, 0.0, 0.0, 1.0)) any_lit = true;
+    }
+    if (any_lit) atomicOr(found, 1u);
+    barrier();
+    if (gl_LocalInvocationIndex != 0u || found == 0u) return;
+
+    const uvec2 from = gl_WorkGroupID.xy * 16u;
+    const uvec2 to = min(from + 16u, size);
+    const uvec2 back = max(from, reach) - reach;  // (from - reach, 0 at least)
+    const uvec2 first = back * 8u / size;
+    const uvec2 last = min((to + reach) * 8u / size, uvec2(7u));
+    const uint row = (2u << last.x) - (1u << first.x);
+    uint low = 0u, high = 0u;
+    for (uint y = first.y; y <= last.y; ++y) {
+        if (y < 4u) low |= row << (8u * y);
+        else high |= row << (8u * (y - 4u));
+    }
+    if (low != 0u) atomicOr(lit[0], low);
+    if (high != 0u) atomicOr(lit[1], high);
+}

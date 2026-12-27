@@ -1214,8 +1214,8 @@ ShadowMapSizes g_shadow_now{0, 512, 256};  // main thread: the sizes the maps ar
 std::uint64_t g_shadow_now_mib = 0;        // and what they take past the game's
 
 // The heap's growth for the shadow maps: the starting entry's, and Ultra's
-// so a change up to it fits - except where the GPU's memory is tight (the
-// heap is imported for the GPU whole) or BBHOST_SHADOW_LIVE_ROOM=0. Giga's
+// so a change up to it fits - except where the GPU's memory is short
+// (host_gpu_memory_short) or BBHOST_SHADOW_LIVE_ROOM=0. Giga's
 // ~1.8 GB is only there when the game starts at Giga.
 std::uint64_t live_shadow_room_mib() {
     bool applied = false;
@@ -1224,7 +1224,7 @@ std::uint64_t live_shadow_room_mib() {
     g_shadow_now_mib = applied ? shadow_resolution_more_mib() : 0;
     if (applied) g_shadow_now = shadow_resolution_sizes();
     const char* e = std::getenv("BBHOST_SHADOW_LIVE_ROOM");
-    if ((e && e[0] == '0') || host_gpu_memory_tight()) return g_shadow_now_mib;
+    if ((e && e[0] == '0') || host_gpu_memory_short()) return g_shadow_now_mib;
     return std::max(g_shadow_now_mib, shadow_resolution_more_mib(kShadowLiveTier));
 }
 
@@ -1557,8 +1557,9 @@ bool pin_display_read(ElfImage* image, std::uint64_t site, std::uint64_t word, s
 // covers 3440x1440's pixels (+1088 MiB, about v0.2.5's +1 GiB) or its
 // starting size's when larger, and a change to more pixels than that applies
 // when the game next starts (live_resolution_can). A GPU with little memory
-// (host_gpu_memory_tight: a Steam Deck) covers 1080p's, the stock heap: the
-// heap is imported for the GPU whole, and the gigabyte more did not fit.
+// (host_gpu_memory_short: a Steam Deck, a graphics card in a PC with 12 GB or
+// less) covers 1080p's, the stock heap: a Steam Deck's heap is imported for the
+// GPU whole, and the gigabyte more did not fit.
 constexpr std::uint64_t kPx1080 = 1920ull * 1080ull, kPxLiveDefault = 3440ull * 1440ull;
 constexpr std::uint64_t kFitsInDmemMiB = 1024;  // growth the stock 6 GiB of direct memory holds
 std::uint64_t g_live_max_px = ~0ull;  // the most pixels a live change may have
@@ -1643,7 +1644,7 @@ bool live_resolution_install(ElfImage* image) {
         return !(e && e[0] == '0');
     }();
     const std::uint64_t start_px = static_cast<std::uint64_t>(w) * static_cast<std::uint32_t>(h);
-    const bool tight = live && host_gpu_memory_tight();
+    const bool tight = live && host_gpu_memory_short();
     // How large a live change may go: the largest display's size, the widest
     // and the tallest apart (a picture larger than every screen only scales
     // down), or the starting size when that is larger - the scan-out buffers'
@@ -1688,7 +1689,7 @@ bool live_resolution_install(ElfImage* image) {
         max_why = "the starting size: the GPU's video memory is small";
     }
     if (tight) {
-        // Only sizes within 1080p's pixels: the heap is imported whole.
+        // Only sizes within 1080p's pixels.
         max_w = std::min<std::uint32_t>(max_w, 1920);
         max_h = std::min<std::uint32_t>(max_h, 1080);
     }
@@ -1854,6 +1855,8 @@ void live_resolution_go_back() {
         g_request.store(b);
     }
 }
+
+bool live_resolution_water_wave_full() { return g_water_wave_full; }
 
 bool live_resolution_display_size(unsigned* w, unsigned* h) {
     if (!g_display[0] || !g_display[1]) return false;

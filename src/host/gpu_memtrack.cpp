@@ -43,6 +43,7 @@ std::map<std::uint32_t, std::uint64_t> g_by_type;
 // them fails as a full card's does. 0: no limit.
 std::uint32_t g_limit_types = 0;
 std::uint64_t g_limit_bytes = 0, g_limited_bytes = 0;
+std::string g_fail_owner;  // BBHOST_TEST_ALLOC_FAIL (bb_memory_test_fail), set before anything is allocated
 // The memory types of the device-local heap (bb_memory_set_local_types) and
 // what our allocations hold in them: the video memory this process has taken
 // itself, and the report's sites outside it marked "@bar" (another
@@ -98,6 +99,23 @@ void bb_memory_test_limit(std::uint32_t types, std::uint64_t bytes) {
     g_limit_bytes = bytes;
 }
 
+void bb_memory_test_fail(const char* owner) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_fail_owner = owner ? owner : "";
+    std::replace(g_fail_owner.begin(), g_fail_owner.end(), '_', ' ');
+}
+
+std::uint32_t written_host_type(const VkPhysicalDeviceMemoryProperties& mp, std::uint32_t type_bits) {
+    constexpr VkMemoryPropertyFlags written = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (std::uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        const VkMemoryType& t = mp.memoryTypes[i];
+        if ((type_bits >> i & 1) && (t.propertyFlags & written) == written &&
+            !(mp.memoryHeaps[t.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+            return i;
+    }
+    return UINT32_MAX;
+}
+
 void bb_memory_set_local_types(std::uint32_t types) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_local_types = types;
@@ -144,6 +162,8 @@ bool imported(const VkMemoryAllocateInfo* info) {
 
 VkResult bb_alloc_memory(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* cb,
                          VkDeviceMemory* out, const char* file, int line, const slow_calls::Site& site) {
+    if (!g_fail_owner.empty() && t_owner && g_fail_owner == t_owner && ((g_local_types | g_other_device_types) >> info->memoryTypeIndex & 1))
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     const bool limited = g_limit_bytes && ((g_limit_types >> info->memoryTypeIndex) & 1) && !imported(info);
     if (limited) {
         std::lock_guard<std::mutex> lk(g_mu);

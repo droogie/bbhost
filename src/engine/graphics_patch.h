@@ -43,6 +43,17 @@ std::uint64_t engine_scene_view_flip();
 // glare only then; Bloom 0 makes it 0 in every view); empty when no view was
 // recorded.
 std::string graphics_glare_report();
+// The velocity map and the small depths left out of the views nobody reads them
+// in (engine/unread_maps.h): the views and those that left either out, for the
+// 300-flip report and the exit's; empty with BBHOST_UNREAD_MAPS=0.
+std::string unread_maps_report();
+// BBHOST_UNREAD_MAPS=compare: both drawn, and each draw told here (host/render.cpp)
+// with the memory of the colour targets it writes (0: none in that slot), its
+// depth target and what its vertex and pixel stages sample: one that reads an
+// image the views have left unread is counted and named.
+bool unread_maps_comparing();
+void unread_maps_draw(const char* pipeline, const std::uint64_t* colors, int ncolors, std::uint64_t depth, const std::uint64_t* sampled,
+                      std::size_t nsampled);
 // A scene context - the renderer whose SSAO and AA bytes the settings write -
 // is being constructed at `ctx` (engine/live_resolution.cpp's constructor
 // hook): its constructor turns both on, so it is given the settings at its
@@ -95,6 +106,8 @@ std::uint32_t graphics_look_available();
 // eboot's SHA-256 check.
 bool engine_prologue_hook(ElfImage* image, std::uint64_t at, const std::uint8_t* prologue, std::size_t n, void* host,
                           std::uint64_t id = 0);
+// The game's threads run from here on: a hook placed later is placed under them (engine/entry_jump.h).
+void engine_game_runs();
 // The same, running `exec` (m bytes) in the stub instead of the displaced
 // prologue: for a prologue whose instructions are not position-independent
 // (a rip-relative lea becomes a movabs of the slid address).

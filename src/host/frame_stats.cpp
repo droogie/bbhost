@@ -101,7 +101,7 @@ void log_detail(const GpuStats& was, const GpuStats& now, const std::vector<doub
     std::uint64_t ps[kDrawPsCount];
     for (int i = 0; i < kDrawPsCount; ++i) ps[i] = now.draws_ps[i] - was.draws_ps[i];
     std::string why;
-    for (int k = 0; k < 16; ++k) {
+    for (int k = 0; k < kDrawFailSlots; ++k) {
         const std::uint64_t n = now.draw_fail_why[k] - was.draw_fail_why[k];
         const char* name = host_gpu_draw_fail_name(k);
         if (n && name) why += (why.empty() ? " (" : ", ") + std::string(name) + " " + std::to_string(n);

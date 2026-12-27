@@ -3,10 +3,10 @@
 // which its builder or the wrapper's setters wrote as registers.
 //
 // The reading is the register path's (render.cpp fixed_state and
-// fixed_raster_depth): a description made here gives, through the
-// description path, the Vulkan state the words gave through the register
-// path, field for field (tests/gx_state_words_test.cpp checks every value of
-// every field; BBHOST_GX_STATE=2 checks the game's draws). So:
+// fixed_raster_depth until v0.2.42): a description made here gives the Vulkan
+// state the words gave through the register path, field for field
+// (tests/gx_state_words_test.cpp checks every value of every field; v0.2.41's
+// BBHOST_GX_STATE=2 checked the game's draws). So:
 //   CB_BLENDn_CONTROL: ENABLE (30) and, unless CB_COLORn_INFO's BLEND_BYPASS
 //     (16) is set, the target blends; the colour factors and function, and
 //     the alpha ones with SEPARATE_ALPHA_BLEND (29), else the colour's. GCN's

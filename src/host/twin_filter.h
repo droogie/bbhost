@@ -124,11 +124,15 @@ bool ranges_meet(const RangeMap& ranges, std::uint64_t va, std::uint64_t bytes) 
 // touching ranges merge), so a "no" from it is theirs.
 class MissFilter {
 public:
-    // Rebuilt when either map's shape has moved since the last build.
+    // Whether either map's shape has moved since the last build: refresh() would build it again.
+    template <class LiveMap, class RangeMap>
+    bool stale(const LiveMap& live, const RangeMap& armed) const {
+        return !built_ || live.shape() + armed.shape() != shape_;  // both only grow: any change moves the sum
+    }
+    // Rebuilt when it is stale.
     template <class LiveMap, class RangeMap>
     void refresh(const LiveMap& live, const RangeMap& armed) {
-        const std::uint64_t shape = live.shape() + armed.shape();  // both only grow: any change moves the sum
-        if (built_ && shape == shape_) return;
+        if (!stale(live, armed)) return;
         spans_.clear();
         for (const auto& [m, t] : live) spans_.push_back({m, m + std::max<std::uint64_t>(t.bytes, 1)});
         for (const auto& [m, e] : armed) spans_.push_back({m, std::max<std::uint64_t>(e, m + 1)});
@@ -145,7 +149,7 @@ public:
         }
         lo_ = starts_.empty() ? ~0ull : starts_.front();
         hi_ = ends_.empty() ? 0 : ends_.back();
-        shape_ = shape;
+        shape_ = live.shape() + armed.shape();
         built_ = true;
         ++builds_;
     }

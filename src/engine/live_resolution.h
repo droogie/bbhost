@@ -44,6 +44,10 @@ void live_resolution_go_back();
 // made again at the render size the settings now ask for (engine/render_scale.h).
 void live_resolution_rebuild();
 
+// Whether the water's waves are drawn at the render size, over the full-size
+// depth (BBHOST_WATER_WAVE_FULL), not over the half-size one.
+bool live_resolution_water_wave_full();
+
 // The render size now, and a counter that moves each time a change has been
 // applied (0 before any).
 std::uint64_t live_resolution_current(unsigned* w, unsigned* h);

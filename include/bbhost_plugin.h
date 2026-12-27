@@ -767,11 +767,17 @@ typedef struct BbHostApi {
     uint64_t (*symbol)(const char* name);
     /* Calls a game function at a Binary Ninja address with regs, under the
      * guest's thread state; regs->ret / ret_xmm0 hold the result. From the
-     * game's main thread (on_frame, a hook) only. 0 on success. */
+     * game's main thread (on_frame, a hook) only. 0 on success. The call goes
+     * in by the function's entry, so through every hook on it, other plugins'
+     * too. A hook that calls the function it is on, to do something after it,
+     * is therefore called again itself and must let that call through; and a
+     * hook that comes before it in the chain runs twice. */
     int (*call_guest)(uint64_t bn_addr, BbCallRegs* regs);
     /* hook() with a BbHookCtx: float arguments, rewritable arguments and a
      * chosen return value. `prologue` may be NULL to take the bytes that are
-     * there (n of them, still whole instructions, none rip-relative). */
+     * there (n of them, still whole instructions, none rip-relative) - or the
+     * hook, or the function of bbhost's own, that has the entry by now: this
+     * one runs first and goes on to it. */
     int (*hook2)(uint64_t bn_addr, const void* prologue, size_t n, BbHookFn2 fn, void* user);
     /* A param table's row ids in order: up to max into ids, the table's row
      * count into *count (ids may be NULL to ask for the count). 0 on success;
@@ -787,7 +793,8 @@ typedef struct BbHostApi {
      * frame. 0 on success; 1 before the world exists. */
     int (*chr_list)(BbChr* out, size_t max, size_t* count);
     /* Applies a SpEffectParam row to a character (BbChr.ins; NULL for the
-     * main player) the way the game's scripts do. Main thread. 0 on success. */
+     * main player) the way the game's scripts do. Main thread. 0 on success;
+     * 1 when the world no longer holds that character. */
     int (*sp_effect_apply)(void* chr, int32_t sp_effect);
     /* Whether a SpEffectParam row is on a character now. */
     int (*sp_effect_has)(void* chr, int32_t sp_effect);
@@ -1378,9 +1385,9 @@ typedef struct BbHostApi {
      * kind of state id comes from the first that gives one. From
      * bb_plugin_image on (not from inside fn). 0 on success; 1 for a bad
      * argument, too early or from inside a hook; 2 when the game's draws are
-     * not offered - this build draws GX's draws another way (its state as
-     * register words, BBHOST_GX_STATE=0, or another eboot): fn would never be
-     * called, so it is not kept. */
+     * not offered - this run does not take GX's draws (its hooks could not be
+     * placed, or another eboot; the log says which): fn would never be called,
+     * so it is not kept. */
     int (*on_draw)(const char* name, BbDrawFn fn, void* user);
     /* The name of the texture a BbDrawView's view shows, "<pack>/<entry>" as
      * the game's files name it ("m24_00_0000.tpfbhd/m24_00_wall_03_a"), into

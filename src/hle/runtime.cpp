@@ -412,7 +412,7 @@ void hle_patch_guest(ElfImage* image) {
     np_test_install(image);
     gx_resources_install(image);
     // GX's blend, depth-stencil and rasterizer states as host objects
-    // (engine/gx_state.h). BBHOST_GX_STATE=0 leaves them out, =2 compares.
+    // (engine/gx_state.h).
     gx_state_install(image);
     params_install(image);
     lua_events_install(image);

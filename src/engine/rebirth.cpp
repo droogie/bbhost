@@ -278,7 +278,7 @@ void rebirth_tick() {
         set_flag(kReqUndo, false);
     }
     if (on[2]) {
-        if (!g_menu && made && *menu_step_count(made) >= 1) {
+        if (!g_menu && made) {
             menu_step_hold(made);  // ours: when it is the last, the menu has closed
             g_menu = made;
             g_menu_wait = 0;
