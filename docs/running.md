@@ -736,7 +736,8 @@ every frame, but - wherever there are fewer whole steps than frames - with
 what the game counts in updates held for the next whole step: a node's
 state, its emissions and the definitions its
 conditions pick, the controllers, a light's flicker phase, a wobbling
-motion's turns and its lag toward what it follows
+motion's turns and its lag toward what it follows, the random kicks some
+effects give their particles
 (`decomp/sfx/step_gate.cpp`; `BBHOST_SFX_GATE=0` lets them count, as when
 Ebrietas's attacks left sparks that never ended - 1/30 s steps at 60, 1/60 s
 steps at 120). The wind's warm-up after a load (the grass and trees settling)
@@ -748,8 +749,8 @@ when the game starts):
   30: above 30 fps they move less smoothly than the rest of the picture.
 - 60 fps, the default, steps them in whole 1/60 s at every rate above 30
   (every frame at 60, every other at 120, every third at 180), so what they
-  count - the flicker, a wobble's turns, a node's states - runs twice as fast
-  as the game's own.
+  count - the flicker, a wobble's turns, some particles' random kicks, a
+  node's states - runs twice as fast as the game's own.
 - Frame rate-dependent steps them once a frame (1/120 s at 120, 1/144 s at
   144), with no frames between: what they count runs twice as fast at 60,
   four times at 120.

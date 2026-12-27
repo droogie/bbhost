@@ -47,6 +47,16 @@ struct SmoothCall {
 };
 SmoothCall smooth_call();
 
+// The node a creation's pre-roll is updating, 0 outside one. The game runs a
+// new effect's first updates at once (sub_2c500e0), each a whole step, on
+// whatever frame the effect is made - one between whole steps too, where a
+// motion that counts its updates would take them for that frame's own. A
+// motion is handed no render context to tell the two apart by, so
+// sfx_node_update names the node here while the context is the pre-roll's
+// stand-in (its vtable kPrerollContext).
+std::uint64_t preroll_node();
+inline constexpr std::uint64_t kPrerollContext = 0x56dbd80;
+
 }  // namespace sfx_node
 
 // sub_2c4df80 itself, the game's signature: one step for both kinds, no offsets.
