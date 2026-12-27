@@ -91,10 +91,30 @@ void rules() {
             }
         }
         for (const float bad : {0.0f, -0.0f, -1.0f, kNan, kInf}) CHECK(with([&](Blur& c) { c.least = bad; }));
-        // The sampler's rounding: with offsets this long the limit's quarter is too little for it.
-        CHECK(!with([&](Blur& c) { c.speed[2] = c.speed[3] = -0.15f; }));
-        CHECK(with([&](Blur& c) { c.speed[2] = c.speed[3] = -0.17f; }));
-        CHECK(with([&](Blur& c) { c.speed[2] = 0.33f; }) && with([&](Blur& c) { c.speed[3] = 0.33f; }));
+        // The sampler's rounding: the longer the offsets, or the finer the limit, the less of the limit is a still tile's;
+        // with offsets this long too little is left.
+        CHECK(!with([&](Blur& c) { c.speed[2] = c.speed[3] = -0.46f; }));
+        CHECK(with([&](Blur& c) { c.speed[2] = c.speed[3] = -0.48f; }));
+        CHECK(!with([&](Blur& c) { c.speed[2] = 0.86f; }) && !with([&](Blur& c) { c.speed[3] = 0.86f; }));
+        CHECK(with([&](Blur& c) { c.speed[2] = 0.87f; }) && with([&](Blur& c) { c.speed[3] = 0.87f; }));
+        CHECK(with([&](Blur& c) { c.least = 1e-30f; }) && with([&](Blur& c) { c.least = std::numeric_limits<float>::denorm_min(); }));
+        CHECK(still_part(first) == kStill);
+        for (const float offset : {0.0f, 0.076f, 0.15f, 0.17f, 0.3f, 0.46f}) {
+            Blur c = first;
+            c.speed[2] = -offset;
+            c.speed[3] = offset;
+            const float part = still_part(c);
+            CHECK(part > kStillLeast && part <= kStill && (offset < 0.15f) == (part == kStill));
+            // What the sampler may round by fits above it, with a hundredth of the limit to spare.
+            CHECK(static_cast<double>(part) * c.least + (static_cast<double>(c.least) + 2.0 * offset) / 512 < 0.99 * c.least);
+        }
+        // The game's limit is two pixels of the picture's height: at every size up to 7680x4320 there is enough.
+        for (const auto& s : kSizes) {
+            Blur c = first;
+            c.least = 2.0f / static_cast<float>(s[1]);
+            CHECK(refusal(c, steps, grid_of(s[0], s[1]), (s[0] + 1) / 2, (s[1] + 1) / 2) == nullptr);
+            CHECK((s[1] >= 1600) == (still_part(c) < kStill));
+        }
         CHECK(with([&](Blur& c) { c.step[2] = 1.0f; }) && with([&](Blur& c) { c.step[3] = -1.0f; }));
         CHECK(!with([&](Blur& c) { c.step[2] = 510.0f / 1280 / static_cast<float>(steps * longer(steps)); }));
         CHECK(with([&](Blur& c) { c.step[2] = 514.0f / 1280 / static_cast<float>(steps * longer(steps)); }));
@@ -354,7 +374,9 @@ void blur() {
     for (const auto& size : {std::array<int, 2>{1, 1}, {16, 16}, {33, 17}, {200, 120}, {333, 187}}) {
         const int w = size[0], h = size[1];
         for (const std::uint32_t steps : {1u, 2u}) {
-            for (const auto& [strength, stride] : {std::pair{1.0f, 1.0f}, std::pair{0.5f, 4.0f}, std::pair{1.9f, 2.0f}, std::pair{1.0f, 9.0f}}) {
+            // (Three times the motions for the same limit: as at 3840x2160. Six times: next to the rule's end.)
+            for (const auto& [strength, stride] :
+                 {std::pair{1.0f, 1.0f}, std::pair{0.5f, 4.0f}, std::pair{1.9f, 2.0f}, std::pair{1.0f, 9.0f}, std::pair{3.0f, 1.0f}, std::pair{6.0f, 1.0f}}) {
                 for (const auto& [mw, mh] : {std::pair{(w + 1) / 2, (h + 1) / 2}, std::pair{std::max(w * 3 / 8, 1), std::max(h * 3 / 8, 1)}, std::pair{w, h}}) {
                     for (const int shapes : {0, 1, 4}) {
                         const Image picture = noise(w, h, seed), map = velocities(mw, mh, shapes, 0.7f / strength, seed * 7);
@@ -396,28 +418,39 @@ void blur() {
             }
         }
     }
-    // One slow motion everywhere: still by the rule up to three quarters of the limit; from there on drawn, though the
-    // shader leaves some of it still; and with the whole limit instead some is left out that it moves, as this sampler
-    // rounds.
-    for (const std::uint32_t steps : {1u, 2u}) {
-        for (int part = 50; part < 110; part += 3) {
-            const float along = 0.5f + static_cast<float>(part) / 100 * kLeast / 0.152f;
-            const Image picture = noise(48, 48, seed++), map(24, 24, {half_of(along), half_of(0.5f), 0, 0});
-            const Pair pair(picture, map, steps);
-            Sort s = pair.sorted(kFirstNumber);
-            Marks c;
-            sort(map, s, c);
-            CHECK(pair.differ(s, c) == 0);
-            CHECK(part > 70 || c.counts.moving == 0);
-            CHECK(part < 80 || c.counts.moving == s.tiles[0] * s.tiles[1]);
-            still_pixels += part >= 80 && pair.whole.t == picture.t;
-            s.still = kLeast;
-            c = Marks{};
-            sort(map, s, c);
-            high += pair.differ(s, c) > 0;
+    // One slow motion everywhere: still by the rule up to its part of the limit; from there on drawn, though the shader
+    // leaves some of it still; and with the whole limit instead some is left out that it moves, as this sampler rounds, as
+    // there is with three quarters of it where the motions are long for the limit.
+    int fixed = 0;
+    for (const float strength : {1.0f, 3.0f, 6.0f}) {
+        const float speed = 0.152f * strength;
+        for (const std::uint32_t steps : {1u, 2u}) {
+            const float part = still_part(blur_of(constants(1, steps, strength).data()));
+            for (int k = 5; k < 120; k += 3) {
+                const float along = half_value(half_of(0.5f + static_cast<float>(k) / 100 * kLeast / speed));
+                const float motion = (along * speed - speed / 2) / kLeast;  // of the limit
+                const Image picture = noise(48, 48, seed++), map(24, 24, {half_of(along), half_of(0.5f), 0, 0});
+                const Pair pair(picture, map, steps, strength);
+                Sort s = pair.sorted(kFirstNumber);
+                Marks c;
+                sort(map, s, c);
+                CHECK(pair.differ(s, c) == 0);
+                CHECK(motion > part - 0.01f || c.counts.moving == 0);
+                CHECK(motion < part + 0.01f || c.counts.moving == s.tiles[0] * s.tiles[1]);
+                still_pixels += motion >= part + 0.01f && pair.whole.t == picture.t;
+                s.still = kLeast;
+                c = Marks{};
+                sort(map, s, c);
+                high += pair.differ(s, c) > 0;
+                s.still = kStill * kLeast;
+                c = Marks{};
+                sort(map, s, c);
+                fixed += pair.differ(s, c) > 0;
+                CHECK(strength > 1.0f || pair.differ(s, c) == 0);
+            }
         }
     }
-    CHECK(still_pixels > 0);
+    CHECK(still_pixels > 0 && fixed > 0);
     CHECK(tiles && second < first && first < tiles && second > tiles / 50);
     CHECK(alone > 0 && near > 0 && short_reach > 0 && high > 0);
     // A step that reads past the marks' room: every tile is the first pass's. (Texels of the map may be of any size.)
@@ -441,7 +474,8 @@ void blur() {
     std::printf("motion tiles: %llu pairs exact; %.1f%% of their tiles drawn by the first pass, %.1f%% by the second; %llu wholly\n", static_cast<unsigned long long>(runs),
                 100.0 * static_cast<double>(first) / static_cast<double>(tiles), 100.0 * static_cast<double>(second) / static_cast<double>(tiles),
                 static_cast<unsigned long long>(everywhere));
-    std::printf("motion tiles: controls caught: none around %d, one around %d, the first pass's reach %d, the whole limit %d\n", alone, near, short_reach, high);
+    std::printf("motion tiles: controls caught: none around %d, one around %d, the first pass's reach %d, the whole limit %d, three quarters of it always %d\n", alone, near,
+                short_reach, high, fixed);
 }
 }  // namespace
 

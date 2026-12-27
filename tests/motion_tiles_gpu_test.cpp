@@ -562,8 +562,9 @@ int main() {
         const int w = size[0], h = size[1];
         if (!large && w > 1280) continue;
         for (const std::uint32_t steps : {1u, 2u}) {
-            for (const auto& [strength, stride] : {std::pair{1.0f, 1.0f}, std::pair{0.5f, 4.0f}}) {
-                if (w > 1280 && stride > 1) continue;
+            // (Three and six times the motions for the same limit: as in a picture of 2160 lines, and next to the rule's end.)
+            for (const auto& [strength, stride] : {std::pair{1.0f, 1.0f}, std::pair{0.5f, 4.0f}, std::pair{3.0f, 1.0f}, std::pair{6.0f, 1.0f}}) {
+                if ((w > 1280 && stride > 1) || (w > 640 && strength > 1)) continue;
                 for (const int shapes : {0, 2, 5}) {
                     if (w > 1920 && shapes == 5) continue;
                     const Image picture = noise(w, h, seed), map = velocities((w + 1) / 2, (h + 1) / 2, shapes, 0.7f / strength, seed * 7);

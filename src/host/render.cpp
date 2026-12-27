@@ -28722,6 +28722,15 @@ struct MotionBlur {
     std::uint64_t pairs = 0, by_tiles = 0, unlike = 0, strays = 0, not_compared = 0;
     std::map<std::string, std::uint64_t> whole;  // by why
 
+    // What the rules judge a pair by, for the log.
+    float told = 0;
+    std::string numbers(const motion_tiles::Grid& g) const {
+        char text[224];
+        std::snprintf(text, sizeof(text), "%ux%u, motions by %g %g %g %g, steps by %g %g %g %g, the limit %g, a tile still under %.2f of it", g.width, g.height,
+                      blur.speed[0], blur.speed[1], blur.speed[2], blur.speed[3], blur.step[0], blur.step[1], blur.step[2], blur.step[3], blur.least,
+                      motion_tiles::still_part(blur));
+        return text;
+    }
     int drawn_whole(const char* reason, const std::string& about = {}) {
         if (whole[reason]++ == 0) {
             host_log("render: the motion blur drawn whole: %s%s%s%s (flip %llu)", reason, about.empty() ? "" : " (", about.c_str(), about.empty() ? "" : ")",
@@ -28978,7 +28987,7 @@ int motion_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& 
     if (keep) return m.drawn_whole(keep);
     if (m.off) return m.drawn_whole(m.off);
     const motion_tiles::Grid grid = motion_tiles::grid_of(p.to->width, p.to->height);
-    if (const char* const no = motion_tiles::refusal(p.blur, m.steps, grid, p.map_w, p.map_h)) return m.drawn_whole(no);
+    if (const char* const no = motion_tiles::refusal(p.blur, m.steps, grid, p.map_w, p.map_h)) return m.drawn_whole(no, m.numbers(grid));
     if (!m.known.expects(m.from, m.to)) return m.drawn_whole("its images not known yet");
     const RtImage* const target = find_render_target(m.known.target());
     if (!target || target == p.from || target == p.to || !rt_swappable(*target, *p.from)) return m.drawn_whole("its target's image not to be exchanged");
@@ -28991,6 +29000,11 @@ int motion_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& 
     m.mask = motion_tiles_sort_locked(p.velocity, p.blur, m.steps, grid, p.map_w, p.map_h);
     run_forget_recorded_locked();
     if (!m.mask) return m.drawn_whole("its tiles not sorted");
+    if (static int logs = 0; m.blur.least != m.told && logs < 4) {  // under g.mu
+        ++logs;
+        m.told = m.blur.least;
+        host_log("render: the motion blur by tiles (flip %llu): %s", static_cast<unsigned long long>(flip), m.numbers(grid).c_str());
+    }
     if (p.to->view_clear) {  // (what it leaves out is not read)
         p.to->view_clear = p.to->view_clear_load = false;
         ++g_vc_dropped;

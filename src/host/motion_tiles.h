@@ -125,13 +125,20 @@ constexpr Grid grid_of(std::uint32_t width, std::uint32_t height) {
 }
 
 // A tile is still when every texel of the map that its pixels read gives less
-// than this part of `least`. A pixel's motion is a mean of four texels', and the
-// |x| + |y| of a mean is no more than the most of the four; what is left up to
-// `least` is for the sampler, which rounds the mean. It keeps ten bits of it at
-// least (a half float has eleven), so the motion is out by no more than
-// (least + |speed.z| + |speed.w|) / 512, and that must fit.
-constexpr float kStill = 0.75f;
+// than a part of `least` (still_part). A pixel's motion is a mean of four texels',
+// and the |x| + |y| of a mean is no more than the most of the four; what is left
+// up to `least` is for the sampler, which rounds the mean. It keeps ten bits of it
+// at least (a half float has eleven), so the motion is out by no more than
+// (least + |speed.z| + |speed.w|) / 512. `least` is a length of some two pixels,
+// and what the motions are measured by is not: the larger the picture, the more of
+// `least` the rounding takes, an eighth at 1280x800 and a third at 3840x2160.
+constexpr float kStill = 0.75f;       // that part at most,
+constexpr float kStillLeast = 0.25f;  // and at least: with less of it pairs are drawn whole
 constexpr float kRounding = 1.0f / 512;
+constexpr float kSpare = 1.0f / 64;  // for the last bits of the shader's sums and the sort's, many times over
+inline float still_part(const Blur& b) {
+    return std::min(kStill, 1.0f - kSpare - (b.least + std::fabs(b.speed[2]) + std::fabs(b.speed[3])) * kRounding / b.least);
+}
 // The tiles around one that the marks may reach, on each side; a tile whose
 // pixels read further has every tile drawn by the first pass.
 constexpr std::uint32_t kMostAround = 8;
@@ -145,7 +152,7 @@ inline const char* refusal(const Blur& b, std::uint32_t steps, const Grid& g, st
         if (!std::isfinite(b.speed[k]) || !std::isfinite(b.step[k])) return "constants that are no numbers";
     }
     if (!(b.least > 0.0f) || !std::isfinite(b.least)) return "every pixel moves";
-    if (!((b.least + std::fabs(b.speed[2]) + std::fabs(b.speed[3])) * kRounding <= (1.0f - kStill) * b.least)) return "too fine a limit for the sampler";
+    if (!(still_part(b) >= kStillLeast)) return "too fine a limit for the sampler";
     // The furthest texel likewise: at 512 pixels the rounding comes to one, and the sort adds that.
     const float far = static_cast<float>(steps * longer(steps));
     if (!(std::fabs(b.step[2]) * far * static_cast<float>(g.width) <= 512.0f && std::fabs(b.step[3]) * far * static_cast<float>(g.height) <= 512.0f)) {
@@ -199,7 +206,7 @@ inline Sort sort_of(const Blur& first, std::uint32_t steps, const Grid& g, std::
     s.tiles[0] = g.tiles_x;
     s.tiles[1] = g.tiles_y;
     for (int k = 0; k < 2; ++k) s.ratio[k] = static_cast<float>(s.texels[k]) / static_cast<float>(s.size[k]);
-    s.still = kStill * first.least;
+    s.still = still_part(first) * first.least;
     s.shift = g.shift;
     s.number = number;
     s.most = kMostAround;
