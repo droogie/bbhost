@@ -837,6 +837,8 @@ if(UNIX)
     add_test(NAME full_tour_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/full_tour_test.py)
     # tools/pgo_fit.py: how much of the stored profile a build could not use.
     add_test(NAME pgo_fit_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/pgo_fit_test.py)
+    # tools/publish_releases.py and tools/announce_release.py: several releases published together, on a pretend GitHub.
+    add_test(NAME publish_releases_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/publish_releases_test.py)
     # The Debug Menu plugin's English against the 1.09 eboot: skipped without
     # one (BBHOST_EBOOT, or eboot-109-decrypted.bin in the checkout).
     add_test(NAME debug_menu_strings_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/debug_menu_strings.py check)
