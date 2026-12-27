@@ -272,9 +272,9 @@ bool carried(u32 op, const u32* body, std::size_t n) {
         case 0x10:
             if (!n) return false;
             switch (body[0]) {
-                case kGxNativeMagic: case kGxCopyMagic: case kGxFillMagic: case kGxUploadMagic: case kGxImageCopyMagic:
-                case kGxClearMagic: case kGxCountCopyMagic: case kGxScaleformMagic: case kGxDispatchMagic: case kGxYebisMagic:
-                case kGxBarrierMagic: case kGxQueryMagic: case kGxReleaseMagic: case kGxArenaRetireMagic: case kGxListMagic:
+                case kGxNativeMagic: case kGxCopyMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic:
+                case kGxCountCopyMagic: case kGxScaleformMagic: case kGxDispatchMagic: case kGxYebisMagic: case kGxBarrierMagic:
+                case kGxQueryMagic: case kGxReleaseMagic: case kGxArenaRetireMagic: case kGxListMagic:
                     return true;
                 default: return false;
             }

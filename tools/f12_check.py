@@ -20,10 +20,6 @@ Each check is a pattern that has broken frames before:
              capture's "registered:" line says so (a YEBIS texture's memory
              never is); a capture without those lines is judged by a surface
              of the T#'s size there.
-  lost-clear a target cleared, then re-created by the next draw: the clear
-             went to the old image (the metallic huntsman's blood layer).
-             Since 2026-09-29 the new image starts with that clear
-             (BBHOST_RT_REFILL); those are counted apart, not listed.
   stale      a texture uploaded from memory a drawn target or a GPU-written
              texture holds newer bits for (the host's stale-read check).
   layers     RGBA8 textures filled by copy tokens (the game's runtime blood
@@ -115,28 +111,6 @@ def check(path):
         print('  LARGER  ' + s)
     for s in smaller[:12]:
         print('  smaller ' + s)
-
-    # lost-clear
-    fills, lost, refilled = {}, {}, 0
-    for l in events:
-        m = re.match(r'^flip (\d+): fill token (0x[0-9a-f]+) (0x[0-9a-f]+) bytes with (.*?)( \(render target\))?$', l)
-        if m:
-            fills[m.group(2)] = (int(m.group(1)), m.group(4), bool(m.group(5)))
-            continue
-        m = re.match(r'^flip (\d+): render target (0x[0-9a-f]+) (\d+x\d+) x\d+ format (\d+) created(.*)$', l)
-        if m and m.group(2) in fills:
-            f = fills[m.group(2)]
-            if int(m.group(1)) - f[0] <= 2 and f[2] and 'carried' not in m.group(5):
-                lost[m.group(2)] = '%s %s format %s at flip %s, cleared at %d with %s' % (m.group(2), m.group(3), m.group(4), m.group(1), f[0], f[1])
-            continue
-        # Since 2026-09-29 the new image starts with the fill (rt_image): not lost.
-        m = re.match(r'^flip \d+: render target (0x[0-9a-f]+) .* starts with the fill its old image took', l)
-        if m and lost.pop(m.group(1), None):
-            refilled += 1
-    print('\nlost-clear: %d targets re-created right after a clear found their old image (%d more started with that clear)'
-          % (len(lost), refilled))
-    for s in list(lost.values())[:12]:
-        print('  ' + s)
 
     # stale
     stale = [l for l in events if 'STALE?' in l]

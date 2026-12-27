@@ -562,14 +562,14 @@ void present_flip(int buffer, std::uint64_t display_va, unsigned dw, unsigned dh
         ++next_f12;
         host_gpu_request_dump();
     }
-    // BBHOST_RT_REFILL_TEST=1: the re-created-target check, once the device is busy.
-    static bool refill_test = [] {
-        const char* e = std::getenv("BBHOST_RT_REFILL_TEST");
+    // BBHOST_CLEARS_TEST=1: the clears' self-test, once the device is busy.
+    static bool clears_test = [] {
+        const char* e = std::getenv("BBHOST_CLEARS_TEST");
         return e && e[0] == '1';
     }();
-    if (refill_test && count >= 120) {
-        refill_test = false;
-        host_gpu_refill_selftest();
+    if (clears_test && count >= 120) {
+        clears_test = false;
+        host_gpu_clears_selftest();
     }
     // F12: the images and the draw list in the folder the request made.
     if (std::string dir; host_gpu_take_dump_request(&dir) && display_va) {

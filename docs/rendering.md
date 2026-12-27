@@ -72,14 +72,14 @@ calls: a clear names its view, and is made as the next pass's load op, or as a
 transfer clear when something reads the image first. A resource that has no
 image yet - nothing has drawn into it or read it - keeps its clears, and its
 first use makes the image by them; what is cleared and never used, as most of
-YEBIS's targets are, gets none, and its clears go with it
-(`BBHOST_KEPT_CLEARS=0`: such a clear goes by address, to whatever is made at
-that memory next). YEBIS's clears of its
+YEBIS's targets are, gets none, and its clears go with it. YEBIS's clears of its
 targets come the same way, the target's words and the colour in the token
 itself; the game fills those targets with a compute shader
 (it still runs where a token finds no room), whose stores went to a texture over the
 target's memory: a dispatch a frame, and a target already drawn kept its old
-picture.
+picture. No clear is made by an address any more: one whose view the host cannot
+make an image of is left out, and the log and the exit report say so. (None was
+in a run through the whole game.)
 
 **Host command lists.** What the command processor acts on in those buffers -
 the tokens, labels and waits, which our versions of Gnm's packet writers write -
@@ -627,14 +627,11 @@ ahead; the exit report counts those waits at loading screens and in play,
 with the longest of each, and the log names the first few. A write on the
 texture's pages alone - a neighbour's - is not waited for. A texture made without data is not uploaded from the memory under it,
 which holds nothing of its own - often an older target's pixels: its image is
-cleared to zero, takes the colour of a fill by address made there before it had
-an image (GX's own clears come as tokens and make it a target, above), or takes
-a target drawn there at its size and format
+cleared to zero, or takes a target drawn there at its size and format
 (`BBHOST_TEX_NODATA=upload` reads the memory as before, `census` counts what
-not reading it would change). A copy of a texture whose fill is still owed so -
-none of it in its memory - clears its destination the same way instead, where
-the fill is zeros and no target, twin or GPU work holds or reads the
-destination's memory; the exit report counts such copies by what they did. A texture known by its GX resource is not
+not reading it would change). Cleared by GX before its first use it is a target,
+as above; where that use is a shader's store or an upload, which go to the
+texture's own image, the clears run on that. A texture known by its GX resource is not
 hashed: only GX's calls change it (`BBHOST_TEX_IDENTITY_HASH=1` hashes it, with
 the check one refresh in 64 makes that its memory has not changed otherwise).
 The textures the game loads keep the name of their entry in the texture pack
@@ -1127,7 +1124,7 @@ path at all:
 | Geometry-shader draws (the GPU particles) | native: one vertex stage, or on an AMD GPU from RDNA on the host's geometry stage, the game's two rings as stage inputs and outputs |
 | Post-processing (YEBIS) | native resource building; the game's shaders |
 | Menus (Scaleform) | native draw building from the HAL |
-| Fills and copies without a shader | recognised and performed directly; a copy into a texture's whole memory from memory the CPU wrote or from a texture the GPU never wrote is made by the command processor in stream order, one from a texture cleared to zero before it had an image clears its destination instead, and one into the memory of a target the game draws stays on the GPU (draws read the target's image, so no upload waits for it) |
+| Copies without a shader | recognised and performed directly; a copy into a texture's whole memory from memory the CPU wrote or from a texture the GPU never wrote is made by the command processor in stream order, and one into the memory of a target the game draws stays on the GPU (draws read the target's image, so no upload waits for it) |
 | Other compute dispatches | native: built at a token from the engine's objects (GX's compute stage, the particles' counters with it; YEBIS's state) or the user data its writers set (GX's own passes); the game's shaders |
 | Clears and target copies | native: tokens from GX's calls, in the view's terms; a whole copy is left unmade while its source keeps the picture |
 | Occlusion queries | native: tokens from GX's calls, measured by the renderer's own queries |

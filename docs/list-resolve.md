@@ -240,7 +240,7 @@ walk, which the draws of a run share by the run's definition.
 - **Where a worker stops.** Before any side effect, at anything off the common
   path: a cache miss (programs, fetch shaders, translations, pipelines, stage
   and vertex-input plans, bindless slots), a pipeline still building, a
-  texture entry due for its refresh, a target's pending clear or HTILE fill,
+  texture entry due for its refresh, a target's pending clear,
   copy versions to put in place (a pipeline that walks memory, an index or
   indirect range a copy straddles), a view clear's barrier, a draw's pass
   other than the run's, an occlusion query open around the run, a capture,
@@ -366,10 +366,8 @@ write at every Map.
   - are the draw before's takes that draw's answers (`run_targets`, around
   what is now `draw_targets`), when nothing was done in order between them
   (the census's splits move a serial), nobody else took the GPU mutex since
-  (its count of takes is one more), no target was made, resized or retired
-  (`g_rt_gen`), and no HTILE fill was noted or taken (`g_pending_htile_gen`:
-  a fill that meets no target stays pending for good, so the map is seldom
-  empty). It applies what each lookup's hit would (`target_hit`) and keeps
+  (its count of takes is one more), and no target was made, resized or retired
+  (`g_rt_gen`). It applies what each lookup's hit would (`target_hit`) and keeps
   the census's counts. Tessellated and geometry-shader draws look up as
   before.
 - **The drain.** Once a draw, at its first vertex record.

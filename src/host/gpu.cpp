@@ -17,7 +17,6 @@
 #include "host/foreign_hooks.h"
 #include "host/fp_contract.h"
 #include "host/draw_capture.h"
-#include "host/fill_pending.h"
 #include "host/gpu_catch_up.h"
 #include "host/gpu_internal.h"
 #include "host/gpu_markers.h"
@@ -7300,53 +7299,6 @@ void bind_dummy_images(VkDescriptorSet set, const gcn::TranslateResult& meta, st
 
 namespace {
 
-// Recognises the engine's clear shader: s_buffer_load_dwordx4 of the value,
-// v_movs, buffer_store_format_xyzw / buffer_store_dwordx4 to one V#, and
-// nothing else touching memory.
-void detect_fill(const gcn::Program& prog, ComputePipeline& pl) {
-    int load_dst = -1, load_base = -1;
-    std::uint32_t load_off = 0;
-    int store_srsrc = -1;
-    bool other_memory = false, format_store = false;
-    int stores = 0;
-    for (const gcn::Inst& in : prog.insts) {
-        switch (in.enc) {
-            case gcn::Enc::SMRD:
-                if (in.op == 10 && in.imm_flag && load_dst < 0) {  // s_buffer_load_dwordx4
-                    load_dst = in.sdst;
-                    load_base = in.src0;
-                    load_off = static_cast<std::uint32_t>(in.imm);
-                } else {
-                    other_memory = true;
-                }
-                break;
-            case gcn::Enc::MUBUF:
-                if ((in.op == 7 || in.op == 30) && (store_srsrc < 0 || store_srsrc == in.srsrc)) {
-                    store_srsrc = in.srsrc;
-                    format_store = format_store || in.op == 7;
-                    ++stores;
-                } else {
-                    other_memory = true;
-                }
-                break;
-            case gcn::Enc::MTBUF:
-            case gcn::Enc::MIMG:
-            case gcn::Enc::DS:
-                other_memory = true;
-                break;
-            default:
-                break;
-        }
-    }
-    if (other_memory || load_dst < 0 || store_srsrc < 0 || stores == 0) return;
-    if (store_srsrc + 3 >= 16 || load_base + 3 >= 16) return;  // both V#s must be user data
-    pl.fill = true;
-    pl.fill_dst_sgpr = store_srsrc;
-    pl.fill_cb_sgpr = load_base;
-    pl.fill_cb_dw = load_off;
-    pl.fill_format = format_store;
-}
-
 void detect_copy(const gcn::Program& prog, ComputePipeline& pl) {
     int src = -1, dst = -1;
     bool other_memory = false;
@@ -8404,8 +8356,6 @@ ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std
         return pl;
     }
     const gcn::TranslateOptions o = compute_options(d.rsrc1, d.rsrc2, d.threads, dims, sampler_modes);
-    detect_fill(prog, pl);
-    if (pl.fill) host_log("gpu: shader %s fills the V# in user[%d:%d] (render targets are cleared instead)", name.c_str(), pl.fill_dst_sgpr, pl.fill_dst_sgpr + 3);
     detect_copy(prog, pl);
     detect_image_copy(prog, pl);
     if (pl.image_blit) host_log("gpu: shader %s copies a rectangle from one image to another", name.c_str());
@@ -12208,10 +12158,10 @@ const char* const kDispatchPartName[kDpParts] = {"lock", "program lookup", "page
 // What the dispatches actually are. The whole class is at L0,
 // and slice 2 was worth measuring before building - it turned out mostly done.
 // Counted by shader, and separately the ones that never reach a shader at all
-// because they are recognised as a fill or a copy.
+// because they are recognised as a copy.
 std::mutex g_dispatch_census_mu;
 std::map<std::string, std::uint64_t> g_dispatch_census;
-std::atomic<std::uint64_t> g_dispatch_fills{0}, g_dispatch_copies{0}, g_dispatch_shaders{0};
+std::atomic<std::uint64_t> g_dispatch_copies{0}, g_dispatch_shaders{0};
 std::atomic<std::uint64_t> g_dispatch_image_blits{0}, g_dispatch_buf_to_image{0};
 std::atomic<std::uint64_t> g_dispatch_ns[kDpParts] = {}, g_dispatch_n{0}, g_dispatch_pt_ns{0}, g_dispatch_pt_slow{0},
     g_dispatch_pt_slow_ns{0};
@@ -12453,55 +12403,6 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
     // nothing else.
     if (pl.image_blit) g_dispatch_image_blits.fetch_add(1, std::memory_order_relaxed);
     if (pl.buffer_to_image) g_dispatch_buf_to_image.fetch_add(1, std::memory_order_relaxed);
-    if (pl.fill) {
-        const std::uint32_t* v = &d.user_data[pl.fill_dst_sgpr];
-        // V# BASE_ADDRESS is a 40-bit byte address. T#/CB_COLOR are in 256-byte
-        // units; if the byte address is unmapped, try << 8.
-        std::uint64_t base = static_cast<std::uint64_t>(v[0]) | (static_cast<std::uint64_t>(v[1] & 0xff) << 32);
-        if (!hle_kernel_va_mapped(base, 16) && hle_kernel_va_mapped(base << 8, 16)) base <<= 8;
-        const std::uint32_t stride = (v[1] >> 16) & 0x3fff;
-        const std::size_t bytes = static_cast<std::size_t>(v[2]) * (stride ? stride : 1);
-        const std::uint32_t* c = &d.user_data[pl.fill_cb_sgpr];
-        const std::uint64_t cb = (static_cast<std::uint64_t>(c[0]) | (static_cast<std::uint64_t>(c[1] & 0xff) << 32)) + pl.fill_cb_dw * 4;
-        float rgba[4] = {};
-        // The fill takes the value as given: what a buffer_store_format_xyzw
-        // through a V# of 32_32_32_32 with the select X Y Z W writes. Another
-        // format or select would convert it and put each component through the
-        // select's inverse on the console (GX's own fill, gx_fill_resource,
-        // builds its V# so: 0xfac40e); logged once if one is ever seen.
-        if (pl.fill_format && (((v[3] >> 15) & 0xf) != 14 || (v[3] & 0xfff) != 0xfac)) {
-            static std::atomic<bool> logged{false};
-            if (!logged.exchange(true)) {
-                host_log("gpu: fill dispatch %s stores through a V# whose format or select is not 32_32_32_32 X Y Z W (word 3 %08x): the value "
-                         "is filled as given",
-                         pl.name.c_str(), v[3]);
-            }
-        }
-        if (hle_kernel_va_mapped(cb, 16)) {
-            std::memcpy(rgba, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(cb)), 16);
-            static std::set<std::uint64_t> seen_bases;
-            if (seen_bases.size() < 80 && seen_bases.insert(base).second) {
-                host_log("gpu: fill dispatch %s: 0x%llx %zu bytes (stride %u) with %g %g %g %g -> %s", pl.name.c_str(),
-                         static_cast<unsigned long long>(base), bytes, stride, rgba[0], rgba[1], rgba[2], rgba[3],
-                         find_render_target(base) ? "render target" : "pending");
-            }
-            hle_gnm_warn_if_command_buffer("fill dispatch", base, bytes);
-            // Only what lands on a texture or a render target: the rest are
-            // buffers, and hundreds a frame would push the history out.
-            const bool on_rt = find_render_target(base) != nullptr;
-            if (mark_surfaces_dirty_locked(base, bytes, false) || on_rt) {
-                tex_event(base, bytes, "fill dispatch %s 0x%llx 0x%zx bytes with %g %g %g %g%s", pl.name.c_str(),
-                          static_cast<unsigned long long>(base), bytes, rgba[0], rgba[1], rgba[2], rgba[3],
-                          on_rt ? " (render target)" : "");
-            }
-            if (render_handle_fill_locked(base, bytes, rgba, d.depth_clear, d.stencil_clear)) {
-                particle_args_after_dispatch_locked();  // a fill may reset a particle counter
-                g.dispatches.fetch_add(1);
-                g_dispatch_fills.fetch_add(1, std::memory_order_relaxed);
-                return true;
-            }
-        }
-    }
     if (pl.copy) {
         const std::uint32_t* sv = &d.user_data[pl.copy_src_sgpr];
         const std::uint32_t* dv = &d.user_data[pl.copy_dst_sgpr];
@@ -14964,26 +14865,6 @@ std::uint64_t host_gpu_writes_need(std::uint64_t va, std::size_t bytes) {
     return g.ok ? gpu_writes_need_locked(va, bytes) : 0;
 }
 
-std::atomic<std::uint64_t> g_token_fills{0}, g_token_fills_unplaced{0};
-
-bool host_gpu_fill(std::uint64_t va, std::size_t bytes, const float rgba[4], std::uint32_t depth_clear, std::uint32_t stencil_clear) {
-    std::lock_guard<GpuMutex> lock(g.mu);
-    if (!g.ok || !bytes) return false;
-    const copy_census::As census_as(copy_census::kTouchFill);
-    hle_gnm_warn_if_command_buffer("fill token", va, bytes);
-    const bool on_rt = find_render_target(va) != nullptr;
-    if (mark_surfaces_dirty_locked(va, bytes, false) || on_rt) {
-        tex_event(va, bytes, "fill token 0x%llx 0x%zx bytes with %g %g %g %g%s", static_cast<unsigned long long>(va), bytes, rgba[0],
-                  rgba[1], rgba[2], rgba[3], on_rt ? " (render target)" : "");
-    }
-    if (render_handle_fill_locked(va, bytes, rgba, depth_clear, stencil_clear)) {
-        g_token_fills.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-    g_token_fills_unplaced.fetch_add(1, std::memory_order_relaxed);
-    return false;
-}
-
 bool host_gpu_upload_region(std::uint64_t base, const std::uint32_t* tsharp, std::uint64_t gen, std::uint32_t mip, std::uint32_t layer, std::uint32_t x,
                             std::uint32_t y, std::uint32_t w, std::uint32_t h, const void* data, std::size_t bytes, std::uint32_t row_bytes) {
     std::lock_guard<GpuMutex> lock(g.mu);
@@ -15099,8 +14980,6 @@ std::atomic<std::uint64_t> g_copy_src_staged{0}, g_copy_src_staged_bytes{0};
 // Copy tokens into a texture's whole memory made by the command processor (copy_into_texture_locked).
 std::atomic<std::uint64_t> g_copy_tex_cp{0}, g_copy_tex_cp_bytes{0}, g_copy_tex_cp_prep_waits{0};
 std::atomic<std::uint64_t> g_copy_tex_cp_from_tex{0};  // of them, from a texture's memory (its surface never written by the GPU)
-// Copy tokens from a texture with a fill still owed to it, by what they did (host/fill_pending.h, owed_copy_decide).
-std::atomic<std::uint64_t> g_copy_owed[kOwedWhys] = {}, g_copy_owed_bytes{0};
 
 namespace {
 // Stage 4b.3a(i): the copy-back captures' ring (host/cb_capture.h), made at the first copy token with the captures on.
@@ -15112,12 +14991,12 @@ bool g_capture_ring_tried = false;
 // chroma textures just before the draw that samples them - made here, in stream order, as the dynamic buffers'
 // copy-backs are (copyback_recorded_locked): the texture's upload then finds no GPU write over its bytes and detiles on
 // the CPU at once, where it would wait for the copy's submission. The same from another texture whose image holds
-// nothing its memory does not - one no shader, copy or fill wrote, which the image-to-image copy leaves to memory: a
+// nothing its memory does not - one no shader, copy or clear wrote, which the image-to-image copy leaves to memory: a
 // loading screen's copy of a texture the game has not drawn yet, every frame, whose destination waited for each
 // (Surface::gpu_written says the GPU wrote an image: surfaces_hold_gpu_content_locked). Not where the GPU still writes
-// the source or the destination (a copy after a fill, say, lands after it on the GPU) or reads the destination in place,
-// nor over a twin or a target (a drawn one overlapping the source too), nor where a clear or a fill is still owed over
-// the source, nor from a texture the GPU wrote: false, and the copy goes to the GPU as before.
+// the source or the destination (a copy after another, say, lands after it on the GPU) or reads the destination in place,
+// nor over a twin or a target (a drawn one overlapping the source too), nor where a clear is still owed over the source,
+// nor from a texture the GPU wrote: false, and the copy goes to the GPU as before.
 bool copy_into_texture_locked(std::uint64_t dst, std::uint64_t src, std::size_t bytes, std::uint32_t cap_at, std::uint32_t cap_piece) {
     GxResourceInfo info;
     if (!gx_resource_at(dst, bytes, &info) || !info.alive || info.type < 2 || info.type > 4 || info.memory != dst || info.bytes != bytes) return false;
@@ -15145,33 +15024,6 @@ bool copy_into_texture_locked(std::uint64_t dst, std::uint64_t src, std::size_t 
     g_copy_tex_cp.fetch_add(1, std::memory_order_relaxed);
     g_copy_tex_cp_bytes.fetch_add(bytes, std::memory_order_relaxed);
     if (from_texture) g_copy_tex_cp_from_tex.fetch_add(1, std::memory_order_relaxed);
-    return true;
-}
-
-// A copy token from a texture GX cleared before it had an image: that clear is still owed (a pending fill,
-// render_pending_fill_for_locked - the texture made there next takes it), so the source's memory holds none of it, and a
-// copy of that memory gave the destination stale bytes - on the GPU, its upload waiting for it: a pair of 640x360
-// textures at most loading screens. Where host/fill_pending.h's owed_copy_decide says so - zeros, into a texture's whole
-// memory no target or twin holds, with no GPU write over it to land nor a read of it in place to run - the destination
-// takes the same clear instead, as a fill token would give it (its surfaces' images filled, or the fill left for the
-// image made there next), and nothing is copied. Every copy from such a source is counted by what it did.
-bool copy_of_owed_zero_fill_locked(std::uint64_t dst, std::uint64_t src, std::size_t bytes) {
-    GxResourceInfo si, di;
-    if (!gx_resource_at(src, bytes, &si) || !si.alive || si.type < 2 || si.type > 4 || si.memory != src || si.bytes < bytes) return false;
-    OwedCopyAt c;
-    if (!render_pending_fill_for_locked(src, bytes, si.gen, si.write_seq, c.rgba)) return false;
-    c.whole_texture = gx_resource_at(dst, bytes, &di) && di.alive && di.type >= 2 && di.type <= 4 && di.memory == dst && di.bytes == bytes;
-    c.target = find_render_target(dst) || rt_overlapping_locked(dst, bytes);
-    c.twin = twin_covers_locked(dst, bytes) || twin_candidate_straddles(dst, bytes);
-    c.gpu_write = gpu_writes_exact_pending_locked(dst, bytes);
-    c.gpu_read = recorded_read_pending_locked(dst, bytes);
-    int why = owed_copy_decide(c);
-    // As a fill token's clear: the destination's surfaces take it, or the image made there next does; its memory is not
-    // written (nor is a GPU write over it noted: nothing will land there).
-    if (why == kOwedClear && !render_handle_fill_locked(dst, bytes, c.rgba, 0, 0)) why = kOwedTarget;  // (a fill finds no place)
-    g_copy_owed[why].fetch_add(1, std::memory_order_relaxed);
-    if (why != kOwedClear) return false;
-    g_copy_owed_bytes.fetch_add(bytes, std::memory_order_relaxed);
     return true;
 }
 
@@ -15237,7 +15089,6 @@ bool host_gpu_copy_guest(std::uint64_t dst, std::uint64_t src, std::size_t bytes
     // write guest memory past a live twin) - the pass ends here, as the copy's
     // transfer would end it anyway.
     if (!as_image && twin_candidate_straddles(dst, bytes)) render_end_pass_locked();
-    if (!as_image && cap_at == cb_capture::kNone && copy_of_owed_zero_fill_locked(dst, src, bytes)) return true;
     if (!as_image && copy_into_texture_locked(dst, src, bytes, cap_at, cap_piece)) return true;
     const int on_surfaces = !as_image && twin_candidate_holds(dst, bytes) ? 0 : mark_surfaces_dirty_locked(dst, bytes, !as_image, "copy token");
     if (as_image) {
@@ -16913,16 +16764,6 @@ void host_gpu_report() {
                  "memory waited for first %llu",
                  static_cast<ull>(g_copy_tex_cp.load()), g_copy_tex_cp_bytes.load() / 1048576.0, static_cast<ull>(g_copy_tex_cp_from_tex.load()),
                  static_cast<ull>(g_copy_tex_cp_prep_waits.load()));
-        {
-            std::string owed;
-            for (int w = 0; w < kOwedWhys; ++w) {
-                char t[128];
-                std::snprintf(t, sizeof t, "%s%s %llu", w ? "; " : "", owed_copy_why_name(w), static_cast<ull>(g_copy_owed[w].load()));
-                owed += t;
-            }
-            host_log("gpu: copy tokens from a texture with a fill still owed to it (cleared before it had an image): %s (%.1f MiB "
-                     "cleared)", owed.c_str(), g_copy_owed_bytes.load() / 1048576.0);
-        }
         if (const std::string tw = twins_report(); !tw.empty()) host_log("%s", tw.c_str());
         // Stage 4b.3c's homes (host/gxvk_homes.h): one line each.
         for (std::string hz = homes_hoist_report(); !hz.empty();) {
@@ -16979,10 +16820,9 @@ void host_gpu_report() {
         }
         if (!label_reads.empty()) host_log("gpu: %s", label_reads.c_str());
         host_log("gpu: %s", lift.c_str());
-        host_log("gpu: dispatch census: %llu reached a shader over %zu programs, %llu were a fill and %llu a copy (no shader runs "
-                 "for those)",
+        host_log("gpu: dispatch census: %llu reached a shader over %zu programs, %llu were a copy (no shader runs for those)",
                  static_cast<unsigned long long>(g_dispatch_shaders.load()), g_dispatch_census.size(),
-                 static_cast<unsigned long long>(g_dispatch_fills.load()), static_cast<unsigned long long>(g_dispatch_copies.load()));
+                 static_cast<unsigned long long>(g_dispatch_copies.load()));
         for (std::size_t k = 0; k < by_count.size() && k < 16; ++k) {
             host_log("gpu:   %8llu %s", static_cast<unsigned long long>(by_count[k].first), by_count[k].second.c_str());
         }

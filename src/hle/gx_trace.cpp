@@ -102,8 +102,7 @@ enum Kind : std::uint8_t {
     kYebisDraw,
     // GX's deferred colour-clear pass, timed to size up the clear family.
     kClearColour,
-    // The fill primitive and the per-slice colour clear, as fill tokens.
-    kFill,
+    // The colour clear (clear tokens).
     kClearRtv,
     kUploadTexture,
     kCopyTexture,
@@ -190,7 +189,7 @@ const char* const kKindName[kKinds] = {
     "Dispatch", "DispatchIndirect", "emit DRAW_INDEX_AUTO", "emit DRAW_INDEX_OFFSET_2", "emit DRAW_INDIRECT",
     "emit DRAW_INDEX_INDIRECT", "emit DRAW_INDEX_2", "emit DRAW_INDEX_2 (b)", "emit DISPATCH_DIRECT",
     "emit DISPATCH_INDIRECT", "emit DISPATCH_DIRECT (compute queue)", "UpdateSubresource", "copy buffers", "copy buffer", "YEBIS draw", "deferred colour clear",
-    "fill", "clear render target", "texture upload", "texture copy",
+    "clear render target", "texture upload", "texture copy",
     "Scaleform draw", "Scaleform instanced draw", "Scaleform non-indexed draw", "set index buffer", "set user data",
     "set user data (4)", "set user data (8)", "set user data (4b)", "set user data (1)", "set user data pointer", "set VS", "set PS",
     "set render target", "set depth target", "set viewport", "set screen scissor", "set VTE", "set SC mode", "set blend", "set target mask",
@@ -245,7 +244,6 @@ const Hook kHooks[kKinds] = {
     {0x2ab2670, 17, {BB_PUSH6, 0x48, 0x83, 0xec, 0x48}},  // ...; sub rsp, 0x48
     {0x15fbc40, 16, {BB_YEBIS_DRAW}},                     // YEBIS draw wrapper
     {0x2ab5a70, 17, {BB_PUSH6, 0x48, 0x83, 0xec, 0x78}},  // deferred colour clear
-    {0x2ab5380, 17, {BB_PUSH6, 0x48, 0x83, 0xec, 0x58}},  // the fill primitive
     {0x2ab4ef0, 20, {BB_PUSH6, 0x48, 0x81, 0xec, 0xb8, 0x00, 0x00, 0x00}},  // the colour clear (sub rsp, 0xb8)
     {0x2ab35e0, 20, {BB_PUSH6, 0x48, 0x81, 0xec, 0xa8, 0x01, 0x00, 0x00}},  // the texture upload (sub rsp, 0x1a8)
     {0x2ab2f40, 20, {BB_PUSH6, 0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00}},  // the texture copy (sub rsp, 0xc8)
@@ -375,19 +373,16 @@ Tally<> g_native_call_switches;
 //
 // The decompress passes have nothing to do on the host (the images are
 // their own storage; skipping the colour pass left frames unchanged)
-// and are skipped. The clear pass fills HTILE with the clear word
-// and draws a quad that writes depth and stencil: the fill token carries
-// the depth and stencil, which is what the host's HTILE clear applies, and
-// the draw is skipped. The gamma pass and the present draw are draws whose
+// and are skipped. The clear pass, which fills HTILE with the clear word
+// and draws a quad that writes depth and stencil, is a clear token
+// (native_clear_dsv). The gamma pass and the present draw are draws whose
 // inputs the wrapper's setters were given: the host keeps the wrapper's
 // context state per command buffer as the setters are called - the
 // programs (0x1475480, 0x14753c0), the user data (0x14761a0, 0x1476240,
 // 0x14762f0, 0x1476420, 0x1476390, 0x14764a0), the targets (0x14738b0,
 // 0x14739b0), the viewport (0x14765e0), the scissors, the blend,
 // depth-stencil, primitive and rasterizer words - and at the draw's
-// emitter writes a token built from it instead of the packet. GX's depth
-// decompress and colour eliminate passes are skipped, and its depth-stencil
-// clear pass is a fill token.
+// emitter writes a token built from it instead of the packet.
 // A YEBIS draw is completed from the wrapper's context state - targets, blend,
 // depth-stencil, viewport, scissors, primitive and rasterizer words.
 bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t* index_type);
@@ -404,10 +399,8 @@ bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t*
 // records' user data, tables included, 0 of 848,260 dwords and table entries
 // (2026-10-14).
 constexpr std::uint64_t kGammaPassDraw = 0x2ab70ff, kPresentDraw = 0x25d84a2;
-constexpr std::uint64_t kHtileSizeGetter = 0x1472630;
 
-std::atomic<std::uint64_t> g_wd_taken[3] = {}, g_wd_refused{0}, g_wd_skipped_depth{0}, g_wd_skipped_colour{0}, g_wd_clear_tokens{0},
-    g_wd_clear_refused{0}, g_wd_clear_no_htile{0}, g_wd_clear_nothing{0};
+std::atomic<std::uint64_t> g_wd_taken[3] = {}, g_wd_refused{0}, g_wd_skipped_depth{0}, g_wd_skipped_colour{0};
 std::map<std::uint64_t, std::uint64_t> g_wd_other_callers;  // under g_sf_mu: wrapper draws from callers no token is built for
 std::map<std::uint64_t, std::uint64_t> g_wd_taken_callers;  // under g_sf_mu: other callers whose draws took a token
 
@@ -2912,91 +2905,25 @@ std::uint64_t native_copy(Kind kind, const std::uint64_t* f) {
     return 1;
 }
 
-// GX's fills as fill tokens. 0x2ab5380(ctx, resource, offset,
-// bytes, value*) is the fill primitive (a 16-byte value over
-// resource memory + offset, through the fill shader and one dispatch): the
-// depth-stencil clear pass fills HTILE with it, the colour clear fills a
-// whole resource with it. 0x2ab4ef0(ctx, view, resource, value*) clears the
-// view's slices otherwise, one dispatch a slice over the subresource's bytes
-// (0x2abaf60 gives their offset and size from the resource's layout, and is
-// called here for the same numbers). Each call writes one token and records
-// its fills; the command processor runs host_gpu_fill at the token - the
-// same work the fill recogniser did after walking the dispatch, without the
-// dispatch, its scratch memcpy, the shader bind or the compute pipeline.
-struct GuestFill {
-    std::uint64_t va;
-    std::uint64_t bytes;
-    float rgba[4];
-    // The clear pass's depth and stencil, where the
-    // fill primitive's tokens take DB_DEPTH_CLEAR / DB_STENCIL_CLEAR at the CP.
-    bool clear_known = false;
-    std::uint32_t depth_clear = 0, stencil_clear = 0;
-    // A depth target without HTILE (the clear pass's quad wrote it): `va` is
-    // the depth surface, rgba[0] the HTILE word for the depth.
-    bool depth_target = false;
-};
-std::mutex g_fills_mu;
-std::unordered_map<std::uint64_t, std::vector<GuestFill>> g_fills;  // by token id, until the CP walks the token
-std::atomic<std::uint64_t> g_fill_calls{0}, g_fill_tokens{0}, g_fill_ranges{0}, g_fill_bytes{0}, g_fill_unmatched{0}, g_fill_unwritten{0},
-    g_fill_rtv_calls{0}, g_fill_rtv_whole{0}, g_fill_rtv_layout_failed{0};
-
-std::uint64_t fill_token(std::uint64_t ctx, std::vector<GuestFill>&& fills) {
-    if (g_gnm_sources) note_source(ctx + 0x10, rd64(ctx + 0x20), rd64(ctx + 0x18), kSourceCopy);
-    const std::uint64_t id = write_native_token(ctx, kGxFillMagic);
-    if (!id) {
-        g_fill_unwritten.fetch_add(1, std::memory_order_relaxed);
-        return 0;
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_fills_mu);
-        if (g_fills.size() > 65536) g_fills.clear();
-        g_fills[id] = std::move(fills);
-    }
-    g_fill_tokens.fetch_add(1, std::memory_order_relaxed);
-    return 1;
-}
-
-// f: rdi ctx, rsi resource, rdx offset, rcx bytes, r8 value*.
-std::uint64_t native_fill(const std::uint64_t* f) {
-    const std::uint64_t ctx = f[5], res = f[4], value = f[1];
-    const std::uint64_t memory = res ? rd64(res + 8) : 0;
-    if (!memory || !value) return 0;
-    GuestFill fill{};
-    fill.va = memory + static_cast<std::uint32_t>(f[3]);
-    fill.bytes = (f[2] + 15) & ~15ull;  // the dispatch covers whole 16-byte records
-    if (!safe_read(value, fill.rgba, sizeof(fill.rgba))) return 0;
-    g_fill_calls.fetch_add(1, std::memory_order_relaxed);
-    std::vector<GuestFill> fills{fill};
-    return fill_token(ctx, std::move(fills));
-}
-
-// BBHOST_GX_CLEAR_VIEWS: GX's clears as clear tokens in the view's own terms
-// (D3D11's ClearRenderTargetView and ClearDepthStencilView, which Dark Souls
-// III PC's GX calls through its wrappers 0x141920200 and 0x1419201a0). The
-// colour clear 0x2ab4ef0 and the depth-stencil clear 0x2ab5f50 are what
-// GX's immediate methods (0x2568630, 0x25685f0) call, and what the engine
-// calls itself in five places (0x2598c10, 0x2660670, 0x26635a0, 0x2690810,
-// 0x26f0530); every caller passes the view object + 0x10, its Gnm target
-// description. The token names the view - its registry id and the words a
-// draw binding it carries - and the value; the command processor clears the
-// image a draw binding that view draws into (host_gpu_clear_view), in stream
-// order. 0: the fill tokens as before (memory fills the renderer matches to a
-// target by address, HTILE and CMASK fills included). 1 (checks): both - the
-// clear token is resolved without clearing and the fill token that follows
-// reports what it did with the same clear (the exit report's `checked
-// against the fill path`). 2 (the default): the clear token alone; the
-// method's work (the fills, the depth-stencil quad) does not run. A view the
-// host cannot clear keeps the fill path (counted by reason).
-const int g_clear_views = [] {
-    const char* e = std::getenv("BBHOST_GX_CLEAR_VIEWS");
-    return e ? std::atoi(e) : 2;
-}();
+// GX's clears as clear tokens in the view's own terms (D3D11's
+// ClearRenderTargetView and ClearDepthStencilView, which Dark Souls III PC's
+// GX calls through its wrappers 0x141920200 and 0x1419201a0). The colour clear
+// 0x2ab4ef0 and the depth-stencil clear 0x2ab5f50 are what GX's immediate
+// methods (0x2568630, 0x25685f0) call, and what the engine calls itself in
+// five places (0x2598c10, 0x2660670, 0x26635a0, 0x2690810, 0x26f0530); every
+// caller passes the view object + 0x10, its Gnm target description. The token
+// names the view - its registry id and the words a draw binding it carries -
+// and the value; the command processor clears the image a draw binding that
+// view draws into (host_gpu_clear_view), in stream order. The method's own
+// work does not run: fills of the target's memory, or of its CMASK or HTILE,
+// a dispatch each (0x2ab5380 and 0x2ab4ef0's own a slice), and the quad that
+// writes depth and stencil. Nothing here reads what those write.
 std::mutex g_clear_views_mu;
 std::unordered_map<std::uint64_t, GpuClearView> g_clear_records;  // by token id, until the CP walks the token
 std::atomic<std::uint64_t> g_cv_calls[2] = {}, g_cv_tokens[2] = {}, g_cv_unwritten{0}, g_cv_unmatched{0}, g_cv_failed{0},
     g_cv_no_id{0}, g_cv_extent_from_resource{0}, g_cv_depth_differs{0}, g_cv_aspects[4] = {};
 std::mutex g_cv_refused_mu;
-std::map<std::string, std::uint64_t> g_cv_refused;  // fell back to the fill path, by reason
+std::map<std::string, std::uint64_t> g_cv_refused;  // clears not made, by reason
 
 // The view's extent at its mip: the registry's (gx_view_extent), else the
 // 2D texture it views (resource +0x2c / +0x2e, the holder's +0x44 / +0x46).
@@ -3011,15 +2938,18 @@ std::uint32_t clear_view_extent(std::uint64_t view, std::uint64_t res, std::uint
 }
 
 // Writes the clear token (the record first: the write can run the game's
-// refill, which can wait on the command processor). False keeps the fill
-// path: the host cannot clear this view, or there was no room.
+// refill, which can wait on the command processor). False: the clear is not
+// made - the view names no memory or has no format the host knows, so that no
+// draw can use it either, or there was no room; both counted.
 bool clear_view_token(std::uint64_t ctx, const GpuClearView& c) {
     g_cv_calls[c.depth ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
     if (!c.view_id) g_cv_no_id.fetch_add(1, std::memory_order_relaxed);
     const char* why = nullptr;
     if (!host_gpu_clear_view_resolvable(c, &why)) {
         std::lock_guard<std::mutex> lk(g_cv_refused_mu);
-        if (g_cv_refused.size() < 64) ++g_cv_refused[std::string(c.depth ? "depth: " : "colour: ") + why];
+        if (g_cv_refused.size() < 64 && ++g_cv_refused[std::string(c.depth ? "depth: " : "colour: ") + why] == 1)
+            host_log("gx-clear: the %s clear of view %u (words %08x %08x %08x) not made: %s", c.depth ? "depth" : "colour", c.view_id,
+                     c.depth ? c.z_info : c.color[0], c.depth ? c.z_read_base : c.color[3], c.depth ? c.depth_size : c.color[4], why);
         return false;
     }
     if (g_gnm_sources) note_source(ctx + 0x10, rd64(ctx + 0x20), rd64(ctx + 0x18), kSourceCopy);
@@ -3039,11 +2969,11 @@ bool clear_view_token(std::uint64_t ctx, const GpuClearView& c) {
     return true;
 }
 
-// The colour clear's view: f is 0x2ab4ef0's frame (rdi ctx, rsi the view's
-// Gnm render target = view + 0x10, rdx resource, rcx value*).
-bool clear_rtv_view(const std::uint64_t* f) {
+// The colour clear: f is 0x2ab4ef0's frame (rdi ctx, rsi the view's Gnm
+// render target = view + 0x10, rdx resource, rcx value*).
+std::uint64_t native_clear_rtv(const std::uint64_t* f) {
     const std::uint64_t ctx = f[5], rt = f[4], res = f[3], value = f[2];
-    if (!ctx || !rt || !value) return false;
+    if (!ctx || !rt || !value) return 0;
     GpuClearView c;
     const std::uint64_t view = rt - 0x10;
     c.view_id = gx_object_id(view);
@@ -3054,7 +2984,7 @@ bool clear_rtv_view(const std::uint64_t* f) {
     c.fast_clear = (rd32(rt + 0x10) >> 13) & 1;  // CB_COLOR_INFO.FAST_CLEAR: what 0x1486d60 reads
     c.extent = clear_view_extent(view, res, c.mip);
     c.gen = static_cast<std::uint32_t>(gx_view_gen(view));
-    if (!safe_read(value, c.rgba, sizeof(c.rgba))) return false;
+    if (!safe_read(value, c.rgba, sizeof(c.rgba))) return 0;
     // A CMASK fast clear ignores the value on the console: the tiles read as
     // the clear words GX keeps per bound slot (ctx+0xb658, 0x2ad1f80). Said
     // for the first few, to see whether the two ever differ.
@@ -3067,7 +2997,8 @@ bool clear_rtv_view(const std::uint64_t* f) {
                  c.view_id, static_cast<ull>(static_cast<std::uint64_t>(c.color[0]) << 8), c.color[4], c.rgba[0], c.rgba[1], c.rgba[2],
                  c.rgba[3], words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
     }
-    return clear_view_token(ctx, c);
+    clear_view_token(ctx, c);
+    return 1;
 }
 
 // hle_gx_depth_clear_rect_next's request, for this thread's next depth clear.
@@ -3078,13 +3009,13 @@ struct ClearRect {
 thread_local ClearRect t_clear_rect;
 std::atomic<std::uint64_t> g_cv_rects_refused{0};
 
-// The depth-stencil clear's view: f is 0x2ab5f50's frame (rdi ctx, rsi the
-// view's Gnm depth target = view + 0x10, rdx resource, rcx stencil, r8
-// flags: 1 depth, 2 stencil; the depth in xmm0, which the prologue stub
-// saved 136 bytes below the frame).
-bool clear_dsv_view(const std::uint64_t* f) {
+// The depth-stencil clear: f is 0x2ab5f50's frame (rdi ctx, rsi the view's
+// Gnm depth target = view + 0x10, rdx resource, rcx stencil, r8 flags: 1
+// depth, 2 stencil; the depth in xmm0, which the prologue stub saved 136 bytes
+// below the frame).
+std::uint64_t native_clear_dsv(const std::uint64_t* f) {
     const std::uint64_t ctx = f[5], rt = f[4], res = f[3];
-    if (!ctx || !rt) return false;
+    if (!ctx || !rt) return 0;
     GpuClearView c;
     c.depth = true;
     const std::uint64_t view = rt - 0x10;
@@ -3113,17 +3044,15 @@ bool clear_dsv_view(const std::uint64_t* f) {
         c.rect[2] = t_clear_rect.w;
         c.rect[3] = t_clear_rect.h;
         t_clear_rect.w = 0;
-        if (!clear_view_token(ctx, c)) {
-            g_cv_rects_refused.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        return true;
+        if (!clear_view_token(ctx, c)) g_cv_rects_refused.fetch_add(1, std::memory_order_relaxed);
+        return 1;
     }
     // GX's own pass builds HTILE from the output merger's depth clear, and
     // its quad (no HTILE) writes the argument.
     if (c.htile && c.om_depth != c.depth_value) g_cv_depth_differs.fetch_add(1, std::memory_order_relaxed);
     g_cv_aspects[c.flags].fetch_add(1, std::memory_order_relaxed);
-    return clear_view_token(ctx, c);
+    clear_view_token(ctx, c);
+    return 1;
 }
 
 // GX's CopyStructureCount (0x2568be0) as a count
@@ -3172,45 +3101,6 @@ std::uint64_t native_count_copy(const std::uint64_t* f) {
     // flush (its resource-usage marks write nothing a token draw reads).
     hle_call_guest(guest_fn(0x2aaf700), ctx + 0x10);
     return 1;
-}
-
-// f: rdi ctx, rsi view, rdx resource, rcx value*. A view over the whole
-// resource (0x1486d60 nonzero) fills it through 0x2ab5380, which the hook
-// above takes; the per-slice path is taken here.
-std::uint64_t native_clear_rtv(const std::uint64_t* f) {
-    if (g_clear_views && clear_rtv_view(f) && g_clear_views == 2) return 1;
-    const std::uint64_t ctx = f[5], view = f[4], res = f[3], value = f[2];
-    if (!view || !res || !value) return 0;
-    if (hle_call_guest<std::int64_t>(guest_fn(0x1486d60), view) & 0xff) {
-        g_fill_rtv_whole.fetch_add(1, std::memory_order_relaxed);
-        return 0;
-    }
-    const std::uint32_t dim = rd32(view + 0x30);
-    if (dim - 1 > 7) return 0;  // the method does nothing either
-    const std::uint32_t first_mip = rd32(view + 0x34), first_slice = rd32(view + 0x38), slices = rd32(view + 0x3c);
-    const std::uint32_t mips = rd32(res + 0x32) & 0xff;
-    const std::uint64_t memory = rd64(res + 8);
-    if (!memory || !mips || !slices || slices > 4096) return 0;
-    float rgba[4];
-    if (!safe_read(value, rgba, sizeof(rgba))) return 0;
-    std::vector<GuestFill> fills;
-    fills.reserve(slices);
-    for (std::uint32_t s = first_slice; s < first_slice + slices; ++s) {
-        const std::uint32_t subresource = first_mip + s * mips;
-        alignas(16) std::uint64_t off = 0, bytes = 0;
-        const std::int64_t rc = hle_call_guest<std::int64_t>(guest_fn(0x2abaf60), &off, &bytes, res, subresource, 0, 0);
-        if (rc & 0xffffffff) {
-            g_fill_rtv_layout_failed.fetch_add(1, std::memory_order_relaxed);
-            return 0;
-        }
-        GuestFill fill{};
-        fill.va = memory + off;
-        fill.bytes = bytes;
-        std::memcpy(fill.rgba, rgba, sizeof(rgba));
-        fills.push_back(fill);
-    }
-    g_fill_rtv_calls.fetch_add(1, std::memory_order_relaxed);
-    return fill_token(ctx, std::move(fills));
 }
 
 // The texture upload 0x2ab35e0(ctx, resource, data{ptr, row
@@ -6318,71 +6208,9 @@ void report_dispatch_tokens() {
              callers.empty() ? " none;" : callers.c_str(), static_cast<ull>(g_ds_refused.load()), refused.empty() ? " none" : refused.c_str());
 }
 
-// The depth-stencil clear pass (0x2ab5f50: ctx, depth view, resource,
-// stencil, flags; the depth in xmm0, which the pass reads back from
-// ctx+0xb650): HTILE is filled with the clear word over the view's slices
-// and a quad writes the depth and stencil. The fill token carries the depth
-// and the stencil; the host's HTILE clear applies both at the target's next
-// draw, so the draw is not needed.
-std::uint64_t native_clear_pass(const std::uint64_t* f) {
-    if (g_clear_views && clear_dsv_view(f) && g_clear_views == 2) return 1;
-    const std::uint64_t ctx = f[5], view = f[4], res = f[3];
-    if (!ctx || !view || !res) return 0;
-    const std::uint32_t stencil = static_cast<std::uint32_t>(f[2]) & 0xff;
-    float depth;
-    std::memcpy(&depth, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(ctx + 0xb650)), 4);
-    const auto scaled = static_cast<std::uint32_t>(std::floor(depth * 16383.0f));
-    const bool stencil_plane = (rd32(view + 4) >> 29) & 1;  // 0x1472750: byte 7 bit 5
-    const bool htile = (rd32(view) >> 29) & 1;              // 0x1472730: byte 3 bit 5
-    const std::uint32_t word = stencil_plane ? (((scaled << 4) & 0x3fff0) | (scaled << 18)) : (scaled << 18);
-    GuestFill fill{};
-    for (float& c : fill.rgba) std::memcpy(&c, &word, 4);
-    fill.clear_known = true;
-    std::memcpy(&fill.depth_clear, &depth, 4);
-    fill.stencil_clear = stencil;
-    if (htile) {
-        const std::uint64_t size = static_cast<std::uint64_t>(hle_call_guest<std::int64_t>(guest_fn(kHtileSizeGetter), view)) & 0xffffffff;
-        const std::uint32_t slice_start = rd32(view + 0x20) & 0x7ff, slice_max = (rd32(view + 0x20) >> 13) & 0x7ff;
-        const std::uint64_t base = static_cast<std::uint64_t>(rd32(view + 0x24)) << 8;
-        if (!size || !base) {
-            g_wd_clear_refused.fetch_add(1, std::memory_order_relaxed);
-            return 0;
-        }
-        std::uint64_t va = base;
-        if (slice_start) {
-            const std::uint32_t slices = slice_max + 1 - slice_start;
-            if (slices) va += (size / slices) * slice_start;
-        }
-        fill.va = va;
-        fill.bytes = (size + 15) & ~15ull;
-    } else {
-        // No HTILE: the pass only draws its quad, and only when asked to clear
-        // a plane the target has (0x2ab5f50: flags bit 0 depth, bit 1 stencil).
-        const std::uint32_t flags = static_cast<std::uint32_t>(f[1]);
-        const bool wanted = (flags & 1) || ((flags & 2) && stencil_plane);
-        const std::uint64_t base = static_cast<std::uint64_t>(rd32(view + 8)) << 8;  // DB_Z_READ_BASE
-        if (!base) {
-            g_wd_clear_refused.fetch_add(1, std::memory_order_relaxed);
-            return 0;
-        }
-        if (!wanted) {
-            g_wd_clear_nothing.fetch_add(1, std::memory_order_relaxed);
-            return 1;
-        }
-        fill.va = base;
-        fill.bytes = 0;
-        fill.depth_target = true;
-        g_wd_clear_no_htile.fetch_add(1, std::memory_order_relaxed);
-    }
-    std::vector<GuestFill> fills{fill};
-    if (!fill_token(ctx, std::move(fills))) return 0;
-    g_wd_clear_tokens.fetch_add(1, std::memory_order_relaxed);
-    return 1;
-}
-
 void report_wrapper_draws() {
-    if (!g_wd_taken[0].load() && !g_wd_taken[1].load() && !g_wd_taken[2].load() && !g_wd_skipped_depth.load() && !g_wd_clear_tokens.load() &&
-        !g_wd_refused.load() && !g_yebis_state_built.load()) return;
+    if (!g_wd_taken[0].load() && !g_wd_taken[1].load() && !g_wd_taken[2].load() && !g_wd_skipped_depth.load() && !g_wd_refused.load() &&
+        !g_yebis_state_built.load()) return;
     std::string others, taken;
     {
         std::lock_guard<std::mutex> lk(g_sf_mu);
@@ -6392,12 +6220,10 @@ void report_wrapper_draws() {
     host_log("gx-wrapper: other callers whose draws took a token:%s; YEBIS tokens completed from the wrapper's state %llu, state missing %llu",
              taken.empty() ? " none" : taken.c_str(), static_cast<ull>(g_yebis_state_built.load()), static_cast<ull>(g_yebis_state_missing.load()));
     host_log("gx-wrapper: draw tokens from the wrapper's state: gamma pass %llu, present %llu, refused (no programs) %llu, not written %llu; "
-             "passes skipped: depth decompress %llu, colour eliminate %llu; clear-pass tokens %llu (of them depth targets without HTILE %llu; "
-             "passes asked to clear nothing %llu, refused %llu); wrapper draws left on the packet path by caller:%s",
+             "passes skipped: depth decompress %llu, colour eliminate %llu; wrapper draws left on the packet path by caller:%s",
              static_cast<ull>(g_wd_taken[0].load()), static_cast<ull>(g_wd_taken[1].load()), static_cast<ull>(g_wd_refused.load()),
              static_cast<ull>(g_sf_unwritten.load()), static_cast<ull>(g_wd_skipped_depth.load()), static_cast<ull>(g_wd_skipped_colour.load()),
-             static_cast<ull>(g_wd_clear_tokens.load()), static_cast<ull>(g_wd_clear_no_htile.load()), static_cast<ull>(g_wd_clear_nothing.load()),
-             static_cast<ull>(g_wd_clear_refused.load()), others.empty() ? " none" : others.c_str());
+             others.empty() ? " none" : others.c_str());
     host_log("gx-wrapper: the targets of those draws: named by their resource %llu, the display's own buffers %llu, neither %llu",
              static_cast<ull>(g_wd_targets_named.load()), static_cast<ull>(g_wd_targets_display.load()), static_cast<ull>(g_wd_targets_unnamed.load()));
 }
@@ -6442,7 +6268,6 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
         clear_colour_cost(f);
         return 1;
     }
-    if (id == kFill) return native_fill(f);
     if (id == kClearRtv) return native_clear_rtv(f);
     if (id == kUploadTexture) return native_upload(f);
     if (id == kCopyTexture) return native_copy_texture(f);
@@ -6452,7 +6277,7 @@ GUEST_ABI std::uint64_t gx_hook(std::uint64_t id, const std::uint64_t* f) {
         g_wd_skipped_depth.fetch_add(1, std::memory_order_relaxed);
         return 1;
     }
-    if (id == kDepthStencilClearPass) return native_clear_pass(f);
+    if (id == kDepthStencilClearPass) return native_clear_dsv(f);
     // A writer called from GX's methods as ours (decomp/gx/draw.cpp) has the
     // game's return address from the method here, as the range checks and
     // the compute commit's callers below know it.
@@ -6793,7 +6618,6 @@ bool hle_gx_count_copy_token(std::uint64_t id, std::uint64_t* dst, std::uint64_t
 void hle_gx_depth_clear_rect_next(std::uint32_t extent, std::uint16_t x, std::uint16_t y, std::uint16_t w, std::uint16_t h) {
     t_clear_rect = ClearRect{extent, x, y, w, h};
 }
-bool hle_gx_depth_clear_rects_work() { return g_clear_views == 2; }
 std::uint64_t hle_gx_depth_clear_rects_refused() { return g_cv_rects_refused.load(std::memory_order_relaxed); }
 
 void hle_gx_clear_token(std::uint64_t id) {
@@ -6807,12 +6631,6 @@ void hle_gx_clear_token(std::uint64_t id) {
         }
         c = it->second;
         g_clear_records.erase(it);
-    }
-    if (g_clear_views == 1) {
-        GpuClearViewResult expect;
-        host_gpu_clear_view(c, false, &expect);
-        host_gpu_clear_view_check_begin(c, expect);
-        return;
     }
     if (!host_gpu_clear_view(c, true) && g_cv_failed.fetch_add(1, std::memory_order_relaxed) < 8) {
         host_log("gx-clear: the %s clear of view %u (words %08x %08x %08x) found no image to clear", c.depth ? "depth" : "colour", c.view_id,
@@ -6858,30 +6676,6 @@ void hle_gx_upload_token(std::uint64_t id) {
     host_gpu_upload_region(up.base, up.tsharp, up.gen, up.mip, up.layer, up.x, up.y, up.w, up.h, up.data.data(), up.data.size(), up.row_bytes);
 }
 
-void hle_gx_fill_token(std::uint64_t id) {
-    std::vector<GuestFill> fills;
-    {
-        std::lock_guard<std::mutex> lk(g_fills_mu);
-        const auto it = g_fills.find(id);
-        if (it == g_fills.end()) {
-            g_fill_unmatched.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        fills = std::move(it->second);
-        g_fills.erase(it);
-    }
-    for (const GuestFill& fl : fills) {
-        g_fill_ranges.fetch_add(1, std::memory_order_relaxed);
-        g_fill_bytes.fetch_add(fl.bytes, std::memory_order_relaxed);
-        if (fl.depth_target) {
-            std::uint32_t word;
-            std::memcpy(&word, &fl.rgba[0], 4);
-            host_gpu_depth_clear(fl.va, word, fl.stencil_clear);
-            continue;
-        }
-        host_gpu_fill(fl.va, fl.bytes, fl.rgba, fl.clear_known ? fl.depth_clear : 0, fl.clear_known ? fl.stencil_clear : 0);
-    }
-}
 
 void hle_gx_copy_token(std::uint64_t id) {
     std::vector<GuestCopy> copies;
@@ -7165,29 +6959,24 @@ std::string hle_gx_scaleform_last() {
     return out;
 }
 
-// The exit report's line on GX's clears, fills and copies (the periodic
-// gx-fill / gx-copy lines stop at the last 100,000th draw).
+// The exit report's lines on GX's clears and copies (the periodic gx-copy
+// lines stop at the last 100,000th draw).
 void report_clears_and_copies() {
-    host_log("gx-clears-copies: fill calls %llu (colour clears by slice %llu, CMASK fast clears %llu), fill tokens %llu; buffer-copy calls %llu, "
-             "tokens %llu; image-copy calls %llu, tokens %llu; upload calls %llu, tokens %llu; depth-stencil clear-pass tokens %llu",
-             static_cast<ull>(g_fill_calls.load()), static_cast<ull>(g_fill_rtv_calls.load()), static_cast<ull>(g_fill_rtv_whole.load()),
-             static_cast<ull>(g_fill_tokens.load()), static_cast<ull>(g_copy_calls.load()), static_cast<ull>(g_copy_tokens.load()),
-             static_cast<ull>(g_icopy_calls.load()), static_cast<ull>(g_icopy_tokens.load()), static_cast<ull>(g_upload_calls.load()),
-             static_cast<ull>(g_upload_tokens.load()), static_cast<ull>(g_wd_clear_tokens.load()));
+    host_log("gx-copies: buffer-copy calls %llu, tokens %llu; image-copy calls %llu, tokens %llu; upload calls %llu, tokens %llu",
+             static_cast<ull>(g_copy_calls.load()), static_cast<ull>(g_copy_tokens.load()), static_cast<ull>(g_icopy_calls.load()),
+             static_cast<ull>(g_icopy_tokens.load()), static_cast<ull>(g_upload_calls.load()), static_cast<ull>(g_upload_tokens.load()));
     host_log("gx-count-copy: CopyStructureCount calls %llu, tokens %llu, refused %llu, not written %llu, unmatched %llu",
              static_cast<ull>(g_cc_calls.load()), static_cast<ull>(g_cc_tokens.load()), static_cast<ull>(g_cc_refused.load()),
              static_cast<ull>(g_cc_unwritten.load()), static_cast<ull>(g_cc_unmatched.load()));
-    if (!g_clear_views) return;
     std::string refused;
     {
         std::lock_guard<std::mutex> lk(g_cv_refused_mu);
         for (const auto& [why, n] : g_cv_refused) appendf(refused, " %s %llu;", why.c_str(), static_cast<ull>(n));
     }
-    host_log("gx-clear: BBHOST_GX_CLEAR_VIEWS=%d: colour clears %llu (tokens %llu), depth-stencil clears %llu (tokens %llu); views the "
-             "registry did not see made %llu, extents from the resource %llu; depth clears by flags: none %llu, depth %llu, stencil %llu, "
-             "both %llu; HTILE clears whose argument differs from the output merger's depth %llu; kept on the fill path:%s not written "
-             "%llu, unmatched %llu, found no image %llu",
-             g_clear_views, static_cast<ull>(g_cv_calls[0].load()), static_cast<ull>(g_cv_tokens[0].load()), static_cast<ull>(g_cv_calls[1].load()),
+    host_log("gx-clear: colour clears %llu (tokens %llu), depth-stencil clears %llu (tokens %llu); views the registry did not see made "
+             "%llu, extents from the resource %llu; depth clears by flags: none %llu, depth %llu, stencil %llu, both %llu; HTILE clears whose "
+             "argument differs from the output merger's depth %llu; not made:%s no room %llu, unmatched %llu, found no image %llu",
+             static_cast<ull>(g_cv_calls[0].load()), static_cast<ull>(g_cv_tokens[0].load()), static_cast<ull>(g_cv_calls[1].load()),
              static_cast<ull>(g_cv_tokens[1].load()), static_cast<ull>(g_cv_no_id.load()), static_cast<ull>(g_cv_extent_from_resource.load()),
              static_cast<ull>(g_cv_aspects[0].load()), static_cast<ull>(g_cv_aspects[1].load()), static_cast<ull>(g_cv_aspects[2].load()),
              static_cast<ull>(g_cv_aspects[3].load()), static_cast<ull>(g_cv_depth_differs.load()), refused.empty() ? " none;" : refused.c_str(),
@@ -7498,12 +7287,6 @@ const GpuDrawInputs* hle_gx_native_token(std::uint64_t id) {
         }
         const double tokens = static_cast<double>(std::max<std::uint64_t>(1, g_native_tokens.load()));
         const auto per = [&](NativeCall c) { return static_cast<double>(g_native_call_dwords.load(c)) / tokens; };
-        host_log("gx-fill: fill calls %llu (colour clears by slice %llu, whole-resource %llu, layout refused %llu), tokens %llu, fills run %llu "
-                 "(%.1f MiB), tokens unmatched %llu, not written %llu",
-                 static_cast<ull>(g_fill_calls.load()), static_cast<ull>(g_fill_rtv_calls.load()), static_cast<ull>(g_fill_rtv_whole.load()),
-                 static_cast<ull>(g_fill_rtv_layout_failed.load()), static_cast<ull>(g_fill_tokens.load()), static_cast<ull>(g_fill_ranges.load()),
-                 static_cast<double>(g_fill_bytes.load()) / (1 << 20), static_cast<ull>(g_fill_unmatched.load()),
-                 static_cast<ull>(g_fill_unwritten.load()));
         host_log("gx-upload: texture upload calls %llu, tokens %llu (%.1f MiB of rows), not 2D %llu, no T# in the registry %llu, refused %llu, "
                  "unmatched %llu, not written %llu",
                  static_cast<ull>(g_upload_calls.load()), static_cast<ull>(g_upload_tokens.load()), static_cast<double>(g_upload_bytes.load()) / (1 << 20),

@@ -79,12 +79,12 @@ const char* const kNpName[kNpKinds] = {"a record closed full (not the list's end
                                        "a span with no host list", "a span's host list filled up", "a packet past its span's end"};
 std::atomic<u64> g_closed{0}, g_built{0}, g_built_items{0}, g_np[kNpKinds] = {};
 // What the programs hold (S6.1's runner has to take each kind): the GX tokens by magic, every other packet by opcode.
-constexpr u32 kTokenKinds = 16;
-const u32 kTokenMagic[kTokenKinds] = {kGxNativeMagic, kGxCopyMagic,   kGxFillMagic,     kGxUploadMagic,   kGxImageCopyMagic, kGxClearMagic,
-                                      kGxCountCopyMagic, kGxScaleformMagic, kGxDispatchMagic, kGxYebisMagic, kGxBarrierMagic,  kGxQueryMagic,
-                                      kGxReleaseMagic,  kGxArenaRetireMagic, kGxListMagic,   0};
-const char* const kTokenName[kTokenKinds] = {"draw", "copy", "fill", "upload", "image copy", "clear", "count copy", "Scaleform", "dispatch",
-                                              "YEBIS", "barrier", "query", "release", "arena retirement", "list", "other NOP"};
+constexpr u32 kTokenKinds = 15;
+const u32 kTokenMagic[kTokenKinds] = {kGxNativeMagic,    kGxCopyMagic,  kGxUploadMagic,  kGxImageCopyMagic, kGxClearMagic,
+                                      kGxCountCopyMagic, kGxScaleformMagic, kGxDispatchMagic, kGxYebisMagic, kGxBarrierMagic,
+                                      kGxQueryMagic,     kGxReleaseMagic, kGxArenaRetireMagic, kGxListMagic, 0};
+const char* const kTokenName[kTokenKinds] = {"draw",  "copy",    "upload", "image copy", "clear",   "count copy",       "Scaleform", "dispatch",
+                                             "YEBIS", "barrier", "query",  "release",    "arena retirement", "list", "other NOP"};
 // (Counted once a packet, on the pool's threads and the submitting one: each its own slots.)
 Tally<kTokenKinds> g_items_token;
 Tally<256> g_items_op;

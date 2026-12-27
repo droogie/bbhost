@@ -12,14 +12,17 @@
 // most of YEBIS's targets are cleared once when they are made and never bound
 // again, and the game clears a few of its own every frame that nothing reads.
 //
-// Such a clear waited by its address before (host/fill_pending.h): every
-// texture over its bytes took it, and every target that came to overlap them,
-// whatever resource either was. A colour target's clears went into the depth
-// image a dead resource had left at its memory, every frame.
+// (Before v0.3.1 such a clear could wait by its address: every texture over its
+// bytes took it, and every target that came to overlap them, whatever resource
+// either was. A colour target's clears went into the depth image a dead
+// resource had left at its memory, every frame.)
 //
 // A kept clear goes
 //   - under a later one that covers it (covers);
 //   - with the first use, which takes all of the resource's at that place;
+//   - onto the texture's own image, where the first use is a shader's store or
+//     an upload's rows: those never go to a target (textures.cpp,
+//     own_image_clears_locked);
 //   - under a copy that writes over all of its image (overwrite);
 //   - with its resource. It is not handed on to what the memory holds next: a
 //     new resource is cleared, written or drawn whole before it is read.

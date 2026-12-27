@@ -85,8 +85,6 @@ bool host_gpu_clear_view_resolvable(const GpuClearView&, const char** why) {
     *why = "no GPU";
     return false;
 }
-void host_gpu_clear_view_check_begin(const GpuClearView&, const GpuClearViewResult&) {}
-void host_gpu_clear_view_check_end() {}
 std::string host_gpu_clear_view_report() { return {}; }
 GpuStats host_gpu_stats() { return {}; }
 bool host_gpu_recorder_ns(std::uint64_t*, std::uint64_t*) { return false; }

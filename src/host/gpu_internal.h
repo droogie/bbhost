@@ -343,15 +343,6 @@ struct ComputePipeline {
     // optimized one once it is there (adopt_optimized_compute).
     bool standin = false;
     std::uint64_t opt_seen = 0;
-    // A "fill" shader: stores one constant (loaded from a constant buffer)
-    // to every element of a V# in the user SGPRs. When that V# is a render
-    // target the dispatch becomes an image clear (the image is the target's
-    // storage here, and per-lane page-table stores are slow).
-    bool fill = false;
-    int fill_dst_sgpr = -1;   // user SGPR of the destination V#
-    int fill_cb_sgpr = -1;    // user SGPR of the constant buffer V#
-    std::uint32_t fill_cb_dw = 0;  // dword offset of the value in it
-    bool fill_format = false;      // it stores with buffer_store_format_xyzw (through the V#'s format and select)
     // A "copy" shader: buffer_load_format_x from one user-data V# and
     // buffer_store_format_x to another, nothing else. A copy out of a
     // render target becomes an image copy into a snapshot image.
@@ -750,7 +741,7 @@ struct Gpu {
     std::map<std::uint64_t, ComputePipeline> pipelines;
     // Stats
     std::atomic<std::uint64_t> dispatches{0}, failures{0}, translated{0}, dummy_images{0};
-    // Dispatches that ran a shader (not a recognised fill or copy), and of
+    // Dispatches that ran a shader (not a recognised copy), and of
     // them those whose module was the program's typed lift.
     std::atomic<std::uint64_t> shader_dispatches{0}, lifted_dispatches{0};
     std::atomic<std::uint64_t> transfer_batches{0};  // barrier pairs the transfers above needed
@@ -1133,7 +1124,7 @@ struct VramKind {
 };
 struct VramCensus {
     // render.cpp: colour and depth targets (g_rts), the display buffers' size
-    // apart; of all three, those no draw, fill or copy has written for 10 s
+    // apart; of all three, those no draw, clear or copy has written for 10 s
     // (rt_idle); copies' snapshots (RtImage::snapshot), likewise.
     VramKind rt_colour, rt_depth, rt_display, rt_idle, snapshots, snap_idle, rt_host;
     // textures.cpp: surfaces a shader or a copy wrote (and those not written
@@ -2094,8 +2085,8 @@ void particle_args_retired_locked(std::uint64_t serial);
 // render.cpp: makes that pass's pipeline, layout and buffers (init_locked,
 // before a pipeline worker runs).
 void particle_args_at_start_locked();
-// render.cpp: after a dispatch (and its barrier) or a fill, the particles'
-// draws' arguments are stale: the next draw writes them from the game's for
+// render.cpp: after a dispatch (and its barrier) the particles' draws'
+// arguments are stale: the next draw writes them from the game's for
 // their live counts (particle_args_before_draw_locked; with
 // BBHOST_GX_PARTICLE_ARGS=each, written here).
 void particle_args_after_dispatch_locked();
@@ -2255,14 +2246,6 @@ struct RtImage {
     // shape makes it a target like any other; in another it is replaced as a
     // target is (rt_image).
     bool snapshot = false;
-    // Depth targets: the HTILE metadata buffer (DB_HTILE_DATA_BASE). The
-    // engine clears depth by filling HTILE; the next draw that binds the
-    // target then clears the image to DB_DEPTH_CLEAR / DB_STENCIL_CLEAR.
-    std::uint64_t htile = 0;
-    bool htile_clear_pending = false;
-    // The clear values captured at that fill (DB_DEPTH_CLEAR / DB_STENCIL_CLEAR
-    // when the fill dispatch ran); a draw from a token clears to these.
-    std::uint32_t htile_clear_depth = 0, htile_clear_stencil = 0;
     // Colour targets drawn through CB_COLOR*_VIEW slices (a cube's six faces,
     // array targets): SLICE_MAX + 1 layers, each `slice_bytes` of guest memory
     // from `base`. `view` is layer 0; layer_views are the other attachments.
@@ -2275,18 +2258,8 @@ struct RtImage {
     // Its views limited to rt_view_formats(format) (a VkImageFormatListCreateInfo):
     // the formats RADV keeps delta colour compression for.
     bool format_listed = false;
-    // Colour targets: the last write was a fill of guest memory [fill_va,
-    // fill_va + fill_bytes) with fill_rgba, and no pass or copy has written
-    // the image since. A target re-created over that memory in another shape
-    // starts with the fill (rt_image): the game clears, then draws in the new
-    // shape, and the clear went to the old image.
-    bool fill_last = false;
-    float fill_rgba[4] = {};
-    std::uint64_t fill_va = 0;
-    std::uint64_t pending_seen = 0;  // g_pending_gen when apply_pending_clear last scanned for it (render.cpp)
-    std::size_t fill_bytes = 0;
-    // A clear token's clear not made yet (render.cpp, BBHOST_GX_CLEAR_LAZY):
-    // the next pass that binds the image whole takes it as its load op;
+    // A clear token's clear not made yet (render.cpp, lazy clears): the next
+    // pass that binds the image whole takes it as its load op;
     // anything else that ends a pass (a copy, a dispatch, a readback, a draw
     // that samples it, the submission) makes it first.
     bool view_clear = false;
@@ -2296,7 +2269,7 @@ struct RtImage {
     std::uint32_t view_clear_first = 0, view_clear_count = 0;
     clear_parts::Parts view_clear_parts;  // the parts of a depth target's first layer it covers; none: its layers whole
     // The flip it was made at, and the flip and the time (steady clock, ms) a
-    // draw, a fill or a copy last wrote it: its age and order for the reuse
+    // draw, a clear or a copy last wrote it: its age and order for the reuse
     // retire (image_reuse_sweep_locked). last_write numbers the writes (one
     // counter for every target): what the clear costs compare to tell whether
     // a draw came between two clears.
@@ -2334,7 +2307,7 @@ enum ViewClearWhy : int {
     kVcwSampled,     // a draw's vertex or pixel stage samples it
     kVcwTess,        // a tessellated draw (its other stages sample too)
     kVcwOlder,       // a newer clear of the image does not cover the owed one
-    kVcwClear,       // another clear of the image (the fill path's, DB_RENDER_CONTROL)
+    kVcwClear,       // another clear of the image (DB_RENDER_CONTROL's)
     kVcwCopy,        // a copy reads or writes it
     kVcwTexture,     // a texture view of it is made (render_target_view, rt_copied_view)
     kVcwReadback,    // read back to memory
@@ -2346,7 +2319,7 @@ enum ViewClearWhy : int {
     kVcwCount
 };
 void view_clear_apply_locked(RtImage& r, int why = kVcwOther);
-// A copy wrote the target (render.cpp's rt_written, as a draw or a fill does): its age and order for the reuse retire, and
+// A copy wrote the target (render.cpp's rt_written, as a draw or a clear does): its age and order for the reuse retire, and
 // RtImage::last_write, which the copied level chain (rt_mip_chain_view) goes by.
 void render_rt_written_locked(RtImage& r);
 // One of our own passes (the upscaler's, the reflections', frame generation's, a plugin's look) is about to read a target's
@@ -2363,7 +2336,7 @@ void view_clears_flush_locked(int why = kVcwOther);
 // compute textures stayed after the game had moved on, and device memory
 // climbed with every new place (1080p: +1.5 GiB of image heap over ten
 // places, 4K: a 12 GB card full by the fifth). Once a second
-// (image_reuse_sweep_locked, from the submit) an image no draw, fill or copy
+// (image_reuse_sweep_locked, from the submit) an image no draw, clear or copy
 // has written for BBHOST_IMG_REUSE_IDLE seconds (10), on memory no live GX
 // resource holds whole, goes once a GX resource, target or snapshot made after
 // its last write holds part of its memory. BBHOST_IMG_RETIRE_REUSED=0 keeps
@@ -2679,9 +2652,8 @@ extern std::atomic<std::uint64_t> g_layout_fixed[4];
 // delta colour compression (render.cpp).
 std::uint32_t rt_view_formats(VkFormat format, VkFormat* out);
 const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes);  // a drawn target over the range (no copy's snapshot), or null
-// Whether a clear or a fill is still owed over the range: a fill that met no image yet, left for the target or the
-// texture made there next (g_pending_clears), or a target's clear left for its next use (RtImage::view_clear). What
-// the range holds is then not its memory's.
+// Whether a target over the range is still owed a clear (RtImage::view_clear). What the range holds is then not its
+// memory's.
 bool render_owed_clear_over_locked(std::uint64_t va, std::size_t bytes);
 
 // Clears kept with a resource that has no image yet (host/kept_clears.h, render.cpp): what is about to use the resource
@@ -2689,21 +2661,35 @@ bool render_owed_clear_over_locked(std::uint64_t va, std::size_t bytes);
 enum KeptUse : int {
     kKeptDraw,     // a draw binds it as an attachment: the last clear stays owed to its new image, for the pass's load op
     kKeptTexture,  // a view of it is sampled
-    kKeptCopy,     // a copy reads it, or writes a region of it
+    kKeptCopy,     // a copy reads it, or writes a part of it
     kKeptMany,     // no use: it has more clears than are kept
     kKeptUses
 };
 // The clears kept at `base` for the resource of generation `gen` (0: the one the registry has there now) run on the image
 // their own views make. False when there were none.
 bool kept_clears_make_locked(std::uint64_t base, std::uint32_t gen, int use);
-// A copy of [src, src + bytes) to `dst` comes, by address: the source's kept clears run, the destination's go under it.
+// A copy of [src, src + bytes) to `dst` comes, by address: the source's kept clears run, the destination's go under it -
+// or run too, before it, where it covers a part of their image.
 void kept_clears_before_copy_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, std::uint32_t dst_gen, std::uint32_t src_gen);
-// What writes a resource with kept clears past its target's image - a shader's store or an upload's rows, into the
-// texture's own image (textures.cpp), which a target made there would hide; a fill by address; a copy into part of its
-// memory: its clears go the fill path's way first, by address, as every clear with no image did. The game does none of it.
-enum KeptByAddress : int { kKeptStore, kKeptUpload, kKeptFill, kKeptCopyPart, kKeptByAddresses };
-void kept_clears_written_locked(std::uint64_t base, int why);  // the whole resource's at `base`
-void kept_clears_by_address_locked(std::uint64_t va, std::uint64_t bytes, int why, std::uint32_t gen = 0);  // `gen`'s in a range (0: as above)
+// The colour clears kept in [base, base + bytes) for the resource of generation `gen` (0: as above), taken out, each
+// place's oldest first: for the texture's own image (textures.cpp, own_image_clears_locked), which a shader's stores and
+// an upload's rows go to and a target made for the clears would hide. (Clears of a depth view go, counted: no shader
+// stores to such a texture.)
+struct KeptColour {
+    std::uint64_t place = 0;                // where the clear's view begins in memory
+    VkFormat format = VK_FORMAT_UNDEFINED;  // the view's
+    std::uint32_t first = 0, count = 1;     // its slices
+    float rgba[4] = {};
+};
+std::vector<KeptColour> kept_clears_for_own_image_locked(std::uint64_t base, std::uint64_t bytes, std::uint32_t gen);
+// For the clears' self-test: an image as a texture of this shape has it (RGBA8, its memory from `base` on), made for the
+// resource of generation `gen`, given the clears kept there and read back - each of its levels' slices in turn. Empty:
+// no image.
+struct OwnImageShape {
+    std::uint32_t side = 64, slices = 1, levels = 1, drop = 0;  // drop: the levels the image leaves out (Surface::drop)
+    bool volume = false;                                       // its slices are its depth
+};
+std::vector<std::uint32_t> textures_own_clears_selftest_locked(std::uint64_t base, std::uint32_t gen, const OwnImageShape& shape);
 
 // Ring of recent draws (render.cpp writes one per draw, under g.mu): printed
 // with a frame dump and a hang, and read by the glitch hunt (glitch.cpp).
@@ -3169,10 +3155,9 @@ bool tsharp_sample_as_2d(std::uint32_t type, std::uint32_t base_array, std::uint
 // from guest memory at their next use (the periodic content hash is too slow
 // for a texture the game rewrites every frame). Caller holds the GPU lock.
 // Returns how many cached surfaces the range overlaps.
-// `memory_written`: false for a fill, which reaches images (a target, HTILE,
-// the textures it clears) and never the guest memory, and for a copy made
-// image to image: the surfaces under it are not marked, so nothing hashes
-// their memory for a change that is not there.
+// `memory_written`: false for a copy made image to image: the surfaces under
+// it are not marked, so nothing hashes their memory for a change that is not
+// there.
 // `source` names the writer for the census of what marks GX textures.
 // `by_gpu`: false for a write the command processor made itself (no GPU write
 // to land on the range: an upload reads it at once).
@@ -3187,8 +3172,8 @@ bool surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes);
 // The same, leaving out a surface known by its GX resource whose resource is no longer the live one at its memory - a
 // texture destroyed, its memory reused, its surface not retired yet. How many such it left out, in `stale`.
 bool live_surfaces_may_cover_locked(std::uint64_t va, std::size_t bytes, int* stale = nullptr);
-// Whether a surface over the range holds what its memory does not - a shader, a copy or a fill wrote its image (or it
-// was made with a fill's colour): where none does, the memory is the content, as a copy of it reads it.
+// Whether a surface over the range holds what its memory does not - a shader or a copy wrote its image, or a clear was
+// made on it: where none does, the memory is the content, as a copy of it reads it.
 bool surfaces_hold_gpu_content_locked(std::uint64_t va, std::size_t bytes);
 // GX's dynamic-buffer copy-backs as copy versions (gpu.cpp): the bytes
 // go into a staging copy at the token, the draws after it bind that copy, and
@@ -3352,11 +3337,6 @@ bool copy_versions_pending_locked();
 std::string copy_versions_report();  // "" when none were made or refused
 std::string home_copies_report();     // stage 4b.3a(i): "" with BBHOST_GXVK_HOMES off
 bool render_pass_open_locked();
-// Clears the sampled textures a fill covers whole, where no render target took
-// it (textures.cpp); how many.
-int textures_fill_surfaces_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]);
-extern std::atomic<std::uint64_t> g_fill_surfaces, g_fill_surfaces_skipped;
-extern std::atomic<std::uint64_t> g_fill_made_after;  // textures made after their resource's fill met no image, cleared to it
 // Forget the cached sampled views of a render target before its image dies.
 void invalidate_rt_views(std::uint64_t base);
 // Depth layouts (render.cpp; RtImage::managed_layout): `r` taken to `want`
@@ -3611,20 +3591,6 @@ bool render_blit_display_locked(VkCommandBuffer cmd, std::uint64_t display_va, V
 bool fsr_upscale_locked(VkCommandBuffer cmd, VkImage src, VkFormat src_format, std::uint32_t src_w, std::uint32_t src_h,
                         std::uint32_t src_x, std::uint32_t src_y, std::uint32_t sw, std::uint32_t sh, VkImage dst, VkRect2D area,
                         VkImageView dst_view = VK_NULL_HANDLE, unsigned use = 0);
-// A fill of a depth target's HTILE buffer: the clear happens at the next draw,
-// to the depth the fill word encodes and the stencil clear value the register
-// file held at the fill (`depth_clear` is DB_DEPTH_CLEAR then, for the check).
-bool render_htile_fill_locked(std::uint64_t va, std::size_t bytes, std::uint32_t word, std::uint32_t depth_clear, std::uint32_t stencil_clear);
-// Detected fill shader: image-clear if the target exists, otherwise remember
-// the value and skip the translated compute (per-lane page-table stores of an
-// 8 MiB UI clear were ~3 ms each, and they ran before the image existed).
-bool render_handle_fill_locked(std::uint64_t va, std::size_t bytes, const float rgba[4], std::uint32_t depth_clear,
-                               std::uint32_t stencil_clear);
-std::string render_fill_stats();  // " fill-pending=N fill-applied=M"
-// The colour a texture made at `va`, `bytes` long, of the live GX texture of
-// generation `gen` and write sequence `write_seq`, takes from the fill made
-// for that resource that met no image (host/fill_pending.h); false for none.
-bool render_pending_fill_for_locked(std::uint64_t va, std::size_t bytes, std::uint64_t gen, std::uint64_t write_seq, float rgba[4]);
 // Command-processor pipeline builds so far: [0] translate us, [1] modules us, [2] vkCreateGraphicsPipelines us,
 // [3] stage translations, [4] stages the cache served (with BBHOST_STAGE_CACHE=0: translations whose key was seen before).
 void render_pipeline_time_us(std::uint64_t out[5]);

@@ -16,6 +16,7 @@
 #include "engine/plugin_dialog.h"
 #include "engine/render_scale.h"
 #include "engine/texture_origin.h"
+#include "host/clear_colour.h"
 #include "host/clip_control.h"
 #include "host/walk_census.h"
 #include "host/draw_hooks.h"
@@ -37,7 +38,6 @@
 #include "host/vertex_cutaway.h"
 #include "host/vertex_snap.h"
 #include "host/gs_emit_gate.h"
-#include "host/fill_pending.h"
 #include "host/frame_offsets.h"
 #include "host/framegen.h"
 #include "host/heap_compact.h"
@@ -203,7 +203,6 @@ int copy_elide_env() {
 int copy_elide_mode();  // below (g_copy_elide)
 bool dump_rt_locked(RtImage& r, const char* path);
 bool rt_float_max_locked(RtImage& r, float* out3);
-void apply_pending_clear(RtImage& r);
 std::atomic<bool> g_dump_request{false};
 // The folder the pending F12 capture writes into (host_gpu_request_dump).
 std::mutex g_capture_mu;
@@ -839,20 +838,9 @@ std::atomic<std::uint64_t> g_copy_refused[kCopyRefusedCount] = {};
 std::atomic<std::uint64_t> g_rt_copies_overlap{0};
 
 // Targets re-created in another format of the same size and texel size, their
-// pixels carried over (rt_image), and re-created with their pixels lost; of
-// those, the ones whose old image had last taken a fill that covers the new
-// one, which starts with it.
-std::atomic<std::uint64_t> g_rt_carried{0}, g_rt_lost{0}, g_rt_refilled{0}, g_rt_zeroed{0};
-
-// A fill landed on a colour target's image (RtImage::fill_last): until a pass
-// or a copy writes it, a target re-created over that memory starts with it.
-void note_fill_last(RtImage& r, std::uint64_t va, std::size_t bytes, const float rgba[4]) {
-    if (r.depth || !std::isfinite(rgba[0])) return;
-    r.fill_last = true;
-    std::memcpy(r.fill_rgba, rgba, sizeof(r.fill_rgba));
-    r.fill_va = va;
-    r.fill_bytes = bytes;
-}
+// pixels carried over (rt_image), and re-created with their pixels lost; new
+// targets nothing initialised, cleared to zero.
+std::atomic<std::uint64_t> g_rt_carried{0}, g_rt_lost{0}, g_rt_zeroed{0};
 // The LS's user data built from its GX records, against the draws
 // that had to keep what the command stream held.
 std::atomic<std::uint64_t> g_tess_ls_user_gx{0}, g_tess_ls_user_fallback{0};
@@ -932,9 +920,6 @@ std::atomic<std::uint64_t> g_prefetch_key_words{0}, g_prefetch_resolved{0};
 // them), in all and for draws from host-draw tokens, the latter by user-data slot.
 std::atomic<std::uint64_t> g_gx_tables_placed{0}, g_token_tables_placed{0};
 std::atomic<std::uint64_t> g_token_tables_by_slot[16] = {};
-// HTILE clears a draw from a token ran (to the values captured at the fill),
-// and those whose depth or stencil clear value was not 0.
-std::atomic<std::uint64_t> g_token_htile_clears{0}, g_token_htile_clear_values{0};
 // BBHOST_VS_DISPATCHER=1 (diagnostics): vertex shaders taking vertex input keep
 // the dispatcher loop they had with the fetch shader inlined, to tell their
 // code shape apart from the vertex fetch when timing.
@@ -1889,15 +1874,15 @@ bool gxvk_plan_buffer_is(VkBuffer b) { return (reinterpret_cast<std::uint64_t>(b
 std::atomic<std::uint64_t> g_sf_cb_snapshots{0};
 thread_local char t_draw_origin[160] = "";             // and where it came from
 void clear_image_locked(RtImage& r, const float rgba[4], std::uint32_t first_layer, std::uint32_t layer_count, bool barrier = true);  // below, outside the unnamed namespace
-// Lazy clears (BBHOST_GX_CLEAR_LAZY, with clear tokens): the images whose
-// clear token's clear is not made yet. The next pass that binds such an image
-// whole takes the clear as its load op (begin_pass); what reads or writes the
-// image first otherwise - a draw that binds it without covering it or samples
-// it, a copy, a texture view, a readback, another clear - makes it before going
-// on, as a transfer clear (view_clear_apply_locked); a dispatch, the
-// submission and a dump make every owed clear (view_clears_flush_locked). A
-// depth clear of a part of an image is owed too, until the parts are all of it
-// (clear_part_owed_locked, host/clear_parts.h) or are made a pass each.
+// Lazy clears: the images whose clear token's clear is not made yet. The next
+// pass that binds such an image whole takes the clear as its load op
+// (begin_pass); what reads or writes the image first otherwise - a draw that
+// binds it without covering it or samples it, a copy, a texture view, a
+// readback, another clear - makes it before going on, as a transfer clear
+// (view_clear_apply_locked); a dispatch, the submission and a dump make every
+// owed clear (view_clears_flush_locked). A depth clear of a part of an image is
+// owed too, until the parts are all of it (clear_part_owed_locked,
+// host/clear_parts.h) or are made a pass each.
 std::vector<std::uint64_t> g_view_clear_list;  // bases with a pending view clear (some may be stale), under g.mu
 std::uint64_t g_view_clear_list_gen = 1;       // bumped when entries leave g_view_clear_list (appends keep it), under g.mu
 bool g_in_view_flush = false;
@@ -2160,13 +2145,11 @@ void image_barrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, 
                          1, &b);
 }
 
-// For fills (find_rt_for_fill, render_htile_fill_locked): the largest target
-// or snapshot made, in bytes, so a fill looks only at targets that start
-// within that distance below it; and every address a depth target's HTILE
-// was ever given, so a fill of other memory skips the walk for one. Both only
-// grow: a stale entry costs a walk, never a missed target.
+// The largest target or snapshot made, in bytes: what asks for the targets
+// over a range (rt_overlapping_locked) looks only at those that start within
+// that distance below it. It only grows, which costs steps of that walk, never
+// a missed target.
 std::uint64_t g_max_rt_bytes = 0;
-std::unordered_set<std::uint64_t> g_htile_bases;
 
 void destroy_rt_image(RtImage& r) {
     cache_rw::Write cw(cache_rw::kTargets);  // (no draw of the pool's reads it meanwhile; a caller that takes it off its map holds one already)
@@ -2242,75 +2225,8 @@ rt_extent::Table g_rt_extents_by_base{false};         // under g.mu: =2's compar
 // answered another size.
 std::uint64_t g_rt_padded_over[2] = {0, 0}, g_rt_learn_differ = 0;
 
-// Fill shaders run before the first draw that creates the image (and again
-// after a size/format recreate). The translated compute writes guest memory
-// the image never reads, so remember the value and apply it when the image
-// appears - a target's (apply_pending_clear) or a texture's made there
-// afterwards (render_pending_fill_for_locked, host/fill_pending.h).
-struct PendingFill {
-    float rgba[4];
-    std::size_t bytes;
-    std::uint64_t gen = 0;        // the generation of the GX texture whose memory began at the fill when it came (0: none)
-    std::uint64_t write_seq = 0;  // and that resource's write sequence then
-};
-std::map<std::uint64_t, PendingFill> g_pending_clears;  // ordered: rt_image scans only overlapping fills
-// Bumped at every insert and erase of g_pending_clears: a target that scanned
-// them at this value has nothing more to take (RtImage::pending_seen).
-std::uint64_t g_pending_gen = 1;
-std::size_t g_pending_clear_max = 0;                     // largest pending fill, bounds that scan
-std::uint64_t g_pending_scans = 0, g_pending_scan_steps = 0;  // apply_pending_clear's scans and the fills they visited (under g.mu)
-// The word GX's depth-stencil clear pass (0x2ab5f50) fills HTILE with: ZMASK
-// 0 (the tile is cleared) and the tile's z range, zmin at bits 4-17 and zmax
-// at 18-31, both floor(depth * 16383) - so the clear depth is in the fill
-// itself, to 14 bits, which is exact for the 0 and 1 the game clears to.
-// DB_DEPTH_CLEAR, which the hardware expands a cleared tile to, is written by
-// the output-merger commit of a later draw (0x2ad2790, bit 2 of its flags) and
-// so lags the fill.
-float htile_word_depth(std::uint32_t word) { return static_cast<float>(word >> 18) / 16383.0f; }
-std::atomic<std::uint64_t> g_htile_fill_register_lag{0};
-// HTILE fills that met no depth target yet, with the clear values captured at
-// the fill (DB_DEPTH_CLEAR, DB_STENCIL_CLEAR).
-struct PendingHtile {
-    std::uint32_t word, stencil_clear;  // the HTILE word (htile_word_depth) and DB_STENCIL_CLEAR at the fill
-};
-std::unordered_map<std::uint64_t, PendingHtile> g_pending_htile;
-std::uint64_t g_pending_htile_gen = 1;  // bumped at every insert and erase of g_pending_htile (under g.mu)
-// The fill's clear values become the target's pending clear; true when one was waiting.
-bool take_pending_htile(std::uint64_t key, RtImage& r) {
-    // The keys that missed since the map last changed: every bound target of
-    // every draw asks again for the same few (its HTILE, its base, the draw's
-    // HTILE) while a fill that met no target stays waiting - a hash lookup
-    // each, 0.7% of the command processor at Mensis.
-    static std::uint64_t miss_key[4] = {}, miss_gen = 0;
-    static unsigned miss_next = 0;
-    if (miss_gen != g_pending_htile_gen) {
-        miss_gen = g_pending_htile_gen;
-        for (std::uint64_t& k : miss_key) k = ~0ull;
-    } else {
-        for (const std::uint64_t k : miss_key) {
-            if (k == key) return false;
-        }
-    }
-    const auto it = g_pending_htile.find(key);
-    if (it == g_pending_htile.end()) {
-        miss_key[miss_next++ & 3] = key;
-        return false;
-    }
-    r.htile_clear_pending = true;
-    if (copy_census::on()) copy_census::touch(r.base, copy_census::kTouchClear, "HTILE fill");
-    const float depth = htile_word_depth(it->second.word);
-    std::memcpy(&r.htile_clear_depth, &depth, 4);
-    r.htile_clear_stencil = it->second.stencil_clear;
-    g_pending_htile.erase(it);
-    ++g_pending_htile_gen;
-    return true;
-}
-std::atomic<std::uint64_t> g_fill_pending{0}, g_fill_applied{0};
-
 // Clear tokens whose view has no image yet, kept with the resource they clear
 // (host/kept_clears.h) until something uses it (kept_clears_make_locked).
-// BBHOST_KEPT_CLEARS=0: such a clear goes by address, as a fill does
-// (clear_by_address_locked), as before.
 kept_clears::Table<GpuClearView> g_kept;  // under g.mu
 struct KeptCounts {
     std::uint64_t kept = 0, resources = 0;          // clears kept; the first ones a resource had at a place
@@ -2318,8 +2234,8 @@ struct KeptCounts {
     std::uint64_t ran[kKeptUses] = {};              // at the resource's first use, by what it was
     std::uint64_t images[kKeptUses] = {};           // and the images that made
     std::uint64_t copied_over = 0, gone = 0;        // by a copy over the whole image; with their resource
-    std::uint64_t by_address[kKeptByAddresses] = {};
-    std::uint64_t no_image = 0;                     // no image could be made for them
+    std::uint64_t own_image = 0;                    // handed to the texture's own image (kept_clears_for_own_image_locked)
+    std::uint64_t no_image = 0;                     // no image could be made for them, or of a depth view and stored over
 } g_kept_n;  // under g.mu
 
 // Bumped whenever what rt_image() would answer for the same registers can
@@ -2364,7 +2280,7 @@ std::uint64_t steady_ms() {
 }
 std::uint64_t g_rt_writes = 0;  // under g.mu: RtImage::last_write
 std::uint64_t g_rt_writes_before_draw = 0;  // under g.mu: g_rt_writes as the last in-order draw began its target lookups
-// A draw, a fill or a copy wrote the target (the reuse retire's age and order).
+// A draw, a clear or a copy wrote the target (the reuse retire's age and order).
 // The time is read again once a flip and every 64 writes: every target of
 // every draw comes here, and the clock was 2.3% of the command processor in
 // Kyo's hall at 360p, for a retire that counts idle time in seconds.
@@ -2599,25 +2515,6 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
             }
         }
     }
-    // An image this one replaces whose last write was a fill (RtImage::
-    // fill_last): the new image starts with that fill if it covers it. The
-    // blood layers' small targets move between sizes as well as between sRGB
-    // and UNORM; the game clears one and draws it in its new shape, and the
-    // clear went to the old image - a huntsman came out metallic again
-    // (2026-09-29, flip 2497) after the same-shape case was fixed.
-    // BBHOST_RT_REFILL=0: as before, the new image starts as the image heap left it.
-    static const bool refill_on = [] {
-        const char* e = std::getenv("BBHOST_RT_REFILL");
-        return !(e && e[0] == '0');
-    }();
-    RtImage refill;  // only its fill_* fields
-    auto take_fill = [&](const RtImage& old) {
-        if (!refill_on || depth || old.depth || !old.fill_last) return;
-        refill.fill_last = true;
-        std::memcpy(refill.fill_rgba, old.fill_rgba, sizeof(refill.fill_rgba));
-        refill.fill_va = old.fill_va;
-        refill.fill_bytes = old.fill_bytes;
-    };
     RtImage grown_from;  // a layered target that needs more layers; its layers are copied into the new image
     bool grow = false;
     bool carry = false;  // the same memory in another format of its texel size: grown_from's pixels carried over
@@ -2650,7 +2547,6 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
                 }
             }
             if (!r.slice_bytes) r.slice_bytes = slice_bytes;
-            apply_pending_clear(r);
             rt_written(r);
             rt_take_generation(r, gen);
             return &r;
@@ -2697,7 +2593,6 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
                          static_cast<unsigned long long>(base), r.format, r.width, r.height, r.layers, format, width, height, layers);
             }
             g_rt_lost.fetch_add(1, std::memory_order_relaxed);
-            take_fill(r);
         }
         cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
         if (!grow && !carry) destroy_rt_image(r);
@@ -2817,35 +2712,15 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
     }
     bump_view_epoch();
     if (grow) {
-        created.htile = grown_from.htile;
-        created.htile_clear_pending = grown_from.htile_clear_pending;
-        created.htile_clear_depth = grown_from.htile_clear_depth;
-        created.htile_clear_stencil = grown_from.htile_clear_stencil;
         if (grown_from.initialised) copy_layers_locked(grown_from, created);
-        if (grown_from.fill_last) note_fill_last(created, grown_from.fill_va, grown_from.fill_bytes, grown_from.fill_rgba);
         destroy_rt_image(grown_from);
     } else if (carry) {
         copy_layers_locked(grown_from, created);
-        if (grown_from.fill_last) note_fill_last(created, grown_from.fill_va, grown_from.fill_bytes, grown_from.fill_rgba);
         destroy_rt_image(grown_from);
     } else if (!depth && textures_carry_into_target_locked(base, width, height, format_bytes_per_pixel(format), created.image)) {
         // A shader stored a texture of its size here first (a compute clear
         // before the first draw): the target starts with it.
         created.initialised = true;
-    } else if (refill.fill_last && refill.fill_va <= base && refill.fill_va + refill.fill_bytes >= base + rt_size_bytes(created)) {
-        // The old image took the game's clear of this memory and nothing
-        // drew since: the clear was meant for this one.
-        clear_image_locked(created, refill.fill_rgba, 0, ~0u);
-        note_fill_last(created, refill.fill_va, refill.fill_bytes, refill.fill_rgba);
-        g_rt_refilled.fetch_add(1, std::memory_order_relaxed);
-        tex_event(base, rt_size_bytes(created), "render target 0x%llx %ux%u format %d starts with the fill its old image took (%g %g %g %g)",
-                  static_cast<unsigned long long>(base), width, height, static_cast<int>(format), refill.fill_rgba[0], refill.fill_rgba[1],
-                  refill.fill_rgba[2], refill.fill_rgba[3]);
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 16) {
-            host_log("render: target 0x%llx %ux%u format %d re-created after a fill its old image took; it starts with that fill",
-                     static_cast<unsigned long long>(base), width, height, static_cast<int>(format));
-        }
     } else if (!depth) {
         // Nothing gave the new colour target its pixels: it starts cleared to
         // zero rather than as whatever the image heap held. In the Hunter's
@@ -2874,15 +2749,14 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
             g_rt_zeroed.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    apply_pending_clear(created);
     return &created;
 }
 
 // rt_image() with the unpadded extents, as a draw asks for a target: the
 // previous answer for this slot (colour 0-7, depth 8) while the registers
 // and g_rt_gen are the same. Two hash lookups and an rt_image() per target
-// per draw were ~7% of the command processor. A hit still applies what
-// rt_image() applies on every use: the pending clears.
+// per draw were ~7% of the command processor. A hit still does what rt_image()
+// does on every use (target_hit).
 // A GX target's real extent from its view's texture
 // (GpuDrawInputs::color_extent) instead of guessing it from the scissor
 // (learned_extent_locked). BBHOST_GX_VIEW_EXTENTS=0 guesses as before; =2
@@ -2896,13 +2770,13 @@ std::uint64_t g_extent_from_gx = 0;  // under g.mu: extents for view-less draws 
 std::uint64_t g_extent_disagree_yebis = 0;  // under g.mu: =2's disagreements where the texture was YEBIS's
 bool g_target_memo_hit = false;  // whether target_image's last answer came from its slot's memo (stage 2's census)
 
-// What a target's lookup applies whenever it answers from its memo: the
-// pending clears and the write stamp. Also for a draw that takes the answers
-// of the draw before it in its run (BBHOST_RUN_BATCH, draw_impl).
+// What a target's lookup does whenever it answers from its memo: the write
+// stamp, and what a binding tells the copies left unmade. Also for a draw that
+// takes the answers of the draw before it in its run (BBHOST_RUN_BATCH,
+// draw_impl).
 void target_hit(RtImage& rt, std::uint32_t res_gen) {
     if (t_elide_lookup && copy_elide_live() && g_elide_mutant != 1) copy_elide_bound_locked(rt.base);  // bound as an attachment (rt_image)
     if (res_gen) ++g_draw_gen_same;
-    apply_pending_clear(rt);
     rt_written(rt);
     g_target_memo_hit = true;
 }
@@ -14597,12 +14471,8 @@ bool clear_by_pass(const RtImage& r) {
     return g.clear_pass && !r.depth && r.layers == 1 &&
            static_cast<std::uint64_t>(r.width) * r.height * format_bytes_per_pixel(r.format) >= least;
 }
-// An owed clear's colour in the order of the image's channels.
-VkClearColorValue owed_colour(const RtImage& r) {
-    VkClearColorValue v = r.view_clear_value.color;
-    if (r.format == VK_FORMAT_B8G8R8A8_UNORM || r.format == VK_FORMAT_B8G8R8A8_SRGB) std::swap(v.float32[0], v.float32[2]);  // as clear_image_locked does
-    return v;
-}
+// An owed clear's colour, for a clear of its image.
+VkClearColorValue owed_colour(const RtImage& r) { return clear_colour::of(r.view_clear_value.color.float32, rt_guest_format(r)); }
 // The clears of c[0, n), targets of one size, none bound by an open pass; and with them those that others of that size are
 // owed, up to eight in all: they come before anything that uses their images, and cost no wait of their own here.
 void clear_colours_locked(ColourClear (&c)[8], std::uint32_t n) {
@@ -14683,7 +14553,6 @@ void begin_pass(const DrawState& s, std::uint64_t key) {
             continue;
         }
         ensure_initialised(*s.color[t]);
-        s.color[t]->fill_last = false;  // drawn into: a fill is no longer its last write
         VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         a.imageView = attachment_view(*s.color[t], s.color_layer[t], s.pass_layers);
         if (!a.imageView) a.imageView = attachment_view(*s.color[t], s.color_layer[t]);
@@ -16300,9 +16169,7 @@ std::size_t rt_bytes_per_pixel(const RtImage& r) { return format_bytes_per_pixel
 // (RGBA16F images of 8-bit targets, RtImage::guest).
 std::size_t rt_guest_bytes_per_pixel(const RtImage& r) { return format_bytes_per_pixel(rt_guest_format(r)); }
 
-// Recognised fill shader: the whole image is this constant. The V# byte count
-// is the tiled allocation, often a few rows larger (or a 1024² slice) than
-// width*height*bpp of the unpadded image, so there is no size check here.
+// Slices of a colour target to one colour, as the game's clear of it writes it (host/clear_colour.h).
 void clear_image_locked(RtImage& r, const float rgba[4], std::uint32_t first_layer = 0, std::uint32_t layer_count = ~0u, bool barrier) {
     if (r.view_clear && !g_in_view_flush) view_clear_apply_locked(r, kVcwClear);  // an owed clear is older than this one
     if (r.base == g_order_target && hle_video_flip_count() >= 2000 && g_order_logs.load() < 120) {
@@ -16313,39 +16180,20 @@ void clear_image_locked(RtImage& r, const float rgba[4], std::uint32_t first_lay
     begin_recording_locked();
     render_end_pass_locked();
     first_layer = std::min(first_layer, r.layers - 1);
-    VkImageSubresourceRange range{aspect_of(r), 0, 1, first_layer, std::min(layer_count, r.layers - first_layer)};
-    if (r.managed_layout) {
-        // Depth layouts: cleared in the transfer layout; every layer cleared keeps nothing.
-        rt_set_layout_locked(r, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, range.baseArrayLayer == 0 && range.layerCount == r.layers);
-    } else if (!r.initialised) {
-        image_barrier(g_cmd(), r.image, aspect_of(r), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+    if (!r.initialised) {
+        image_barrier(g_cmd(), r.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
                       VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, r.layers);
         r.initialised = true;
         r.layout = VK_IMAGE_LAYOUT_GENERAL;
     }
-    if (r.depth) {
-        VkClearDepthStencilValue v{};
-        v.depth = rgba[0];
-        v.stencil = 0;
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 12) {
-            host_log("render: fill clear of depth target 0x%llx to %g", static_cast<unsigned long long>(r.base), v.depth);
-        }
-        rec().clear_depth_stencil_image(r.image, r.managed_layout ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL, v, 1, &range);
+    const VkClearColorValue v = clear_colour::of(rgba, rt_guest_format(r));
+    if (clear_by_pass(r)) {  // (one layer: all of it)
+        ColourClear c[8] = {{&r, v}};
+        clear_colours_locked(c, 1);
+        barrier = false;  // its own is in it
     } else {
-        VkClearColorValue v{};
-        const bool bgra = r.format == VK_FORMAT_B8G8R8A8_UNORM || r.format == VK_FORMAT_B8G8R8A8_SRGB;
-        v.float32[0] = bgra ? rgba[2] : rgba[0];
-        v.float32[1] = rgba[1];
-        v.float32[2] = bgra ? rgba[0] : rgba[2];
-        v.float32[3] = rgba[3];
-        if (clear_by_pass(r)) {  // (one layer: all of it)
-            ColourClear c[8] = {{&r, v}};
-            clear_colours_locked(c, 1);
-            barrier = false;  // its own is in it
-        } else {
-            rec().clear_color_image(r.image, VK_IMAGE_LAYOUT_GENERAL, v, 1, &range);
-        }
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, first_layer, std::min(layer_count, r.layers - first_layer)};
+        rec().clear_color_image(r.image, VK_IMAGE_LAYOUT_GENERAL, v, 1, &range);
     }
     if (barrier) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -16360,39 +16208,6 @@ std::size_t rt_size_bytes(const RtImage& r) {
     if (r.layers > 1 && r.slice_bytes) return static_cast<std::size_t>(r.slice_bytes) * r.layers;
     const std::size_t bpp = r.depth ? (r.format == VK_FORMAT_D16_UNORM ? 2 : 4) : rt_guest_bytes_per_pixel(r);
     return static_cast<std::size_t>(r.width) * r.height * bpp;
-}
-
-// The layers a fill of guest memory [va, va + bytes) covers: a layered target's
-// slices follow each other from its base (a cube face per fill).
-void fill_layers(const RtImage& r, std::uint64_t va, std::size_t bytes, std::uint32_t& first, std::uint32_t& count) {
-    first = 0;
-    count = r.layers;
-    if (r.layers <= 1 || !r.slice_bytes || va < r.base) return;
-    const std::uint64_t slice = (va - r.base) / r.slice_bytes;
-    if (slice >= r.layers) {  // a slice the target does not have yet: the fill waits for it
-        count = 0;
-        return;
-    }
-    first = static_cast<std::uint32_t>(slice);
-    const std::uint64_t n = std::max<std::uint64_t>(bytes / r.slice_bytes, 1);
-    count = static_cast<std::uint32_t>(std::min<std::uint64_t>(n, r.layers - first));
-}
-
-// A fill that starts inside a single-layer target, past its base, is not a
-// clear of that target: a tiled target's memory cannot be cleared by a linear
-// fill that starts mid-image, so the game is clearing memory it is about to
-// reuse for something new. The blood layers do exactly this: a new 256x256
-// sRGB target is placed 0x28000 bytes into the old one, cleared, then drawn.
-// Treating it as the old target's clear wiped the old image and left the new
-// one as the image heap left it - a rat's blood layer came out as rainbow
-// noise (2026-10-01, F12 flip 16124). BBHOST_FILL_INSIDE=0: as before.
-const bool g_fill_inside = [] {
-    const char* e = std::getenv("BBHOST_FILL_INSIDE");
-    return !(e && e[0] == '0');
-}();
-std::atomic<std::uint64_t> g_fills_inside{0};
-bool fill_starts_inside(const RtImage& r, std::uint64_t va) {
-    return g_fill_inside && r.layers <= 1 && va > r.base;
 }
 
 bool ranges_overlap(std::uint64_t a, std::size_t na, std::uint64_t b, std::size_t nb) {
@@ -16420,10 +16235,6 @@ const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes) {
 
 bool render_owed_clear_over_locked(std::uint64_t va, std::size_t bytes) {
     if (!bytes) return false;
-    for (auto it = g_pending_clears.lower_bound(va > g_pending_clear_max ? va - g_pending_clear_max : 0);
-         it != g_pending_clears.end() && it->first < va + bytes; ++it) {
-        if (it->first + it->second.bytes > va) return true;
-    }
     auto it = g_rts.lower_bound(va + bytes);
     while (it != g_rts.begin()) {
         --it;
@@ -16432,290 +16243,6 @@ bool render_owed_clear_over_locked(std::uint64_t va, std::size_t bytes) {
         if (r.view_clear && ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) return true;
     }
     return false;
-}
-
-RtImage* find_rt_for_fill_walk(std::uint64_t va, std::size_t bytes) {
-    if (RtImage* r = find_render_target(va)) return r;
-    if (va && va < (1ull << 40) && (va << 8) > va) {
-        if (RtImage* r = find_render_target(va << 8)) return r;
-    }
-    if ((va & 0xff) == 0 && va > 0xff) {
-        if (RtImage* r = find_render_target(va >> 8)) return r;
-    }
-    // The lowest-based target overlapping the fill, else the lowest snapshot
-    // (no exact base is left: the lookups above had those). Only targets
-    // starting below the fill's end and within the largest target's size of
-    // its start can overlap it; walking all of them was ~1.5% of the command
-    // processor.
-    RtImage *target = nullptr, *snapshot = nullptr;
-    auto it = g_rts.lower_bound(va + bytes);
-    while (it != g_rts.begin()) {
-        --it;
-        RtImage& r = it->second;
-        if (r.base + g_max_rt_bytes <= va) break;
-        if (ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) (r.snapshot ? snapshot : target) = &r;  // walking down: the last one is the lowest
-    }
-    return target ? target : snapshot;
-}
-
-// The game fills the same memory every frame, so the answer for (va, bytes)
-// is kept while no target or snapshot comes or goes (g_rt_gen: every insert
-// and erase bumps it). The walk down the targets was ~1% of a
-// Steam Deck's command processor. BBHOST_FILL_MEMO=0: walked every time.
-RtImage* find_rt_for_fill(std::uint64_t va, std::size_t bytes) {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_FILL_MEMO");
-        return !(e && e[0] == '0');
-    }();
-    if (!on) return find_rt_for_fill_walk(va, bytes);
-    struct Memo {
-        std::uint64_t va = 0, bytes = 0, gen = 0;
-        RtImage* r = nullptr;
-    };
-    static Memo memo[256];
-    Memo& m = memo[(va >> 8 ^ va >> 16 ^ bytes) & 255];
-    if (m.gen == g_rt_gen && m.va == va && m.bytes == bytes) return m.r;
-    RtImage* r = find_rt_for_fill_walk(va, bytes);
-    m = Memo{va, bytes, g_rt_gen, r};
-    return r;
-}
-
-// BBHOST_GX_CLEAR_VIEWS=1: what the fill path did with a clear being checked
-// against its clear token (defined with host_gpu_clear_view).
-void ccheck_note(const RtImage* r, bool cleared, std::uint32_t first, std::uint32_t count, const float* rgba, float depth, std::uint32_t stencil);
-
-bool render_htile_fill_locked(std::uint64_t va, std::size_t bytes, std::uint32_t word, std::uint32_t depth_clear, std::uint32_t stencil_clear) {
-    bool any = false;
-    if (!g_htile_bases.count(va)) return false;  // no depth target's HTILE was ever here
-    for (auto& kv : g_rts) {
-        RtImage& r = kv.second;
-        if (!r.depth || !r.htile || r.htile != va) continue;
-        // HTILE: 4 bytes per 8x8 tile.
-        if (bytes < static_cast<std::size_t>((r.width / 8) * (r.height / 8)) * 4) continue;
-        r.htile_clear_pending = true;
-        if (copy_census::on()) copy_census::touch(r.base, copy_census::kTouchClear, "HTILE fill");
-        const float depth = htile_word_depth(word);
-        std::memcpy(&r.htile_clear_depth, &depth, 4);
-        r.htile_clear_stencil = stencil_clear;
-        ccheck_note(&r, false, 0, r.layers, nullptr, depth, stencil_clear);
-        if (r.htile_clear_depth != depth_clear) {
-            if (g_htile_fill_register_lag.fetch_add(1, std::memory_order_relaxed) < 8) {
-                host_log("render: HTILE fill 0x%llx at flip %llu clears to %g (word %08x) while DB_DEPTH_CLEAR still holds %08x",
-                         static_cast<unsigned long long>(va), static_cast<unsigned long long>(hle_video_flip_count()), depth, word, depth_clear);
-            }
-        }
-        any = true;
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 16) {
-            host_log("render: HTILE fill 0x%llx (%zu bytes) at flip %llu: depth target 0x%llx will clear at its next draw to %g / %02x",
-                     static_cast<unsigned long long>(va), bytes, static_cast<unsigned long long>(hle_video_flip_count()),
-                     static_cast<unsigned long long>(r.base), depth, stencil_clear & 0xff);
-        }
-    }
-    return any;
-}
-
-void apply_pending_clear(RtImage& r) {
-    if (!g_pending_htile.empty()) {
-        if (r.htile) take_pending_htile(r.htile, r);
-        if (r.depth) take_pending_htile(r.base, r);
-    }
-    // Runs on every rt_image() hit, i.e. for each bound target of every draw,
-    // and fills that never meet a target stay pending: scan only the fills
-    // that can overlap this target (or start at its base).
-    if (g_pending_clears.empty()) return;
-    // Nothing came or went since this target last looked: the same answer
-    // (~1% of a Steam Deck's command processor was these scans finding
-    // nothing). BBHOST_PENDING_SEEN=0: scanned every time.
-    static const bool seen_on = [] {
-        const char* e = std::getenv("BBHOST_PENDING_SEEN");
-        return !(e && e[0] == '0');
-    }();
-    if (seen_on && r.pending_seen == g_pending_gen) return;
-    const std::size_t sz = rt_size_bytes(r);
-    const std::uint64_t scan_end = r.base + std::max<std::size_t>(sz, 1);
-    ++g_pending_scans;
-    for (auto it = g_pending_clears.lower_bound(r.base > g_pending_clear_max ? r.base - g_pending_clear_max : 0);
-         it != g_pending_clears.end() && it->first < scan_end;) {
-        ++g_pending_scan_steps;
-        if (!std::isfinite(it->second.rgba[0])) {
-            ++it;
-            continue;
-        }
-        if (!ranges_overlap(it->first, it->second.bytes, r.base, sz) && it->first != r.base) {
-            ++it;
-            continue;
-        }
-        if (fill_starts_inside(r, it->first)) {  // waits for the target placed at its start
-            ++it;
-            continue;
-        }
-        std::uint32_t first = 0, count = 0;
-        fill_layers(r, it->first, it->second.bytes, first, count);
-        if (!count) {
-            ++it;
-            continue;
-        }
-        // Cleared whole (from its base over all of it) or in part (BBHOST_COPY_ELIDE).
-        if (copy_elide_live()) {
-            copy_elide_touch_locked(r.base, it->first == r.base && it->second.bytes >= rt_size_bytes(r) && first == 0 && count >= r.layers
-                                                ? copy_elide::kOverwrite
-                                                : copy_elide::kWrite);
-        }
-        clear_image_locked(r, it->second.rgba, first, count);
-        note_fill_last(r, it->first, it->second.bytes, it->second.rgba);
-        g_fill_applied.fetch_add(1);
-        tex_event(r.base, rt_size_bytes(r), "pending fill 0x%llx 0x%zx bytes applied to target 0x%llx %ux%u format %d",
-                  static_cast<unsigned long long>(it->first), it->second.bytes, static_cast<unsigned long long>(r.base), r.width, r.height,
-                  static_cast<int>(r.format));
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 24) {
-            host_log("render: applied pending fill 0x%llx %zu bytes -> target 0x%llx %ux%u",
-                     static_cast<unsigned long long>(it->first), it->second.bytes, static_cast<unsigned long long>(r.base), r.width,
-                     r.height);
-        }
-        it = g_pending_clears.erase(it);
-        ++g_pending_gen;
-    }
-    r.pending_seen = g_pending_gen;
-}
-
-// BBHOST_FILL_POISON=1 (checks): a fill that meets no image and was made for
-// the whole of a live GX texture writes 0xff over that texture's memory - what
-// a fill that never reached the memory can leave at its worst (NaN in a float
-// texture) - so a texture made there later shows it unless it takes the fill
-// (host/fill_pending.h). Moonside Lake's water vanished when its interaction
-// maps were made over memory an area visited before had used, which only some
-// runs' heaps arranged; with this every run's do (tools/area_check.py's water check).
-const bool g_fill_poison = [] {
-    const char* e = std::getenv("BBHOST_FILL_POISON");
-    return e && e[0] == '1';
-}();
-std::atomic<std::uint64_t> g_fill_poisoned{0};
-
-// BBHOST_FILL_TEXTURES=0 (checks): a fill with no target leaves the textures
-// under it as they were uploaded.
-const bool g_fill_textures = [] {
-    const char* e = std::getenv("BBHOST_FILL_TEXTURES");
-    return !(e && e[0] == '0');
-}();
-
-bool render_handle_fill_locked(std::uint64_t va, std::size_t bytes, const float rgba[4], std::uint32_t depth_clear,
-                               std::uint32_t stencil_clear) {
-    kept_clears_by_address_locked(va, bytes, kKeptFill);  // older ones of the resources it covers go first, its way
-    RtImage* r = find_rt_for_fill(va, bytes);
-    // Found by overlap, starting inside it (not an exact or encoded base):
-    // the fill belongs to whatever is placed at `va` next, so it waits there.
-    if (r && r->base != va && r->base != (va << 8) && r->base != (va >> 8) && fill_starts_inside(*r, va)) {
-        if (g_fills_inside.fetch_add(1, std::memory_order_relaxed) < 16) {
-            host_log("render: fill 0x%llx %zu bytes starts inside target 0x%llx %ux%u: pending for what is placed there",
-                     static_cast<unsigned long long>(va), bytes, static_cast<unsigned long long>(r->base), r->width, r->height);
-        }
-        r = nullptr;
-    }
-    if (r) {
-        if (r->depth && !std::isfinite(rgba[0])) {
-            std::uint32_t word = 0;
-            std::memcpy(&word, &rgba[0], 4);
-            r->htile_clear_pending = true;
-            if (copy_census::on()) copy_census::touch(r->base, copy_census::kTouchClear, "HTILE fill");
-            const float depth = htile_word_depth(word);
-            std::memcpy(&r->htile_clear_depth, &depth, 4);
-            r->htile_clear_stencil = stencil_clear;
-            ccheck_note(r, false, 0, r->layers, nullptr, depth, stencil_clear);
-            return true;
-        }
-        std::uint32_t first = 0, count = 0;
-        fill_layers(*r, va, bytes, first, count);
-        if (count) {
-            ccheck_note(r, true, first, count, rgba, 0.0f, 0);
-            // Cleared whole (from its base over all of it) or in part (BBHOST_COPY_ELIDE).
-            if (copy_elide_live()) {
-                copy_elide_touch_locked(r->base, va == r->base && bytes >= rt_size_bytes(*r) && first == 0 && count >= r->layers ? copy_elide::kOverwrite
-                                                                                                                              : copy_elide::kWrite);
-            }
-            clear_image_locked(*r, rgba, first, count);
-            note_fill_last(*r, va, bytes, rgba);
-            rt_written(*r);
-            g_fill_applied.fetch_add(1);
-            static std::atomic<int> logs{0};
-            if (logs.fetch_add(1) < 24 && r->base != va) {
-                host_log("render: fill 0x%llx %zu bytes cleared overlapping target 0x%llx %ux%u layers %u+%u",
-                         static_cast<unsigned long long>(va), bytes, static_cast<unsigned long long>(r->base), r->width, r->height, first,
-                         count);
-            }
-            return true;
-        }
-    }
-    std::uint32_t word = 0;
-    std::memcpy(&word, &rgba[0], 4);
-    if (render_htile_fill_locked(va, bytes, word, depth_clear, stencil_clear)) return true;
-    ccheck_note(nullptr, false, 0, 0, rgba, 0.0f, 0);
-    // No target: a texture under it takes the fill (textures_fill_surfaces_locked).
-    // It still waits for a target placed there later, as before.
-    if (g_fill_textures) textures_fill_surfaces_locked(va, bytes, rgba);
-    PendingFill pc{};
-    std::memcpy(pc.rgba, rgba, sizeof(pc.rgba));
-    pc.bytes = bytes;
-    // The GX texture the fill was made for, by generation: a texture made at
-    // its memory later takes the fill while it is that resource (host/fill_pending.h).
-    if (GxResourceInfo res; gx_resource_at(va, 1, &res) && res.memory == va && res.type >= 2) {
-        pc.gen = res.gen;
-        pc.write_seq = res.write_seq;
-        if (g_fill_poison && res.bytes && bytes >= res.bytes && hle_kernel_va_mapped(va, res.bytes)) {
-            std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(va)), 0xff, res.bytes);
-            if (g_fill_poisoned.fetch_add(1, std::memory_order_relaxed) < 8) {
-                host_log("render: fill of 0x%llx met no image: the texture's %u bytes poisoned with 0xff (BBHOST_FILL_POISON)",
-                         static_cast<unsigned long long>(va), res.bytes);
-            }
-        }
-    }
-    g_pending_clears[va] = pc;
-    ++g_pending_gen;
-    g_pending_clear_max = std::max(g_pending_clear_max, pc.bytes);
-    g_pending_htile[va] = PendingHtile{word, stencil_clear};
-    ++g_pending_htile_gen;
-    g_fill_pending.fetch_add(1);
-    tex_event(va, bytes, "fill 0x%llx 0x%zx bytes with %g %g %g %g pending (no image yet)", static_cast<unsigned long long>(va), bytes,
-              rgba[0], rgba[1], rgba[2], rgba[3]);
-    static std::atomic<int> logs{0};
-    if (logs.fetch_add(1) < 24) {
-        host_log("render: fill of 0x%llx %zu bytes pending (no image yet)", static_cast<unsigned long long>(va), bytes);
-    }
-    return true;
-}
-
-// The colour of the pending fill a texture made at `va`, `bytes` long, of
-// the live GX texture of generation `gen` and write sequence `write_seq`,
-// takes (host/fill_pending.h): the fill that met no image and was made for
-// that resource, unwritten since. False for none.
-bool render_pending_fill_for_locked(std::uint64_t va, std::size_t bytes, std::uint64_t gen, std::uint64_t write_seq, float rgba[4]) {
-    const auto it = g_pending_clears.find(va);
-    if (it == g_pending_clears.end()) return false;
-    PendingFillFor f;
-    f.base = it->first;
-    f.bytes = it->second.bytes;
-    f.gen = it->second.gen;
-    f.write_seq = it->second.write_seq;
-    std::memcpy(f.rgba, it->second.rgba, sizeof(f.rgba));
-    if (!pending_fill_takes(f, va, bytes, gen, write_seq)) return false;
-    std::memcpy(rgba, f.rgba, sizeof(f.rgba));
-    return true;
-}
-
-std::string render_fill_stats() {
-    char buf[384];
-    std::snprintf(buf, sizeof(buf),
-                  "pending=%llu applied=%llu starting-inside-a-target=%llu textures=%llu (%llu not clearable; made after their fill %llu); "
-                  "pending now %zu (the largest %zu bytes), visited %llu times in %llu scans",
-                  static_cast<unsigned long long>(g_fill_pending.load()),
-                  static_cast<unsigned long long>(g_fill_applied.load()),
-                  static_cast<unsigned long long>(g_fills_inside.load()),
-                  static_cast<unsigned long long>(g_fill_surfaces.load()),
-                  static_cast<unsigned long long>(g_fill_surfaces_skipped.load()),
-                  static_cast<unsigned long long>(g_fill_made_after.load()), g_pending_clears.size(), g_pending_clear_max,
-                  static_cast<unsigned long long>(g_pending_scan_steps), static_cast<unsigned long long>(g_pending_scans));
-    return buf;
 }
 
 // Cross-vendor checks (the state Vulkan leaves to the implementation): what
@@ -16844,7 +16371,7 @@ void report_walk_census_locked() {
     // Compute: the lean variant's module words are kept with it, a program's own in its meta - scanned here, once.
     std::uint64_t no_lean = 0, no_lean_walks = 0, no_lean_used = 0;
     for (const auto& [key, pl] : g.pipelines) {
-        if (pl.pending || pl.failed || pl.fill || pl.copy || pl.image_blit || pl.buffer_to_image) continue;  // (the host performs those shapes)
+        if (pl.pending || pl.failed || pl.copy || pl.image_blit || pl.buffer_to_image) continue;  // (the host performs those shapes)
         if (pl.lean) {
             const std::vector<std::uint32_t>& w = pl.lean->meta.spirv;
             const walk_census::Scan sc = walk_census::scan(w.data(), w.size());
@@ -17151,16 +16678,14 @@ void render_report() {
         if (const std::string s = depth_layouts_report(); !s.empty()) host_log("%s", s.c_str());
     }
     host_log("render: targets re-created in another format: %llu with their pixels carried over, %llu with them lost (another size "
-             "or texel size), %llu of those starting with the fill their old image had last taken; new targets nothing "
-             "initialised, cleared to zero: %llu",
+             "or texel size); new targets nothing initialised, cleared to zero: %llu",
              static_cast<unsigned long long>(g_rt_carried.load()), static_cast<unsigned long long>(g_rt_lost.load()),
-             static_cast<unsigned long long>(g_rt_refilled.load()), static_cast<unsigned long long>(g_rt_zeroed.load()));
+             static_cast<unsigned long long>(g_rt_zeroed.load()));
     std::uint64_t copies_refused = 0;
     for (const auto& n : g_copy_refused) copies_refused += n.load(std::memory_order_relaxed);
-    host_log("render: targets=%llu clears=%llu fill-pending=%llu fill-applied=%llu target-copies=%llu target-copies-refused=%llu "
+    host_log("render: targets=%llu clears=%llu target-copies=%llu target-copies-refused=%llu "
              "untraced-draws=%llu vport-scissor-narrowed=%llu%s",
              static_cast<unsigned long long>(g_rt_created.load()), static_cast<unsigned long long>(g_clears.load()),
-             static_cast<unsigned long long>(g_fill_pending.load()), static_cast<unsigned long long>(g_fill_applied.load()),
              static_cast<unsigned long long>(g_rt_copies.load()), static_cast<unsigned long long>(copies_refused),
              static_cast<unsigned long long>(g_untraced_draws.load()), static_cast<unsigned long long>(g_vport_narrowed.load()),
              g_vport_scissor ? "" : " (not applied)");
@@ -17335,10 +16860,6 @@ void render_report() {
         host_log("render: tables and blocks still placed in the ring for GX draws %llu, for draws from tokens %llu, by user-data slot:%s",
                  static_cast<unsigned long long>(g_gx_tables_placed.load()), static_cast<unsigned long long>(g_token_tables_placed.load()),
                  slots.empty() ? " none" : slots.c_str());
-        host_log("render: HTILE clears run by draws from tokens %llu, with a nonzero clear value %llu; fills whose depth the fill's "
-                 "clear value did not hold %llu",
-                 static_cast<unsigned long long>(g_token_htile_clears.load()), static_cast<unsigned long long>(g_token_htile_clear_values.load()),
-                 static_cast<unsigned long long>(g_htile_fill_register_lag.load()));
     }
     if (g_vertex_input) {
         host_log("render: GX draws with Vulkan vertex input %llu, fetch shader kept %llu; vertex tables placed for vertex shaders that "
@@ -17602,8 +17123,6 @@ bool record_target_copy_raw_locked(RtImage& src, RtImage& dst, std::uint32_t wid
         mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         rec().pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0,
                              nullptr);
-        if (g_pending_clears.erase(dst.base)) ++g_pending_gen;
-        dst.fill_last = false;
         g_rt_copies.fetch_add(1);
         return true;
     }
@@ -17664,8 +17183,6 @@ bool record_target_copy_raw_locked(RtImage& src, RtImage& dst, std::uint32_t wid
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     rec().pipeline_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    if (g_pending_clears.erase(dst.base)) ++g_pending_gen;
-    dst.fill_last = false;
     g_rt_copies.fetch_add(1);
     return true;
 }
@@ -18286,8 +17803,6 @@ bool copy_elide_defer_locked(RtImage& src, RtImage& dst, std::uint32_t width, st
         const copy_census::Quiet census_quiet;
         rt_written(dst);
     }
-    if (g_pending_clears.erase(db)) ++g_pending_gen;
-    dst.fill_last = false;
     ++g_ce_deferred;
     // compare: made at once as well, so that each end can check the source against it -
     // and checked at once (the compare's own check: the two must be equal here).
@@ -19239,7 +18754,6 @@ void host_gpu_forget_region(std::uint64_t lo, std::uint64_t hi) {
              static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(images));
 }
 
-std::string host_gpu_fill_stats() { return render_fill_stats(); }
 std::string host_gpu_target_copy_report() {
     std::lock_guard<GpuMutex> lock(g.mu);
     if (g.ok && copy_census::on()) copy_census::report_locked();
@@ -22563,27 +22077,6 @@ void gpu::resolve_dispatch_buffers(const gcn::TranslateResult& meta, const char*
     windows.swap(t_draw_windows);
 }
 
-void host_gpu_depth_clear(std::uint64_t base, std::uint32_t word, std::uint32_t stencil) {
-    std::lock_guard<GpuMutex> lk(g.mu);
-    bool any = false;
-    for (auto& kv : g_rts) {
-        RtImage& r = kv.second;
-        if (!r.depth || r.base != base) continue;
-        r.htile_clear_pending = true;
-        if (copy_census::on()) copy_census::touch(r.base, copy_census::kTouchClear, "depth clear");
-        const float depth = htile_word_depth(word);
-        std::memcpy(&r.htile_clear_depth, &depth, 4);
-        r.htile_clear_stencil = stencil;
-        ccheck_note(&r, false, 0, r.layers, nullptr, depth, stencil);
-        any = true;
-    }
-    if (!any) {
-        ccheck_note(nullptr, false, 0, 0, nullptr, htile_word_depth(word), stencil);
-        g_pending_htile[base] = PendingHtile{word, stencil};
-        ++g_pending_htile_gen;
-    }
-}
-
 // ---- clear tokens: GX's Clear*View in the view's own terms ----------------
 namespace {
 // The clear's view's resource generation for its target lookup, counted when
@@ -22638,17 +22131,8 @@ RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint3
         return it != g_rts.end() && it->second.depth ? &it->second : nullptr;
     }
     const std::size_t bpp = df == VK_FORMAT_D16_UNORM ? 2 : 4;
-    RtImage* r = target_image(9, dbase, df, w, h, 0, 0, true, std::max(layers, least_layers), static_cast<std::uint64_t>(w) * h * bpp, c.extent,
-                              clear_gen(c), kAskClear);
-    if (r) {
-        // What a draw binding the view learns about its HTILE, so fills of
-        // that HTILE from anywhere else still find the target.
-        const std::uint64_t htile = static_cast<std::uint64_t>(c.htile_base) << 8;
-        r->htile = htile;
-        if (htile) g_htile_bases.insert(htile);
-        if (!g_pending_htile.empty()) take_pending_htile(htile, *r);
-    }
-    return r;
+    return target_image(9, dbase, df, w, h, 0, 0, true, std::max(layers, least_layers), static_cast<std::uint64_t>(w) * h * bpp, c.extent, clear_gen(c),
+                        kAskClear);
 }
 
 // Depth and stencil cleared over layers [first, first + count).
@@ -22851,25 +22335,17 @@ DepthClearPlanes depth_clear_planes(const GpuClearView& c) {
     p.stencil_value &= 0xff;
     return p;
 }
-// Clears owed until the image is next used (lazy clears, above); 0: each made as its token comes.
-bool lazy_clears() {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_GX_CLEAR_LAZY");
-        return !(e && e[0] == '0');
-    }();
-    return on;
-}
 bool clear_parts_on() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_GX_CLEAR_PARTS");
-        return lazy_clears() && !(e && e[0] == '0');
+        return !(e && e[0] == '0');
     }();
     return on;
 }
 // A clear token's clear of a part of a depth target's first layer (GpuClearView::rect), owed as one of all of it is and
 // joined with the parts owed before it that are cleared to the same: the clear is of all of the image once they are
 // (host/clear_parts.h: the shadow atlas' four quadrants, which its first pass then takes as its load op). False where
-// nothing is to be owed (BBHOST_GX_CLEAR_PARTS=0, or no lazy clears): the caller makes it now.
+// parts are not owed (BBHOST_GX_CLEAR_PARTS=0): the caller makes it now.
 std::uint64_t g_vc_parts = 0, g_vc_parts_joined = 0;  // parts owed, and times they came to be all of an image; under g.mu
 bool clear_part_owed_locked(RtImage& r, const DepthClearPlanes& p, const std::uint16_t at[4]) {
     if (!clear_parts_on()) return false;
@@ -22906,8 +22382,8 @@ bool clear_part_owed_locked(RtImage& r, const DepthClearPlanes& p, const std::ui
 }
 // Depth clear tokens whose planes are not their flags': the stencil cleared
 // with the depth by HTILE, the depth by HTILE on a stencil-only clear; and the
-// depth-only clears of HTILE words without the stencil state, whose stencil
-// the fill path cleared too (it cleared both planes at every HTILE fill).
+// depth-only clears of HTILE words without the stencil state, which leave the
+// stencil as it is.
 std::uint64_t g_cv_stencil_by_htile = 0, g_cv_depth_by_htile = 0, g_cv_stencil_kept = 0;  // under g.mu
 // What the clears cost: the bytes they write, the passes they had to end, and
 // the clears of an image no draw had bound since its last clear; by image.
@@ -22919,91 +22395,7 @@ struct ClearCost {
 };
 std::unordered_map<std::uint64_t, ClearCost> g_cv_by_image;  // by base, under g.mu
 
-// BBHOST_GX_CLEAR_VIEWS=1: the fill path's clear checked against the token.
-// The token resolves (without making an image) and the fill token the
-// method writes next reports here what it did with the same clear.
-enum ClearCheckOutcome {
-    kCoSame,             // the same image, layers and value
-    kCoSameLayers,       // the same image and value, other layers
-    kCoSameValue,        // the same image, another value
-    kCoBothNone,         // no image yet either way (the fill waits for one)
-    kCoFillMissed,       // the token's image exists; the fill path left it as it was
-    kCoFillOther,        // the fill path cleared or marked another image
-    kCoViewNone,         // no image for the view; the fill path found one
-    kCoNoFill,           // no fill followed the token
-    kCoOutcomes
-};
-const char* const kClearCheckName[kCoOutcomes] = {"same image, layers and value", "same image and value, other layers", "same image, other value",
-                                                  "no image either way", "fill path left the image as it was", "fill path cleared another image",
-                                                  "no image for the view, the fill path found one", "no fill followed"};
-struct ClearCheck {
-    bool active = false;
-    GpuClearView view;
-    GpuClearViewResult expect;
-};
-ClearCheck g_ccheck;                                     // under g.mu
-std::uint64_t g_ccheck_counts[kCvKinds][kCoOutcomes] = {};  // under g.mu
-std::uint64_t g_ccheck_logged_by[kCvKinds][kCoOutcomes] = {};  // under g.mu
-
-// Depth views cleared while no image held them, for the report: whether one
-// was made there later (a draw bound the view) or never.
-std::map<std::uint64_t, std::pair<std::uint64_t, GpuClearView>> g_ccheck_imageless;  // base -> (clears, the view), under g.mu
-
-void ccheck_count(int outcome, const char* what) {
-    const int kind = clear_view_kind(g_ccheck.view);
-    ++g_ccheck_counts[kind][outcome];
-    if (outcome == kCoBothNone && g_ccheck.view.depth) {
-        const std::uint64_t base = static_cast<std::uint64_t>(g_ccheck.view.z_read_base) << 8;
-        if (g_ccheck_imageless.size() < 64 || g_ccheck_imageless.count(base)) {
-            auto& e = g_ccheck_imageless[base];
-            ++e.first;
-            e.second = g_ccheck.view;
-        }
-    }
-    if (outcome != kCoSame && outcome != kCoBothNone && g_ccheck_logged_by[kind][outcome]++ < 6) {
-        const GpuClearView& c = g_ccheck.view;
-        host_log("render: clear check (%s, view %u): %s - %s; token image %p layers %u+%u; %s", kClearViewKindName[kind], c.view_id,
-                 kClearCheckName[outcome], what, g_ccheck.expect.image, g_ccheck.expect.first_layer, g_ccheck.expect.layers,
-                 c.depth ? ("depth " + std::to_string(c.depth_value) + " (output merger " + std::to_string(c.om_depth) + ") stencil " +
-                            std::to_string(c.stencil) + " flags " + std::to_string(c.flags))
-                               .c_str()
-                         : ("rgba " + std::to_string(c.rgba[0]) + " " + std::to_string(c.rgba[1]) + " " + std::to_string(c.rgba[2]) + " " +
-                            std::to_string(c.rgba[3]))
-                               .c_str());
-    }
-}
-
 }  // namespace
-
-namespace gpu {
-// The fill path's outcome for the clear being checked: `r` the image it
-// cleared now (`cleared`) or marked to clear at its next draw, null when it
-// left the fill pending; the layers and the value it used.
-void ccheck_note(const RtImage* r, bool cleared, std::uint32_t first, std::uint32_t count, const float* rgba, float depth, std::uint32_t stencil) {
-    if (!g_ccheck.active) return;
-    g_ccheck.active = false;
-    const void* want = g_ccheck.expect.image;
-    char what[160];
-    std::snprintf(what, sizeof(what), "fill path image %p %s, layers %u+%u", static_cast<const void*>(r),
-                  !r ? "none (pending)" : cleared ? "cleared" : "marked for its next draw", first, count);
-    if (!want && !r) return ccheck_count(kCoBothNone, what);
-    if (!want) return ccheck_count(kCoViewNone, what);
-    if (!r) return ccheck_count(kCoFillMissed, what);
-    if (r != want) return ccheck_count(kCoFillOther, what);
-    const GpuClearView& c = g_ccheck.view;
-    bool same_value;
-    if (c.depth) {
-        // The fill path's depth is the HTILE word's 14 bits; exact for 0 and 1.
-        const DepthClearPlanes p = depth_clear_planes(c);
-        same_value = std::fabs(depth - p.depth_value) <= 1.0f / 16383.0f && (!p.stencil || (stencil & 0xff) == p.stencil_value);
-    } else {
-        same_value = rgba && std::memcmp(rgba, c.rgba, sizeof(c.rgba)) == 0;
-    }
-    if (!same_value) return ccheck_count(kCoSameValue, what);
-    const bool same_layers = c.depth || (first == g_ccheck.expect.first_layer && count == g_ccheck.expect.layers);
-    ccheck_count(same_layers ? kCoSame : kCoSameLayers, what);
-}
-}  // namespace gpu
 
 bool host_gpu_clear_view_resolvable(const GpuClearView& c, const char** why) {
     if (c.depth) {
@@ -23019,29 +22411,8 @@ bool host_gpu_clear_view_resolvable(const GpuClearView& c, const char** why) {
 }
 
 namespace {
-// A clear by address, as the fill path makes one: a fill of the view's slices
-// (the textures there take it; a target made there later starts with it), or
-// for a depth view the depth clear its first draw makes. What every clear with
-// no image went by (BBHOST_KEPT_CLEARS=0), and one still does whose resource
-// is then written by address (kept_clears_by_address_locked).
-bool clear_by_address_locked(const GpuClearView& c, std::uint32_t first, std::uint32_t count) {
-    if (!c.depth) {
-        const std::uint32_t slice_px = ((c.color[2] & 0x3fffff) + 1) * 64;
-        const VkFormat fmt = cb_format(CbInfo::from(c.color[4]));
-        const std::uint64_t slice_bytes = static_cast<std::uint64_t>(slice_px) * format_bytes_per_pixel(fmt);
-        const std::uint64_t base = static_cast<std::uint64_t>(c.color[0]) << 8;
-        render_handle_fill_locked(base + slice_bytes * first, slice_bytes * std::max(1u, count), c.rgba, 0, 0);
-    } else {
-        const DepthClearPlanes p = depth_clear_planes(c);
-        const auto scaled = static_cast<std::uint32_t>(std::floor(p.depth_value * 16383.0f));
-        g_pending_htile[static_cast<std::uint64_t>(c.z_read_base) << 8] = PendingHtile{scaled << 18, p.stencil_value};
-        ++g_pending_htile_gen;
-    }
-    return true;
-}
-
 // A clear on the image its view names, layers [first, first + count): owed to
-// it until its next use (lazy clears), or made now.
+// it until its next use (lazy clears).
 bool clear_view_run_locked(const GpuClearView& c, RtImage* r, std::uint32_t first, std::uint32_t count) {
     const int kind = clear_view_kind(c);
     const bool part = c.depth && c.rect[2] && c.rect[3];  // of the view (GpuClearView::rect)
@@ -23067,13 +22438,6 @@ bool clear_view_run_locked(const GpuClearView& c, RtImage* r, std::uint32_t firs
         cc.kind = kind;
     }
     if (part) {
-        // An older HTILE clear from the fill path first, then this one: owed, or made now.
-        if (r->htile_clear_pending) {
-            r->htile_clear_pending = false;
-            float dval;
-            std::memcpy(&dval, &r->htile_clear_depth, 4);
-            clear_depth_layers_locked(*r, true, true, dval, r->htile_clear_stencil, 0, r->layers);
-        }
         const DepthClearPlanes planes = depth_clear_planes(c);
         if (copy_elide_live()) copy_elide_touch_locked(r->base, copy_elide::kWrite);
         if (!clear_part_owed_locked(*r, planes, c.rect))
@@ -23083,113 +22447,67 @@ bool clear_view_run_locked(const GpuClearView& c, RtImage* r, std::uint32_t firs
         g_cv_by_image[r->base].last_write = r->last_write;
         return true;
     }
-    if (lazy_clears()) {
-        // Owed until the image is next used (render.cpp, lazy clears): an
-        // older clear of it that this one does not cover is made first.
-        VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT;
-        DepthClearPlanes planes;
-        if (c.depth) {
-            planes = depth_clear_planes(c);
-            const bool has_stencil = r->format != VK_FORMAT_D32_SFLOAT && r->format != VK_FORMAT_D16_UNORM;
-            aspects = 0;
-            if (planes.depth) aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
-            if (planes.stencil && has_stencil) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
-            if (planes.depth && !(c.flags & 1)) ++g_cv_depth_by_htile;
-            if (planes.stencil && has_stencil && !(c.flags & 2)) ++g_cv_stencil_by_htile;
-            if (c.htile && has_stencil && !planes.stencil) ++g_cv_stencil_kept;
-            if (aspects != (has_stencil ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_DEPTH_BIT)) ++g_cv_aspects[kind];
-            if (!aspects) return true;
-            if (r->htile_clear_pending) {  // an older HTILE clear from the fill path goes first
-                r->htile_clear_pending = false;
-                float dval;
-                std::memcpy(&dval, &r->htile_clear_depth, 4);
-                clear_depth_layers_locked(*r, true, true, dval, r->htile_clear_stencil, 0, r->layers);
-            }
-        }
-        first = std::min(first, r->layers - 1);
-        count = std::min(std::max(count, 1u), r->layers - first);
-        // A depth clear of the same layers as the owed one, of other planes
-        // (the depth alone after both): one clear of both planes, each to
-        // the value its newest clear gave it.
-        VkClearDepthStencilValue ds{planes.depth_value, planes.stencil_value};
-        if (r->view_clear) {
-            const bool layers_cover = first <= r->view_clear_first && first + count >= r->view_clear_first + r->view_clear_count;
-            const bool covers = (aspects & r->view_clear_aspects) == r->view_clear_aspects && layers_cover;
-            if (covers) {
-                ++g_vc_merged;
-            } else if (c.depth && first == r->view_clear_first && count == r->view_clear_count && !r->view_clear_parts.n) {
-                if (!(aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) ds.depth = r->view_clear_value.depthStencil.depth;
-                if (!(aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) ds.stencil = r->view_clear_value.depthStencil.stencil;
-                aspects |= r->view_clear_aspects;
-                ++g_vc_merged_planes;
-            } else {
-                view_clear_apply_locked(*r, kVcwOlder);
-            }
-        }
-        // Copies left unmade (BBHOST_COPY_ELIDE): the clear owed from here overwrites the
-        // image whole (every layer) or in part.
-        if (copy_elide_live()) copy_elide_touch_locked(r->base, first == 0 && count >= r->layers ? copy_elide::kOverwrite : copy_elide::kWrite);
-        if (!r->view_clear) g_view_clear_list.push_back(r->base);
-        r->view_clear = true;
-        r->view_clear_load = false;
-        r->view_clear_aspects = aspects;
-        r->view_clear_first = first;
-        r->view_clear_count = count;
-        r->view_clear_parts = {};
-        if (c.depth) {
-            r->view_clear_value.depthStencil = ds;
-        } else {
-            std::memcpy(r->view_clear_value.color.float32, c.rgba, sizeof(c.rgba));
-            note_fill_last(*r, r->base, rt_size_bytes(*r), c.rgba);
-        }
-        ++g_vc_set;
-        {
-            const copy_census::As census_part(first == 0 && count >= r->layers ? copy_census::kTouchClear : copy_census::kTouchClearPart);
-            rt_written(*r);
-        }
-        g_cv_by_image[r->base].last_write = r->last_write;
-        return true;
+    // Owed until the image is next used (lazy clears, above): an older clear of
+    // it that this one does not cover is made first.
+    VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+    DepthClearPlanes planes;
+    if (c.depth) {
+        planes = depth_clear_planes(c);
+        const bool has_stencil = r->format != VK_FORMAT_D32_SFLOAT && r->format != VK_FORMAT_D16_UNORM;
+        aspects = 0;
+        if (planes.depth) aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (planes.stencil && has_stencil) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (planes.depth && !(c.flags & 1)) ++g_cv_depth_by_htile;
+        if (planes.stencil && has_stencil && !(c.flags & 2)) ++g_cv_stencil_by_htile;
+        if (c.htile && has_stencil && !planes.stencil) ++g_cv_stencil_kept;
+        if (aspects != (has_stencil ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_DEPTH_BIT)) ++g_cv_aspects[kind];
+        if (!aspects) return true;
     }
-    if (!c.depth) {
-        if (copy_elide_live()) copy_elide_touch_locked(r->base, first == 0 && count >= r->layers ? copy_elide::kOverwrite : copy_elide::kWrite);
-        clear_image_locked(*r, c.rgba, first, count);
-        note_fill_last(*r, r->base, rt_size_bytes(*r), c.rgba);
+    first = std::min(first, r->layers - 1);
+    count = std::min(std::max(count, 1u), r->layers - first);
+    // A depth clear of the same layers as the owed one, of other planes (the
+    // depth alone after both): one clear of both planes, each to the value its
+    // newest clear gave it.
+    VkClearDepthStencilValue ds{planes.depth_value, planes.stencil_value};
+    if (r->view_clear) {
+        const bool layers_cover = first <= r->view_clear_first && first + count >= r->view_clear_first + r->view_clear_count;
+        const bool covers = (aspects & r->view_clear_aspects) == r->view_clear_aspects && layers_cover;
+        if (covers) {
+            ++g_vc_merged;
+        } else if (c.depth && first == r->view_clear_first && count == r->view_clear_count && !r->view_clear_parts.n) {
+            if (!(aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) ds.depth = r->view_clear_value.depthStencil.depth;
+            if (!(aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) ds.stencil = r->view_clear_value.depthStencil.stencil;
+            aspects |= r->view_clear_aspects;
+            ++g_vc_merged_planes;
+        } else {
+            view_clear_apply_locked(*r, kVcwOlder);
+        }
+    }
+    // Copies left unmade (BBHOST_COPY_ELIDE): the clear owed from here overwrites
+    // the image whole (every layer) or in part.
+    if (copy_elide_live()) copy_elide_touch_locked(r->base, first == 0 && count >= r->layers ? copy_elide::kOverwrite : copy_elide::kWrite);
+    if (!r->view_clear) g_view_clear_list.push_back(r->base);
+    r->view_clear = true;
+    r->view_clear_load = false;
+    r->view_clear_aspects = aspects;
+    r->view_clear_first = first;
+    r->view_clear_count = count;
+    r->view_clear_parts = {};
+    if (c.depth) {
+        r->view_clear_value.depthStencil = ds;
+    } else {
+        std::memcpy(r->view_clear_value.color.float32, c.rgba, sizeof(c.rgba));
+    }
+    ++g_vc_set;
+    {
         const copy_census::As census_part(first == 0 && count >= r->layers ? copy_census::kTouchClear : copy_census::kTouchClearPart);
         rt_written(*r);
-        g_cv_by_image[r->base].last_write = r->last_write;
-        return true;
     }
-    // An HTILE clear an earlier fill left for this target's next draw is
-    // older than this one: it goes first.
-    if (r->htile_clear_pending) {
-        r->htile_clear_pending = false;
-        float dval;
-        std::memcpy(&dval, &r->htile_clear_depth, 4);
-        clear_depth_layers_locked(*r, true, true, dval, r->htile_clear_stencil, 0, r->layers);
-    }
-    const DepthClearPlanes planes = depth_clear_planes(c);
-    const bool has_stencil = r->format != VK_FORMAT_D32_SFLOAT && r->format != VK_FORMAT_D16_UNORM;
-    if (planes.depth && !(c.flags & 1)) ++g_cv_depth_by_htile;
-    if (planes.stencil && has_stencil && !(c.flags & 2)) ++g_cv_stencil_by_htile;
-    if (c.htile && has_stencil && !planes.stencil) ++g_cv_stencil_kept;
-    if (!planes.depth || (has_stencil && !planes.stencil)) ++g_cv_aspects[kind];
-    if (copy_elide_live()) copy_elide_touch_locked(r->base, copy_elide::kWrite);  // (no copy of a depth target is left unmade)
-    clear_depth_layers_locked(*r, planes.depth, planes.stencil, planes.depth_value, planes.stencil_value, first, count);
-    const copy_census::As census_part(first == 0 && count >= r->layers ? copy_census::kTouchClear : copy_census::kTouchClearPart);
-    rt_written(*r);
     g_cv_by_image[r->base].last_write = r->last_write;
     return true;
 }
 
 // ---- kept clears (host/kept_clears.h) ----
-bool kept_clears_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_KEPT_CLEARS");
-        return !(e && e[0] == '0') && res_identity_on();  // (a resource's end is told by its generation)
-    }();
-    return on;
-}
-
 // The planes a target's format holds, as a clear's Part has them.
 std::uint32_t planes_of(VkFormat f) {
     return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT ? 3 : 1;
@@ -23275,8 +22593,8 @@ bool kept_clears_make_locked(std::uint64_t base, std::uint32_t gen, int use) {
             continue;
         }
         if (!ran && c.depth && !(k.part.whole_slices() && !k.part.first && k.part.count >= r->layers && k.part.planes == planes_of(r->format))) {
-            // What none of them reaches of a new depth image starts at the first one's values, as the fill path's clear
-            // of its first draw had it (a new colour image starts at zero, rt_image).
+            // What none of them reaches of a new depth image starts at the first one's values (a new colour image starts
+            // at zero, rt_image).
             const DepthClearPlanes p = depth_clear_planes(c);
             clear_depth_layers_locked(*r, true, true, p.depth_value, p.stencil_value, 0, r->layers);
         }
@@ -23304,22 +22622,29 @@ bool kept_clears_make_locked(std::uint64_t base, std::uint32_t gen, int use) {
     return ran != 0;
 }
 
-void kept_clears_by_address_locked(std::uint64_t va, std::uint64_t bytes, int why, std::uint32_t gen) {
-    for (const std::uint64_t base : g_kept.places(va, bytes)) {
-        for (const auto& k : g_kept.take(base, gen ? gen : static_cast<std::uint32_t>(rt_resource_gen(base, 1)))) {
-            std::uint32_t first = 0, count = 0;
-            clear_view_target_locked(k.clear, false, &first, &count);
-            ++g_kept_n.by_address[why];
-            clear_by_address_locked(k.clear, first, count);
+std::vector<KeptColour> kept_clears_for_own_image_locked(std::uint64_t base, std::uint64_t bytes, std::uint32_t gen) {
+    std::vector<KeptColour> out;
+    if (!g_kept.places()) return out;
+    const std::vector<std::uint64_t> places = g_kept.places(base, std::max<std::uint64_t>(bytes, 1));
+    if (places.empty()) return out;
+    if (!gen) gen = static_cast<std::uint32_t>(rt_resource_gen(base, 1));
+    for (const std::uint64_t place : places) {
+        for (const auto& k : g_kept.take(place, gen)) {
+            if (k.clear.depth) {
+                ++g_kept_n.no_image;
+                continue;
+            }
+            ++g_kept_n.own_image;
+            KeptColour c;
+            c.place = place;
+            c.format = cb_format(CbInfo::from(k.clear.color[4]));
+            c.first = k.part.first;
+            c.count = k.part.count;
+            std::copy(std::begin(k.clear.rgba), std::end(k.clear.rgba), std::begin(c.rgba));
+            out.push_back(c);
         }
     }
-}
-
-void kept_clears_written_locked(std::uint64_t base, int why) {
-    if (!g_kept.places()) return;
-    GxResourceInfo r;
-    const bool known = gx_resource_at(base, 1, &r) && r.type >= 2;
-    kept_clears_by_address_locked(known ? r.memory : base, known ? r.bytes : 1, why);
+    return out;
 }
 
 void kept_clears_before_copy_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, std::uint32_t dst_gen, std::uint32_t src_gen) {
@@ -23328,7 +22653,7 @@ void kept_clears_before_copy_locked(std::uint64_t dst, std::uint64_t src, std::u
     if (g_kept.places(dst, bytes).empty()) return;
     if (!dst_gen) dst_gen = static_cast<std::uint32_t>(rt_resource_gen(dst, 1));
     g_kept_n.copied_over += g_kept.overwrite(dst, bytes, dst_gen);
-    kept_clears_by_address_locked(dst, bytes, kKeptCopyPart, dst_gen);
+    for (const std::uint64_t base : g_kept.places(dst, bytes)) kept_clears_make_locked(base, dst_gen, kKeptCopy);
 }
 }  // namespace gpu
 
@@ -23354,7 +22679,7 @@ bool clear_view_locked(const GpuClearView& c, bool apply, GpuClearViewResult* ou
     if (!apply) return r != nullptr;
     if (!r) {
         ++g_cv_none[kind];
-        return kept_clears_on() && count ? keep_clear_locked(c, first, count) : clear_by_address_locked(c, first, count);
+        return !count || keep_clear_locked(c, first, count);  // (no slices: a view the host cannot clear, whose token is never written)
     }
     ++g_cv_run[kind];
     if (g_rts.size() > before) ++g_cv_made[kind];
@@ -23365,20 +22690,6 @@ bool clear_view_locked(const GpuClearView& c, bool apply, GpuClearViewResult* ou
 bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* out) {
     std::lock_guard<GpuMutex> lk(g.mu);
     return g.ok && clear_view_locked(c, apply, out);
-}
-
-void host_gpu_clear_view_check_begin(const GpuClearView& c, const GpuClearViewResult& expect) {
-    std::lock_guard<GpuMutex> lk(g.mu);
-    if (g_ccheck.active) ccheck_count(kCoNoFill, "another clear token came first");
-    g_ccheck.active = true;
-    g_ccheck.view = c;
-    g_ccheck.expect = expect;
-}
-
-void host_gpu_clear_view_check_end() {
-    std::lock_guard<GpuMutex> lk(g.mu);
-    if (g_ccheck.active) ccheck_count(kCoNoFill, "the walk moved on");
-    g_ccheck.active = false;
 }
 
 std::string host_gpu_clear_view_report() {
@@ -23392,34 +22703,23 @@ std::string host_gpu_clear_view_report() {
                       static_cast<unsigned long long>(g_cv_none[k]), static_cast<unsigned long long>(g_cv_aspects[k]));
         out += buf;
     }
-    std::string checks;
-    for (int k = 0; k < kCvKinds; ++k) {
-        std::string row;
-        for (int o = 0; o < kCoOutcomes; ++o) {
-            if (!g_ccheck_counts[k][o]) continue;
-            row += " " + std::string(kClearCheckName[o]) + " " + std::to_string(g_ccheck_counts[k][o]) + ",";
-        }
-        if (!row.empty()) checks += " [" + std::string(kClearViewKindName[k]) + ":" + row + "]";
-    }
     if (g_kept_n.kept || g_kept_n.no_image) {
         const auto n = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
         const KeptCounts& k = g_kept_n;
         const std::uint64_t ran = std::accumulate(std::begin(k.ran), std::end(k.ran), std::uint64_t{0});
-        const std::uint64_t moved = std::accumulate(std::begin(k.by_address), std::end(k.by_address), std::uint64_t{0});
-        const std::uint64_t still = g_kept.clears(), told = k.covered + ran + k.copied_over + k.gone + moved + k.no_image + still;
+        const std::uint64_t still = g_kept.clears(), told = k.covered + ran + k.copied_over + k.gone + k.own_image + k.no_image + still;
         host_log("render: clears with no image yet: %llu kept for %llu resources: covered by a later one %llu; run at the first use %llu, "
                  "making %llu images for a draw, %llu for a texture, %llu for a copy, %llu for more clears than are kept; under a copy of the "
-                 "whole image %llu; gone with their resource %llu; sent by address %llu (a store %llu, an upload %llu, a fill %llu, a copy "
-                 "into part %llu); no image to be had %llu; still kept %llu at %zu places%s",
+                 "whole image %llu; gone with their resource %llu; for the texture's own image, a shader's store or an upload coming "
+                 "%llu; no image to be had %llu; still kept %llu at %zu places%s",
                  n(k.kept), n(k.resources), n(k.covered), n(ran), n(k.images[kKeptDraw]), n(k.images[kKeptTexture]), n(k.images[kKeptCopy]),
-                 n(k.images[kKeptMany]), n(k.copied_over), n(k.gone), n(moved), n(k.by_address[kKeptStore]), n(k.by_address[kKeptUpload]),
-                 n(k.by_address[kKeptFill]), n(k.by_address[kKeptCopyPart]), n(k.no_image), n(still), g_kept.places(),
+                 n(k.images[kKeptMany]), n(k.copied_over), n(k.gone), n(k.own_image), n(k.no_image), n(still), g_kept.places(),
                  told == k.kept ? "" : (" - AND " + std::to_string(static_cast<std::int64_t>(k.kept - told)) + " NOT ACCOUNTED FOR").c_str());
     }
     if (g_cv_run[kCvDsvHtile] || g_cv_run[kCvDsv]) {
         host_log("render: depth clear tokens as GX leaves them (HTILE's fill whatever the flags): %llu cleared the stencil with the depth "
                  "(HTILE words with the stencil state, a depth-only clear), %llu the depth on a stencil-only clear; %llu depth-only "
-                 "clears of HTILE words without the stencil state kept a stencil the fill path cleared",
+                 "clears of HTILE words without the stencil state kept the stencil",
                  static_cast<unsigned long long>(g_cv_stencil_by_htile), static_cast<unsigned long long>(g_cv_depth_by_htile),
                  static_cast<unsigned long long>(g_cv_stencil_kept));
     }
@@ -23506,19 +22806,7 @@ std::string host_gpu_clear_view_report() {
         }
         host_log("render: clear tokens' cost:%s largest by bytes:%s", cost.c_str(), images.c_str());
     }
-    std::string imageless;
-    for (const auto& [base, e] : g_ccheck_imageless) {
-        const GpuClearView& c = e.second;
-        auto it = g_rts.find(base);
-        char buf[256];
-        std::snprintf(buf, sizeof(buf), " 0x%llx x%llu (z_info %08x stencil_info %08x size %08x view %08x extent %ux%u: %s);",
-                      static_cast<unsigned long long>(base), static_cast<unsigned long long>(e.first), c.z_info, c.stencil_info, c.depth_size,
-                      c.depth_view, c.extent >> 16, c.extent & 0xffff,
-                      it == g_rts.end() ? "no image now" : it->second.depth ? "a depth image now" : "a colour image now");
-        imageless += buf;
-    }
-    if (!imageless.empty()) host_log("render: depth views cleared with no image there:%s", imageless.c_str());
-    return "clear tokens:" + (out.empty() ? std::string(" none;") : out) + (checks.empty() ? "" : " checked against the fill path:" + checks);
+    return "clear tokens:" + (out.empty() ? std::string(" none;") : out);
 }
 
 std::uint64_t host_gpu_ring_place(const void* data, std::size_t bytes, std::size_t align) {
@@ -25966,35 +25254,6 @@ void draw_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, DrawT
                     }
                 }
             }
-            if (s.depth) {
-                const std::uint64_t htile = static_cast<std::uint64_t>(in.htile_base) << 8;  // DB_HTILE_DATA_BASE
-                if (htile != s.depth->htile) {
-                    host_log("render: depth target 0x%llx htile at 0x%llx (z_info %08x)", static_cast<unsigned long long>(s.depth->base),
-                             static_cast<unsigned long long>(htile), z_info);
-                }
-                s.depth->htile = htile;
-                // (The set only grows: the base it took last is in it already -
-                // a hash and a probe at every draw with a depth target.)
-                static std::uint64_t last_htile = 0;
-                if (htile && htile != last_htile) {
-                    g_htile_bases.insert(htile);
-                    last_htile = htile;
-                }
-                if (!g_pending_htile.empty()) take_pending_htile(htile, *s.depth);
-                if (s.depth->htile_clear_pending) {
-                    // The clear values are the fill's: a draw reads no register.
-                    const std::uint32_t depth_clear = s.depth->htile_clear_depth, stencil_clear = s.depth->htile_clear_stencil;
-                    if (d.gx_token) {
-                        g_token_htile_clears.fetch_add(1, std::memory_order_relaxed);
-                        if (depth_clear || (stencil_clear & 0xff)) g_token_htile_clear_values.fetch_add(1, std::memory_order_relaxed);
-                    }
-                    s.depth->htile_clear_pending = false;
-                    begin_recording_locked();
-                    float dval;
-                    std::memcpy(&dval, &depth_clear, 4);
-                    clear_depth(*s.depth, true, true, dval, stencil_clear & 0xff);
-                }
-            }
         }
     }
     drop_small_targets(s);
@@ -26027,8 +25286,7 @@ struct RunTargets {
     // Moved by run_targets whenever it refills or drops the answers (not when a
     // draw takes them): publish_run_targets_locked's memo holds while it stays.
     std::uint64_t version = 0;
-    std::uint64_t serial = 0, acquires = 0, rt_gen = 0, htile_gen = 0;
-    std::uint64_t pending_gen = 0;  // g_pending_gen at its lookups (BBHOST_RUN_COMMIT's fork checks it)
+    std::uint64_t serial = 0, acquires = 0, rt_gen = 0;
     TargetInputs in{};
     DrawTargetsOut out{};
     VkRect2D scissor{};
@@ -26252,21 +25510,18 @@ bool run_owed_clears_untouched(const DrawState& s, const StageImages* stages) {
 
 // BBHOST_RUN_COMMIT: whether this thread's last draw - a run's first, just
 // drawn - took its targets' answers and nothing has changed them since: no
-// split, no target made or resized (g_rt_gen), no HTILE fill (its gen) and no
-// pending clear noted or taken (g_pending_gen) - whoever held the GPU mutex
+// split and no target made or resized (g_rt_gen) - whoever held the GPU mutex
 // in between, which the vblank's fence questions often do. Its parts then take
 // them (run_targets_part) from g_run_shared_targets, which the commit points
 // at them for the fork.
 const RunTargets* g_run_shared_targets = nullptr;
 // Why not, counted: the first draw took no answer to share (a kind that does
 // not share, or it ended before its targets), something done in order since,
-// a target made or resized, a fill or clear noted.
-std::atomic<std::uint64_t> g_run_unshared[4] = {};
+// a target made or resized.
+std::atomic<std::uint64_t> g_run_unshared[3] = {};
 bool run_targets_shared() {
     const RunTargets& m = t_run_targets;
-    const int why = !m.valid ? 0 : m.serial != list_resolve::run_serial() ? 1 : g_rt_gen != m.rt_gen ? 2
-                  : g_pending_htile_gen != m.htile_gen || g_pending_gen != m.pending_gen || (m.depth && m.depth->htile_clear_pending) ? 3
-                                                                                                                               : -1;
+    const int why = !m.valid ? 0 : m.serial != list_resolve::run_serial() ? 1 : g_rt_gen != m.rt_gen ? 2 : -1;
     if (why >= 0) {
         g_run_unshared[why].fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -26347,7 +25602,7 @@ void run_first_names(const RunTargets& m) {
 // A run part's draw: the run's first draw's target images where its own inputs
 // name the same ones (target_names) - as run_targets takes the draw before's,
 // without the hits' effects: the first draw applied them (its targets'
-// pending clears and fills), and the join notes the targets written
+// pending clears), and the join notes the targets written
 // (run_targets_written_locked). What else draw_targets answers is the draw's
 // own, from its own inputs as draw_targets works it out: the channels it
 // writes, its blends, its viewport scissor, the layers it draws, its depth and
@@ -26426,9 +25681,8 @@ void run_targets_written_locked() {
 // draw_targets, or the answers of the draw before when this draw is of its run
 // and asks the same: nothing done in order between them (list_resolve::split),
 // nobody else holding the GPU mutex since (`mu_taken`: its count of takes when
-// this draw took it), no target made or resized (g_rt_gen), no HTILE fill noted
-// or taken (g_pending_htile_gen: fills that meet no target stay pending), and
-// the same inputs. A taken answer applies what each lookup's hit applies (target_hit),
+// this draw took it), no target made or resized (g_rt_gen), and the same
+// inputs. A taken answer applies what each lookup's hit applies (target_hit),
 // with the census's counts. BBHOST_RUN_BATCH=compare looks every target up as
 // before and counts where the taken answers would have differed.
 void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::uint64_t mu_taken) {
@@ -26446,12 +25700,10 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
         why = kBatchMissLock;
     } else if (g_rt_gen != m.rt_gen) {
         why = kBatchMissRemade;
-    } else if (g_pending_htile_gen != m.htile_gen) {
-        why = kBatchMissFill;
     } else {
         TargetInputs now;
         take_target_inputs(in, now);
-        if ((m.depth && m.depth->htile_clear_pending) || std::memcmp(&now, &m.in, sizeof(now)) != 0) why = kBatchMissInputs;
+        if (std::memcmp(&now, &m.in, sizeof(now)) != 0) why = kBatchMissInputs;
     }
     count(why);
     if (why == kBatchTargetsShared && !batch_compare()) {
@@ -26529,8 +25781,6 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
     m.serial = serial;
     m.acquires = mu_taken;
     m.rt_gen = g_rt_gen;
-    m.htile_gen = g_pending_htile_gen;
-    m.pending_gen = g_pending_gen;
     take_target_inputs(in, m.in);
     m.out = out;
     m.scissor = s.scissor;
@@ -27873,7 +27123,7 @@ struct GlowDraws {
     glow_regions::Chain chain;
     // Behind the last pass's draw: the place in the draws the next pass has (the game draws them one right behind the
     // other), and the counts of what touches images, as that draw left them.
-    std::uint64_t next = 0, writes = 0, dispatches = 0, pending = 0;
+    std::uint64_t next = 0, writes = 0, dispatches = 0;
     const GfxPipeline* bound[2] = {};  // the variants the last blur and the last addition bound
     int unsorted = -1;         // why this chain's regions were not looked for, or -1
     bool alpha = false;        // the pass is an addition whose other regions are to be given their alpha
@@ -27889,11 +27139,9 @@ struct GlowDraws {
         next = draw_place() + 1;
         writes = g_rt_writes;
         dispatches = g.dispatches.load(std::memory_order_relaxed);
-        pending = g_pending_gen;
     }
     bool intact() const {
-        return next == draw_place() && writes == g_rt_writes_before_draw && dispatches == g.dispatches.load(std::memory_order_relaxed) &&
-               pending == g_pending_gen;
+        return next == draw_place() && writes == g_rt_writes_before_draw && dispatches == g.dispatches.load(std::memory_order_relaxed);
     }
 };
 GlowDraws g_glow;  // under g.mu
@@ -28701,7 +27949,7 @@ struct MotionBlur {
     // the counts of what touches images, and its two images, each with the number of its last write, as its draw left them; and
     // its constants. `plain`: it was as the rules ask; `tiles`: and drawn by them, against `mask`.
     bool open = false, plain = false, tiles = false;
-    std::uint64_t next = 0, dispatches = 0, pending = 0;
+    std::uint64_t next = 0, dispatches = 0;
     std::uint64_t flip = 0;  // when it was drawn
     std::uint64_t from = 0, to = 0, from_write = 0, to_write = 0;
     VkImage from_image = VK_NULL_HANDLE, to_image = VK_NULL_HANDLE, map = VK_NULL_HANDLE;
@@ -28750,7 +27998,6 @@ struct MotionBlur {
     void first_drawn() {
         next = draw_place() + 1;
         dispatches = g.dispatches.load(std::memory_order_relaxed);
-        pending = g_pending_gen;
         const RtImage *const a = find_render_target(from), *const b = find_render_target(to);
         from_image = a ? a->image : VK_NULL_HANDLE;
         from_write = a ? a->last_write : 0;
@@ -28934,7 +28181,7 @@ int motion_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& 
     if (m.open && m.next == draw_place() && p.from && p.from->base == m.to) {  // the second
         RtImage* const picture = find_render_target(m.from);
         const bool right = !why && m.plain && p.to->base != m.from && m.untouched() && m.dispatches == g.dispatches.load(std::memory_order_relaxed) &&
-                           m.pending == g_pending_gen && p.map == m.map && pl.motion == m.steps && motion_tiles::follows(m.blur, p.blur, m.steps);
+                           p.map == m.map && pl.motion == m.steps && motion_tiles::follows(m.blur, p.blur, m.steps);
         m.target = p.to ? p.to->base : 0;
         if (!m.tiles) {
             m.open = false;
@@ -28963,7 +28210,6 @@ int motion_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& 
             if (g_pass.targets[t] == p.to->base || g_pass.targets[t] == picture->base) render_end_pass_locked();
         }
         swap_target_images_locked(*p.to, *picture);
-        picture->fill_last = false;
         render_rt_written_locked(*picture);
         ++m.by_tiles;
         m.left_tiles = true;
@@ -34843,9 +34089,9 @@ void run_report() {
              static_cast<unsigned long long>(g_run_fallback[0].load()), static_cast<unsigned long long>(g_run_fallback[1].load()),
              static_cast<unsigned long long>(g_run_fallback[2].load()), static_cast<unsigned long long>(g_run_fallback[3].load()));
     host_log("render: run commit: runs whose first draw's targets were not shared: no answer %llu, done in order since %llu, a target made "
-             "%llu, a fill or clear %llu",
+             "%llu",
              static_cast<unsigned long long>(g_run_unshared[0].load()), static_cast<unsigned long long>(g_run_unshared[1].load()),
-             static_cast<unsigned long long>(g_run_unshared[2].load()), static_cast<unsigned long long>(g_run_unshared[3].load()));
+             static_cast<unsigned long long>(g_run_unshared[2].load()));
     host_log("render: run commit: parts taken up again after a local stop %llu, the stopped draw doing more in order %llu",
              static_cast<unsigned long long>(g_run_local_resumed.load()), static_cast<unsigned long long>(g_run_local_widened.load()));
     host_log("render: run commit: %llu draws committed in parts, %llu again in order after a stop; parts done %llu, stopped %llu (%s); "
@@ -35107,7 +34353,7 @@ enum SpliceWhy : int {
     kSwPending,       // the pool had not committed it yet
     kSwRunFirst,      // no run open with its target names (a run's first draw, or another run's)
     kSwChanged,       // something done in order since its run's first draw (a split)
-    kSwRunGens,       // a target made or resized, a fill or clear noted since its run's first draw
+    kSwRunGens,       // a target made or resized, a clear noted since its run's first draw
     kSwOtherTargets,  // its run's targets are not the objects it was committed with
     kSwPass,          // the pass open is not the one it was committed for
     kSwOld,           // committed too long ago
@@ -35823,7 +35069,7 @@ bool host_gpu_splice(std::uint64_t id) {
     if (!g.ok || !g.recording || !t_draw_windows.empty() || !t_given_windows.empty() || !list_config_ok_locked()) return fall(kSwOther);
     if (c.flip + kListMaxAge < hle_video_flip_count()) return fall(kSwOld);
     // The run open on this thread: its first draw drawn in order with these
-    // names, nothing done in order since, no target made, no fill or clear.
+    // names, nothing done in order since, no target made, no clear.
     const RunTargets& m = t_run_targets;
     if (!m.valid) {
         if (gxvk_lists::times()) arr_bump(g_splice_census.first[0]);
@@ -35839,9 +35085,7 @@ bool host_gpu_splice(std::uint64_t id) {
         if (gxvk_lists::times()) arr_bump(g_splice_census.split[std::min(list_resolve::last_split(), static_cast<int>(list_resolve::kSplits))]);
         return fall(kSwChanged);
     }
-    if (g_rt_gen != m.rt_gen || g_pending_htile_gen != m.htile_gen || g_pending_gen != m.pending_gen ||
-        (m.depth && m.depth->htile_clear_pending))
-        return fall(kSwRunGens);
+    if (g_rt_gen != m.rt_gen) return fall(kSwRunGens);
     if (m.out.reached != c.reached || std::memcmp(m.out.looked, c.looked, sizeof(c.looked)) != 0) return fall(kSwOtherTargets);
     if (!g_pass.active || g_pass.key != c.notes.pass_key) return fall(kSwPass);
     if (!(c.notes.rules == frame_rules_now())) return fall(kSwRules);
@@ -36504,7 +35748,7 @@ enum SegFall : int {
     kSfOld,          // committed too long ago
     kSfRunFirst,     // no run open with its target names
     kSfChanged,      // something done in order since its run's first draw
-    kSfRunGens,      // a target made or resized, a fill or clear noted since
+    kSfRunGens,      // a target made or resized, a clear noted since
     kSfOtherTargets, // its run's targets are not the objects it was committed with
     kSfPass,         // another pass open
     kSfClear,        // it samples an image that owes a clear
@@ -36950,8 +36194,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     if (!m.valid) return fall(kSfRunFirst);
     if (std::memcmp(run_names_of(m), sg.names, sizeof(sg.names)) != 0) return fall(kSfRunFirst);
     if (m.serial != list_resolve::run_serial()) return fall(kSfChanged);
-    if (g_rt_gen != m.rt_gen || g_pending_htile_gen != m.htile_gen || g_pending_gen != m.pending_gen || (m.depth && m.depth->htile_clear_pending))
-        return fall(kSfRunGens);
+    if (g_rt_gen != m.rt_gen) return fall(kSfRunGens);
     if (m.out.reached != sg.reached || std::memcmp(m.out.looked, sg.looked, sizeof(sg.looked)) != 0) return fall(kSfOtherTargets);
     if (!g_pass.active || g_pass.key != sg.pass_key) return fall(kSfPass);
     if (sg.rules_mixed || !(sg.rules == frame_rules_now())) return fall(kSfRules);
@@ -37340,10 +36583,6 @@ namespace {
 // reached. And it must differ from the same clears painted wrong (Wrong),
 // which says that the comparison would see such a fault.
 void kept_clears_selftest_locked() {
-    if (!kept_clears_on()) {
-        host_log("kept clears test: off (BBHOST_KEPT_CLEARS=0, or no resource identity): nothing tested");
-        return;
-    }
     constexpr std::uint64_t kBase = 0x7e10000000ull;  // outside the guest's windows
     constexpr std::uint32_t kSide = 64, kTexels = kSide * kSide, kMostLayers = 6, kRounds = 240;
     constexpr std::uint64_t kBytes = kTexels * 4;
@@ -37458,7 +36697,6 @@ void kept_clears_selftest_locked() {
             destroy_rt_image(it->second);
             rt_unlink_locked(it);
         }
-        if (g_pending_clears.erase(kBase)) ++g_pending_gen;
         ++g_rt_gen;
         bump_view_epoch();
     };
@@ -37524,7 +36762,9 @@ void kept_clears_selftest_locked() {
             // (only where there is an image to be had: what is no target is read from memory, and there is none here)
             if (kept) lost += texture_view(t, false, dims_ok, dim, arrayed) == VK_NULL_HANDLE;
         } else {
+            RtImage* const there = find_render_target(kBase);  // (more clears than are kept made it)
             kept_clears_before_copy_locked(kBase + (1u << 24), kBase, kBytes, 0, gen);
+            if (there && there->view_clear) view_clear_apply_locked(*there, kVcwCopy);  // as a copy does for the image it finds
         }
         ++uses[use];
         RtImage* r = find_render_target(kBase);
@@ -37616,23 +36856,120 @@ void kept_clears_selftest_locked() {
     told_as("a copy over the whole of it leaves none", ok && !red);
     ok = red_kept(kGen);
     kept_clears_before_copy_locked(kBase, kBase + (1u << 24), kBytes / 2, kGen, 0);
-    ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && drawn(kGen);
-    told_as("a copy over half of it: by address, for the next target", ok && red == kTexels);
-    // (What goes by address asks the registry whose the memory is: it knows no resource here, so these two clears are none's.)
-    ok = red_kept(0);
-    const float to_blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
-    render_handle_fill_locked(kBase, kBytes, to_blue, 0, 0);
-    ok = ok && !g_kept.any(kBase) && drawn(0);
-    told_as("a fill by address after it covers it", ok && blue == kTexels);
-    ok = red_kept(0);
-    kept_clears_written_locked(kBase, kKeptStore);
-    ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && drawn(0);
-    told_as("a shader's store: by address, for the next target", ok && red == kTexels);
+    const RtImage* const under = find_render_target(kBase);
+    ok = ok && !g_kept.any(kBase) && under && under->initialised && !under->view_clear && drawn(kGen);
+    told_as("a copy over half of it: its image is made first", ok && red == kTexels);
+    // A shader's store, or an upload: into the texture's own image, which is given the clears (textures.cpp). Of a colour
+    // view with their colour and their slices, in their order, and no target is made for them.
+    ok = red_kept(kGen);
+    GpuClearView later = view_token(false, false, 1, 2, kGen);
+    later.rgba[2] = later.rgba[3] = 1.0f;
+    clear_view_locked(later, true, nullptr);
+    const std::vector<KeptColour> own = kept_clears_for_own_image_locked(kBase, kBytes, kGen);
+    ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && own.size() == 2 && own[0].place == kBase && own[1].place == kBase &&
+         own[0].format == VK_FORMAT_R8G8B8A8_UNORM && !own[0].first && own[0].count == 1 && own[1].first == 1 && own[1].count == 2 &&
+         own[0].rgba[0] == 1.0f && own[0].rgba[2] == 0.0f && own[1].rgba[0] == 0.0f && own[1].rgba[2] == 1.0f;
+    told_as("a shader's store: for the texture's own image", ok);
+    none = view_token(true, false, 0, 0, kGen);
+    none.flags = 1;
+    clear_view_locked(none, true, nullptr);
+    ok = g_kept.count(kBase, kGen) == 1 && kept_clears_for_own_image_locked(kBase, kBytes, kGen).empty() && !g_kept.any(kBase) && !find_render_target(kBase);
+    told_as("a depth view's has no such image: it goes", ok);
+}
+
+// The clears a texture's own image is given (textures.cpp, own_image_clears_locked), on the real device: textures of
+// several levels and slices, and volumes, each cleared through random views of it before it has an image, against a
+// picture the clears are painted on. What has no place in the image - a level it leaves out, some of a volume's slices -
+// changes nothing.
+void own_image_clears_selftest_locked() {
+    constexpr std::uint64_t kBase = 0x7e30000000ull;  // outside the guest's windows
+    constexpr std::uint32_t kRounds = 160;
+    enum Wrong { kRight, kOtherOrder, kEverySlice, kOtherLevel, kWithoutLast, kWrongs };
+    std::uint64_t seed = 20261227;
+    const auto lot = [&](std::uint32_t n) {  // 0 to n - 1
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint32_t>(seed >> 33) % n;
+    };
+    struct Clear {
+        std::uint32_t level, first, count, texel;
+    };
+    std::uint64_t clears = 0, placeless = 0, right = 0, wrong = 0, left = 0, no_image = 0, told[kWrongs] = {};
+    for (std::uint32_t round = 0; round < kRounds; ++round) {
+        OwnImageShape s;
+        s.volume = lot(4) == 0;
+        s.slices = 1 + lot(4);
+        s.levels = s.volume ? 1 : 1 + lot(3);
+        s.drop = s.levels > 1 && lot(3) == 0 ? 1 : 0;
+        std::uint64_t place[4] = {kBase};
+        for (std::uint32_t l = 0; l < s.levels; ++l) place[l + 1] = place[l] + std::uint64_t{4} * (s.side >> l) * (s.side >> l) * s.slices;
+        std::vector<Clear> painted;
+        for (std::uint32_t n = 1 + lot(8); n; --n) {
+            Clear k;
+            k.level = lot(s.levels);
+            k.first = lot(s.slices);
+            k.count = 1 + lot(s.slices - k.first);
+            k.texel = lot(1u << 16) << 16 | lot(1u << 16);
+            const std::uint32_t side = s.side >> k.level;
+            GpuClearView c;
+            c.extent = (side << 16) | side;
+            c.gen = 0x7ff00000u + round;
+            c.color[0] = static_cast<std::uint32_t>(place[k.level] >> 8);
+            c.color[1] = side / 8 - 1;
+            c.color[2] = side * side / 64 - 1;
+            c.color[3] = k.first | ((k.first + k.count - 1) << 13);
+            c.color[4] = (10u << 2) | (lot(2) ? 6u << 8 : 0u);  // 8_8_8_8, UNORM or SRGB
+            for (int i = 0; i < 4; ++i) c.rgba[i] = static_cast<float>((k.texel >> (8 * i)) & 0xff) / 255.0f;
+            clear_view_locked(c, true, nullptr);
+            ++clears;
+            if (k.level < s.drop || (s.volume && k.count < s.slices)) {
+                ++placeless;
+            } else {
+                painted.push_back(k);
+            }
+        }
+        const std::vector<std::uint32_t> image = textures_own_clears_selftest_locked(kBase, 0x7ff00000u + round, s);
+        for (std::uint32_t l = 0; l < s.levels; ++l) left += g_kept.any(place[l]);
+        no_image += image.empty();
+        for (int how = kRight; how < kWrongs && !image.empty(); ++how) {
+            std::vector<std::uint32_t> want(image.size());
+            const std::size_t n = painted.size() - (how == kWithoutLast && !painted.empty());
+            for (std::size_t i = 0; i < n; ++i) {
+                Clear k = painted[how == kOtherOrder ? n - 1 - i : i];
+                if (how == kEverySlice) k.first = 0, k.count = s.slices;
+                if (how == kOtherLevel) k.level = s.drop + (k.level - s.drop + 1) % (s.levels - s.drop);
+                std::size_t at = 0;
+                for (std::uint32_t l = s.drop; l < k.level; ++l) at += static_cast<std::size_t>(s.side >> l) * (s.side >> l) * s.slices;
+                const std::size_t slice = static_cast<std::size_t>(s.side >> k.level) * (s.side >> k.level);
+                std::fill_n(want.begin() + static_cast<std::ptrdiff_t>(at + k.first * slice), k.count * slice, k.texel);
+            }
+            std::uint64_t differ = 0;
+            for (std::size_t at = 0; at < image.size(); ++at) {
+                bool same = true;
+                for (int i = 0; i < 4; ++i)  // (a clear's rounding may differ by one)
+                    same = same && std::abs(static_cast<int>((image[at] >> (8 * i)) & 0xff) - static_cast<int>((want[at] >> (8 * i)) & 0xff)) <= 1;
+                differ += !same;
+            }
+            if (how == kRight) {
+                wrong += differ;
+                right += image.size() - differ;
+            }
+            told[how] += differ != 0;
+        }
+    }
+    host_log("clears test: a texture's own image: %u textures, %llu clears, %llu of them with no place there: %llu texels as painted, %llu not, "
+             "%llu images not made, %llu places with clears left; painted wrong it is told apart in %llu rounds (the other order), %llu (every "
+             "slice), %llu (another level), %llu (without the last) - %s",
+             kRounds, static_cast<unsigned long long>(clears), static_cast<unsigned long long>(placeless), static_cast<unsigned long long>(right),
+             static_cast<unsigned long long>(wrong), static_cast<unsigned long long>(no_image), static_cast<unsigned long long>(left),
+             static_cast<unsigned long long>(told[kOtherOrder]), static_cast<unsigned long long>(told[kEverySlice]),
+             static_cast<unsigned long long>(told[kOtherLevel]), static_cast<unsigned long long>(told[kWithoutLast]),
+             !wrong && !no_image && !left && placeless >= 10 && std::all_of(told + 1, told + kWrongs, [](std::uint64_t n) { return n >= 10; })
+                 ? "PASS" : "FAIL");
 }
 
 float half_to_float(std::uint16_t h);  // below
 
-// Colour clears by a pass of their own (clear_colours_locked), on the real device: twelve targets of two sizes and three
+// Colour clears by a pass of their own (clear_colours_locked), on the real device: twelve targets of two sizes and five
 // formats, each cleared to a colour of its own, some again, and now and then one of them used. What others of its size
 // are owed goes along, up to eight in all; what one of another size is owed stays; and each holds its own last colour in
 // the end. (BBHOST_CLEAR_PASS_LEAST=0: these are small.)
@@ -37649,9 +36986,10 @@ void clear_pass_selftest_locked() {
         seed = seed * 6364136223846793005ull + 1442695040888963407ull;
         return static_cast<std::uint32_t>(seed >> 33) % n;
     };
-    static constexpr VkFormat kFormats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT};
+    static constexpr VkFormat kFormats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB,
+                                            VK_FORMAT_R16G16B16A16_SFLOAT};
     for (std::uint32_t i = 0; i < kTargets; ++i) {
-        targets[i].r = rt_image(kBase + i * kStep, kFormats[lot(3)], i < 10 ? 64 : 96, 64, false);
+        targets[i].r = rt_image(kBase + i * kStep, kFormats[lot(5)], i < 10 ? 64 : 96, 64, false);
         if (!targets[i].r) {
             host_log("clear pass test: no target - FAIL");
             return;
@@ -37705,7 +37043,7 @@ void clear_pass_selftest_locked() {
         for (std::uint32_t at = 0; at < r.width * r.height; ++at) {
             bool same = true;
             for (std::uint32_t k = 0; k < 4; ++k) {
-                float v = 0;  // (a clear's values lie in a texel in their order, in one with blue first too: owed_colour)
+                float v = 0;  // (a clear's numbers lie in a texel in their order and as they are, whatever its format: clear_colour.h)
                 if (r.format == VK_FORMAT_R16G16B16A16_SFLOAT) {
                     v = half_to_float(static_cast<const std::uint16_t*>(staging.map)[4 * at + k]);
                 } else {
@@ -37735,22 +37073,29 @@ void clear_pass_selftest_locked() {
 }
 }  // namespace
 
-// BBHOST_RT_REFILL_TEST=1 (video.cpp, once): the blood layers' lost clear on
-// the real device, at an address no guest resource uses. A 128x128 sRGB
-// target takes a fill of a 256x256 RGBA8 target's bytes, then a 256x256 UNORM
-// target is asked for there: every texel must be the fill. Then the same with
-// a fill too small for the new target, which must not be carried.
-void host_gpu_refill_selftest() {
+// BBHOST_CLEARS_TEST=1 (video.cpp, once): the clears of targets and textures on
+// the real device, at addresses no guest resource uses.
+void host_gpu_clears_selftest() {
     std::lock_guard<GpuMutex> lock(g.mu);
     if (!g.ok) return;
     constexpr std::uint64_t kBase = 0x7e00000000ull;  // outside the guest's windows
-    const float rgba[4] = {0.25f, 0.5f, 0.75f, 1.0f};
-    const std::uint8_t want[4] = {64, 128, 191, 255};  // UNORM of rgba
-    // The texels of a target that match `want`, or -1.
+    // A clear token of a view of a square RGBA8 target.
+    const auto clear_token = [](std::uint64_t base, std::uint32_t side, bool srgb, const float colour[4]) {
+        GpuClearView c;
+        c.extent = (side << 16) | side;
+        c.color[0] = static_cast<std::uint32_t>(base >> 8);
+        c.color[1] = side / 8 - 1;
+        c.color[2] = side * side / 64 - 1;
+        c.color[4] = (10u << 2) | (srgb ? 6u << 8 : 0u);  // 8_8_8_8, UNORM or SRGB
+        std::copy(colour, colour + 4, std::begin(c.rgba));
+        return c;
+    };
+    // The texels of a target that match `want`, or -1. A clear still owed to it is made first.
     auto matching = [&](RtImage& r, const std::uint8_t* want) -> long {
         DevBuffer staging;
         const std::uint64_t n = static_cast<std::uint64_t>(r.width) * r.height;
         if (!create_dev_buffer(staging, n * 4, true)) return -1;
+        if (r.view_clear) view_clear_apply_locked(r, kVcwReadback);
         begin_recording_locked();
         render_end_pass_locked();
         VkBufferImageCopy region{};
@@ -37769,89 +37114,63 @@ void host_gpu_refill_selftest() {
         vkFreeMemory(g.device, staging.memory, nullptr);
         return same;
     };
-    auto drop = [&] {
-        if (auto it = g_rts.find(kBase); it != g_rts.end()) {
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            destroy_rt_image(it->second);
-            rt_unlink_locked(it);
-            ++g_rt_gen;
-            bump_view_epoch();
-        }
+    const auto drop = [](std::uint64_t base) {
+        const auto it = g_rts.find(base);
+        if (it == g_rts.end()) return;
+        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+        destroy_rt_image(it->second);
+        rt_unlink_locked(it);
+        ++g_rt_gen;
+        bump_view_epoch();
     };
-    struct Case {
-        const char* name;
-        std::size_t fill_bytes;
-        bool carried;
-    };
-    const Case cases[] = {{"a fill covering the new target", 256 * 256 * 4, true},
-                          {"a fill smaller than the new target", 128 * 128 * 4, false}};
-    for (const Case& c : cases) {
-        drop();
-        if (!rt_image(kBase, VK_FORMAT_R8G8B8A8_SRGB, 128, 128, false)) {
-            host_log("refill test: no target");
-            return;
+
+    // A clear through a view of an sRGB format writes its numbers as they are,
+    // and a view in the format's linear twin finds them in the same bytes.
+    {
+        const float rgba[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+        const std::uint8_t want[4] = {64, 128, 191, 255};
+        clear_view_locked(clear_token(kBase, 128, true, rgba), true, nullptr);
+        for (const VkFormat f : {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM}) {
+            RtImage* r = rt_image(kBase, f, 128, 128, false);
+            const long same = r ? matching(*r, want) : -1;
+            host_log("clears test: a clear through an sRGB view, its target drawn in %s: %ld of 16384 texels hold its numbers - %s",
+                     f == VK_FORMAT_R8G8B8A8_SRGB ? "that format" : "its linear twin", same, same == 128 * 128 ? "PASS" : "FAIL");
         }
-        render_handle_fill_locked(kBase, c.fill_bytes, rgba, 0, 0);
-        const std::uint64_t before = g_rt_refilled.load();
-        RtImage* fresh = rt_image(kBase, VK_FORMAT_R8G8B8A8_UNORM, 256, 256, false);
-        if (!fresh) {
-            host_log("refill test: no re-created target");
-            drop();
-            return;
-        }
-        const bool carried = g_rt_refilled.load() != before;
-        // Only a carried fill initialised the image; an uncarried one may sit
-        // on the memory the last case filled, so its texels prove nothing.
-        const long same = carried ? matching(*fresh, want) : -1;
-        const bool pass = carried == c.carried && (!carried || same == 256 * 256);
-        host_log("refill test: %s: %s%s - %s", c.name, carried ? "carried" : "not carried",
-                 carried ? (", " + std::to_string(same) + " of 65536 texels hold it").c_str() : "", pass ? "PASS" : "FAIL");
+        drop(kBase);
     }
-    drop();
 
     // The rat's case (F12 flip 16124): a drawn 256x256 sRGB target, a clear
     // of a 256x256 target's bytes starting 0x28000 into it, then that target.
     // The new one must start with the clear, and the old one keep its pixels.
     {
         constexpr std::uint64_t kInside = kBase + 0x28000;
-        // Colours of 0 and 1 only: the targets are sRGB, and these are the
-        // same bytes whichever way they are encoded.
         const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
         const std::uint8_t want_red[4] = {255, 0, 0, 255};
         const float magenta[4] = {1.0f, 0.0f, 1.0f, 1.0f};
         const std::uint8_t want_magenta[4] = {255, 0, 255, 255};
         RtImage* old = rt_image(kBase, VK_FORMAT_R8G8B8A8_SRGB, 256, 256, false);
         if (!old) {
-            host_log("refill test: no target");
+            host_log("clears test: no target - FAIL");
             return;
         }
         clear_image_locked(*old, red, 0, ~0u);  // what was drawn there
-        old->initialised = true;
-        old->fill_last = false;
-        render_handle_fill_locked(kInside, 256 * 256 * 4, magenta, 0, 0);
+        clear_view_locked(clear_token(kInside, 256, true, magenta), true, nullptr);
         RtImage* fresh = rt_image(kInside, VK_FORMAT_R8G8B8A8_SRGB, 256, 256, false);
         old = find_render_target(kBase);
         if (!fresh || !old) {
-            host_log("refill test: lost a target");
+            host_log("clears test: lost a target - FAIL");
         } else {
             const long fresh_same = matching(*fresh, want_magenta), old_red = matching(*old, want_red);
             const bool pass = fresh_same == 256 * 256 && old_red == 256 * 256;
-            host_log("refill test: a clear starting inside a drawn target: the new target holds it in %ld of 65536 texels, "
+            host_log("clears test: a clear starting inside a drawn target: the new target holds it in %ld of 65536 texels, "
                      "the old one kept its pixels in %ld - %s",
                      fresh_same, old_red, pass ? "PASS" : "FAIL");
         }
-        for (const std::uint64_t b : {kBase, kInside}) {
-            if (auto it = g_rts.find(b); it != g_rts.end()) {
-                cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-                destroy_rt_image(it->second);
-                rt_unlink_locked(it);
-            }
-            if (g_pending_clears.erase(b)) ++g_pending_gen;
-        }
-        ++g_rt_gen;
-        bump_view_epoch();
+        drop(kBase);
+        drop(kInside);
     }
     kept_clears_selftest_locked();
+    own_image_clears_selftest_locked();
     clear_pass_selftest_locked();
 }
 

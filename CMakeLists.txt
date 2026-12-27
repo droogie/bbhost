@@ -1459,6 +1459,11 @@ if(UNIX)
     target_include_directories(tex_formats_test PRIVATE src)
     target_link_libraries(tex_formats_test PRIVATE Vulkan::Headers)
     add_test(NAME tex_formats_test COMMAND tex_formats_test)
+    # A clear's colour, the game's numbers into the bytes it writes them to.
+    add_executable(clear_colour_test tests/clear_colour_test.cpp)
+    target_include_directories(clear_colour_test PRIVATE src)
+    target_link_libraries(clear_colour_test PRIVATE Vulkan::Headers)
+    add_test(NAME clear_colour_test COMMAND clear_colour_test)
   endif()
   # The buffer shadow's choices for pages an integrated GPU reads in place.
   add_executable(shadow_place_test tests/shadow_place_test.cpp)
@@ -1861,10 +1866,6 @@ if(UNIX)
   target_include_directories(code_pages_test PRIVATE src)
   target_link_libraries(code_pages_test PRIVATE Threads::Threads)
   add_test(NAME code_pages_test COMMAND code_pages_test)
-  # A texture made after the fill its resource was cleared with, which met no image (tests/fill_pending_test.cpp).
-  add_executable(fill_pending_test tests/fill_pending_test.cpp)
-  target_include_directories(fill_pending_test PRIVATE src)
-  add_test(NAME fill_pending_test COMMAND fill_pending_test)
   # The clears kept for a target that has no image yet, against a picture each is painted on (tests/kept_clears_test.cpp).
   add_executable(kept_clears_test tests/kept_clears_test.cpp)
   target_include_directories(kept_clears_test PRIVATE src)

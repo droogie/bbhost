@@ -296,8 +296,8 @@ thread_local std::uint32_t t_last_token_id = 0;
 std::atomic<std::uint64_t> g_tokens_lost{0};
 bool id_token_magic(std::uint32_t m) {
     switch (m) {
-        case kGxNativeMagic: case kGxCopyMagic: case kGxFillMagic: case kGxUploadMagic: case kGxImageCopyMagic:
-        case kGxClearMagic: case kGxCountCopyMagic: case kGxScaleformMagic: case kGxDispatchMagic: case kGxYebisMagic:
+        case kGxNativeMagic: case kGxCopyMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic:
+        case kGxCountCopyMagic: case kGxScaleformMagic: case kGxDispatchMagic: case kGxYebisMagic:
             return true;
         default:
             return false;
@@ -865,8 +865,7 @@ int list_split_of(std::uint32_t op, const std::uint32_t* b, std::size_t n) {
                     return kSplitLabel;  // where the label was (decomp/gx/block_release.cpp, decomp/gx/arena_retire.cpp)
                 case kGxListMagic: return kSplitCall;  // a list's spans follow (host/gxvk_list_token.h)
                 case kGxYebisMagic: case kGxScaleformMagic: return kSplitOtherDraw;
-                case kGxCopyMagic: case kGxFillMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic:
-                case kGxCountCopyMagic:
+                case kGxCopyMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic: case kGxCountCopyMagic:
                     return kSplitCopy;
                 case kGxDispatchMagic: return kSplitDispatch;
                 default: return kSplitNone;
@@ -1358,8 +1357,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 g_copy_nops.fetch_add(1, std::memory_order_relaxed);
                 hle_gx_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             }
-            // A GX fill's token.
-            if (n >= 3 && b[0] == kGxFillMagic) hle_gx_fill_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxUploadMagic) hle_gx_upload_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxImageCopyMagic) hle_gx_image_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxClearMagic) {

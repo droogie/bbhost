@@ -36,9 +36,8 @@ enum Touch : int {
     kTouchDrawFull,  // drawn into by a draw that may write all of it (every channel, no blending, viewport and scissor cover it)
     kTouchDrawProven,  // drawn into by a draw proven to write every pixel of it (host/full_write.h)
     kTouchBound,     // bound as an attachment of a pass, not written by the draw
-    kTouchClear,     // a clear of all of it (a clear token's, DB_RENDER_CONTROL's, HTILE's)
+    kTouchClear,     // a clear of all of it (a clear token's, DB_RENDER_CONTROL's)
     kTouchClearPart, // a clear of some of its layers
-    kTouchFill,      // a fill over its memory
     kTouchCopyInto,  // a copy into it
     kTouchDispatch,  // a dispatch's storage binding at its base
     kTouchRetire,    // its image destroyed or replaced

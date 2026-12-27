@@ -19,11 +19,6 @@ struct GpuDispatch {
     std::uint32_t user_data[16] = {};      // COMPUTE_USER_DATA_0..15
     std::uint32_t dim[3] = {1, 1, 1};      // DISPATCH_DIRECT workgroup counts
     std::uint64_t indirect_va = 0;         // DISPATCH_INDIRECT: GPU reads {x,y,z} here
-    // DB_DEPTH_CLEAR / DB_STENCIL_CLEAR as the register file holds them at the
-    // dispatch: a fill of a depth target's HTILE is the engine's fast clear,
-    // and the clear values belong to that fill, not to the draw that later
-    // binds the target (a draw from a token reads no register).
-    std::uint32_t depth_clear = 0, stencil_clear = 0;
     // The counters its ds_append / ds_consume in GDS count in (gcn::
     // TranslateOptions::gds_counters): for GDS dwords gds_base.., the guest
     // word each one is (0: none) and what it starts the dispatch from. GX
@@ -427,7 +422,6 @@ void host_gpu_report();
 // every submission and before it polls memory).
 void host_gpu_submit();
 std::string host_gpu_profile_report();  // BBHOST_GPU_PROFILE=1: top pipelines by GPU time since the last call
-std::string host_gpu_fill_stats();      // fill-pending / fill-applied counters
 // Copies out of render targets: into images, and refused (copied as memory,
 // the destination's image left stale), by reason. Empty without a GPU.
 std::string host_gpu_target_copy_report();
@@ -599,9 +593,6 @@ std::uint64_t host_gpu_guest_copy_targets();  // copy tokens handled as render-t
 // now, on the creating thread, so the first bind finds it. False when the
 // cache already has it or could not resolve it.
 bool host_gpu_texture_create_ahead(const std::uint32_t tsharp[8], std::uint64_t gen = 0);
-// A fill of [va, va+bytes) with a 16-byte value, from a fill
-// token at its place in the stream - what a recognised fill dispatch did.
-bool host_gpu_fill(std::uint64_t va, std::size_t bytes, const float rgba[4], std::uint32_t depth_clear, std::uint32_t stencil_clear);
 // A texture's subresource region updated with tightly packed
 // rows (`row_bytes` each, one per block row), from an upload token: copied
 // into the surface's image, which then holds what guest memory does not.
@@ -674,11 +665,6 @@ void host_gpu_shadow_gx_settled(std::uint64_t va, std::size_t bytes);
 // mapped); a draw token's user data points at tables placed here.
 // `align`: a power of two, at least 8 (a constant buffer's base wants 16).
 std::uint64_t host_gpu_ring_place(const void* data, std::size_t bytes, std::size_t align = 8);
-// The depth-stencil clear pass on a target without HTILE
-// (its quad wrote the depth and stencil): the target whose depth surface
-// begins at `base` clears at its next draw to the HTILE word's depth and the
-// stencil, as an HTILE fill does for one with HTILE.
-void host_gpu_depth_clear(std::uint64_t base, std::uint32_t word, std::uint32_t stencil);
 // GX's ClearRenderTargetView or ClearDepthStencilView, in the view's own
 // terms (a clear token, hle/gx_trace.cpp): the view's registry id and the
 // target words a draw binding that view carries (GpuDrawInputs::color /
@@ -715,8 +701,7 @@ struct GpuClearView {
     // the whole view (hle_gx_depth_clear_rect_next).
     std::uint16_t rect[4] = {};
 };
-// What a clear (or, while BBHOST_GX_CLEAR_VIEWS=1 checks, the fill path's
-// clear that follows it) did. `apply` false resolves and reports only.
+// What a clear did. `apply` false resolves and reports only.
 struct GpuClearViewResult {
     const void* image = nullptr;  // the target image, null when none was made yet (apply false)
     std::uint32_t first_layer = 0, layers = 0;
@@ -726,11 +711,6 @@ bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* 
 // Whether the command processor can clear this view (its format has a host
 // form, its words name memory); `why` says why not. Pure: callable at the call.
 bool host_gpu_clear_view_resolvable(const GpuClearView& c, const char** why);
-// BBHOST_GX_CLEAR_VIEWS=1: the fill tokens that follow a clear token (the
-// method's own work) report what they cleared against what the token
-// resolved, and the exit report counts agreements by kind.
-void host_gpu_clear_view_check_begin(const GpuClearView& c, const GpuClearViewResult& expect);
-void host_gpu_clear_view_check_end();
 std::string host_gpu_clear_view_report();
 // Why host_gpu_draw returned without drawing: the reasons' slots (gpu_internal.h DrawFail).
 constexpr int kDrawFailSlots = 17;
@@ -1087,8 +1067,8 @@ std::string host_gpu_capture_dir();
 void host_gpu_capture_arm(int draws, const char* dir);
 // The capture's image format: ".ppm", or ".png" with BBHOST_F12_PNG=1.
 const char* host_gpu_capture_ext();
-// BBHOST_RT_REFILL_TEST=1: a re-created target starts with the fill its old image took (render.cpp).
-void host_gpu_refill_selftest();
+// BBHOST_CLEARS_TEST=1: the clears of targets and textures, on the real device (render.cpp).
+void host_gpu_clears_selftest();
 // --stream-selftest[=N] / BBHOST_STREAM_SELFTEST=N (host/stream_selftest.cpp):
 // the command stream run N rounds four ways against a CPU model, headless,
 // before anything of the game loads; 0 when every way matched the model.

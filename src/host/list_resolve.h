@@ -160,7 +160,6 @@ enum Count : int {
     kBatchMissSplit,        // not shared: something done in order since that draw
     kBatchMissLock,         // not shared: the GPU mutex taken by another since
     kBatchMissRemade,       // not shared: a target made or resized since (g_rt_gen)
-    kBatchMissFill,         // not shared: an HTILE fill noted or taken since
     kBatchMissInputs,       // not shared: other targets, scissors or depth state
     kBatchMissKind,         // not shared: a draw that does not share (tessellation, a geometry shader, YEBIS, a packet draw)
     kBatchCompared,         // compare mode: shared answers checked against the lookup

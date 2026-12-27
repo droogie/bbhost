@@ -31,8 +31,8 @@ constexpr int kNextCopy = kTouches;  // a close reason past the touches: the nex
 constexpr int kReasons = kTouches + 1;
 const char* const kKindName[kKinds] = {"target-colour", "target-depth-compute", "target-depth-buffer", "region-bind",
                                        "image-region",  "resource",             "point-copy"};
-const char* const kReasonName[kReasons] = {"draw", "draw-full", "draw-proven", "bound", "clear", "clear-part", "fill", "copy-into", "dispatch",
-                                           "retire", "other", "next-copy"};
+const char* const kReasonName[kReasons] = {"draw",      "draw-full", "draw-proven", "bound", "clear",    "clear-part",
+                                           "copy-into", "dispatch",  "retire",      "other", "next-copy"};
 // A closed copy's cell: what changed its source first (kTouches: nothing did), what closed it, and whether its
 // destination was read before that change and after it.
 constexpr int kCells = (kTouches + 1) * kReasons * 4;
@@ -99,8 +99,8 @@ struct Live {
     std::uint32_t reads = 0, reads_after = 0;
     int src_touch = -1;
 };
-const char* const kCellFirst[kTouches + 1] = {"draw", "draw-full", "draw-proven", "bound", "clear", "clear-part", "fill", "copy-into", "dispatch",
-                                              "retire", "other", "none"};
+const char* const kCellFirst[kTouches + 1] = {"draw",      "draw-full", "draw-proven", "bound", "clear", "clear-part",
+                                              "copy-into", "dispatch",  "retire",      "other", "none"};
 std::vector<Live> g_live;  // under g.mu: the copies whose destination still holds what they wrote
 std::uint64_t g_lo = ~0ull, g_hi = 0;
 std::uint64_t g_parts_skipped = 0, g_dropped = 0, g_last_report_flip = 0;
