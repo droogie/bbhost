@@ -2556,6 +2556,56 @@ another thread before the capture read it.
 | `BBHOST_UPSCALE_CHECK=4` + `tools/upscale_check.py` | the upscalers' reprojection check, with an upscaler on and `BBHOST_UPSCALE_JITTER=0`: in place of the upscaler's picture, green where the motion explains how the scene changed since the last frame, red where it does not, blue where a surface came from off the screen; every 30 frames the log has red's share of what changed, over the picture and in sixteen bands of its width, and the tool sums it over the windows where the picture moved |
 | `bbhost --stream-selftest[=N]` | checks the command stream headless against a CPU model, N rounds (16 by default), and exits with 0 when it matched; run it with `BBHOST_VK_VALIDATE=1` too |
 
+## Light shafts and skin lighting
+
+Two effects of the game's own, each a setting under Graphics > EFFECTS and
+on as the game has them. From v0.2.27 to v0.3.1 bbhost drew neither: the
+performance patch built into it wrote over the places that turn them on. It
+had taken out the swell of the sea in one chalice dungeon too (`GXOceanWave`),
+which is drawn as the game has it again, with no setting.
+
+| Setting | What the game draws | Where |
+|---|---|---|
+| Light shafts | YEBIS's shafts of a bright light, drawn small and laid over the picture; what stands in front of the light cuts them, by the scene's depth in the picture's alpha | the Research Hall with the Astral Clocktower, and the cutscenes whose area file asks for them |
+| Skin lighting | the light on skin in a target of its own, blurred across and down (`GXSssBlurX`, `GXSssBlurY`) but not over an edge of the depth, and added to the picture: light seems to spread under the skin | wherever there is a face or a hand |
+
+The light shafts' switch is a field of the block of post-process parameters,
+which the game fills in for each view and bbhost clears with the setting off.
+Skin lighting's is a switch of the scene renderer, a byte, as are screen space
+reflections' and the dynamic lights' shadows'. `engine/renderer_switches.h`
+has them and the rules: off, a switch is cleared before every view; on again,
+each renderer gets it back once, as the game's set-up gives it, and the debug
+menu's rows over the same bytes work as before. The targets are made either
+way, so a change shows in the next frame. `BBHOST_LIGHT_SHAFTS` and
+`BBHOST_SKIN_LIGHTING`, `0` or `1`, go over the settings for one run. On a
+Steam Deck the two blurs of skin lighting cost 0.07 ms a frame.
+
+## The water interaction
+
+The game can simulate waves on its water: a grid of the water's height that
+goes along with the camera, stepped 30 times a second
+(`GXWaterInteractionHeightMap`), and a map of its slopes
+(`GXWaterInteractionNormalMap`), both read by the water around the camera. The
+steps of Rom and of the spiders around it push it: of the game's 10,540 effect
+files, three hold the particle that does. The rings around a character's feet
+are an effect of another kind.
+
+No wave ever shows, in the original game either. A push goes to the water
+surfaces whose box it touches, and each surface is registered while its model
+is being made, with a box the model works out only later: an empty one. The
+function that would put the right box in its place is in the program, and
+nothing calls it. So the height is 0 everywhere, and the water's shaders weigh
+the slopes by ten times the height: not at all.
+
+bbhost holds the simulation off (`engine/renderer_switches.h`). The water then
+reads a 2x2 grid in its place, the game's own, which holds the same 0, so the
+picture is the same to the bit; the three height maps and the map of slopes,
+64 MiB, are not made, and their passes not drawn, which were 0.58 ms a frame in
+the Forbidden Woods and 0.33 ms at Rom's lake on a Steam Deck. With
+`BBHOST_WATER_INTERACTION=1` it runs as the game has it (its steps held to 30 a
+second at any frame rate: `decomp/gx/water_gate.cpp`), and the exit report
+counts them.
+
 ## Screen space reflections
 
 The game shipped with its reflection pass switched off. **Screen space

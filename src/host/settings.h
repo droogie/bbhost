@@ -102,6 +102,8 @@ struct HostSettings {
     bool depth_of_field = true;
     bool chromatic_aberration = true;
     bool vignette = true;
+    bool light_shafts = true;   // YEBIS's beams of light where the area has them on
+    bool skin_lighting = true;  // the light on skin spread under it (the renderer's SSS)
     float bloom = 1.0f;         // 1.0 the area's own glare, 0 none
     float saturation = 1.0f;    // 1.0 the area's own, 0 black and white, 2 twice
     float fog = 1.0f;           // 1.0 the area's own opacities, 0 clear

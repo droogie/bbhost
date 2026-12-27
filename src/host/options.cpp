@@ -144,6 +144,8 @@ enum SettingId {
     kChromaticAberration,
     kBloom,
     kVignette,
+    kLightShafts,
+    kSkinLighting,
     kShadowDistance,
     kDynamicShadows,
     kShadowResolution,
@@ -501,6 +503,19 @@ Setting g_set[kSettingCount] = {
      "The glow around bright light. 100 is the game's own; lower dims it.", false},
     {"vignette", "Vignette", {"Off", "On"}, 1,
      "The darkened frame edges some areas use.", false},
+    // Two effects of the game's that the performance patch, always on from
+    // v0.2.27 to v0.3.1, had taken out: YEBIS's light shafts by the
+    // post-process block's switch, skin lighting by the renderer's
+    // (engine/graphics_patch.cpp, engine/renderer_switches.h).
+    {"light_shafts", "Light shafts", {"Off", "On"}, 1,
+     "Beams of light spreading from something bright, as around the great clock of the Astral Clocktower. The game uses them in "
+     "the Research Hall and its clocktower and in some cutscenes; elsewhere this changes nothing. Off is a little faster "
+     "there. Changes at once.",
+     false},
+    {"skin_lighting", "Skin lighting", {"Off", "On"}, 1,
+     "Light spreads softly under the skin of faces and hands, as it does in life, instead of stopping hard where a shadow "
+     "begins (subsurface scattering). Off is a little faster everywhere. Changes at once.",
+     false},
     // The area's shadow cascades, stretched past the first split: 1 + 0.2 a
     // step, so the game's slider row (0..10) is the same setting.
     {"shadow_distance", "Shadow distance",
@@ -582,10 +597,10 @@ Setting g_set[kSettingCount] = {
     // The game's screen space reflections, off as it shipped
     // (engine/patch_manifest.cpp ssr_manifest): its reflection pass at the
     // game's own half size. On while the game runs puts the patch in and
-    // makes the scene's targets again; off clears the pass's switch each view
-    // (engine/graphics_patch.cpp). The first time, a bbhost.toml that turned
-    // the old patch file on ([patches] screen-space-reflections) seeds it
-    // (host_options_load).
+    // makes the scene's targets again; the pass itself is a switch of the
+    // renderer's (engine/renderer_switches.h). The first time, a bbhost.toml
+    // that turned the old patch file on ([patches] screen-space-reflections)
+    // seeds it (host_options_load).
     // bbhost's own pass (host/ssr_pass.cpp, 2026-12-17) was the setting for a
     // day: it did not reflect properly (Kyo, 2026-12-18), so the game's pass is
     // the setting again; BBHOST_SSR_OWN=1 runs bbhost's in its place.
@@ -786,12 +801,13 @@ Setting g_set[kSettingCount] = {
      "The three logos before the title screen, and the warning that the last session did not end with Exit Game.", true},
     // Kyo's Giga Performance Patch's post-effects (engine/patch_manifest.cpp's
     // performance-mode): its YEBIS sites put in or taken out while the game
-    // runs (apply), SSAO, anti-aliasing, motion blur, chromatic aberration and
-    // the dynamic lights' shadows through their settings' own switches
-    // (engine/graphics_patch.cpp). Its shadow map sizes (Shadow resolution
-    // Default's place) are made again with it (live_shadows_request).
+    // runs (apply), SSAO, anti-aliasing, motion blur, chromatic aberration,
+    // light shafts, skin lighting and the dynamic lights' shadows through
+    // their settings' own switches (engine/graphics_patch.cpp). Its shadow map
+    // sizes (Shadow resolution Default's place) are made again with it
+    // (live_shadows_request).
     {"performance_mode", "Performance mode", {"Off", "On"}, 0,
-     "Every post-effect and YEBIS pass off for frame rate: SSAO, motion blur, anti-aliasing, depth of field, chromatic aberration, bloom, and the dynamic lights' shadows (lamps, torches, the lantern; the sun's and the moon's stay). The map's fog stays. Changes at once, with Shadow resolution at Default its smaller shadow maps too.", false},
+     "Every post-effect and YEBIS pass off for frame rate: SSAO, motion blur, anti-aliasing, depth of field, chromatic aberration, bloom, light shafts, skin lighting, and the dynamic lights' shadows (lamps, torches, the lantern; the sun's and the moon's stay). The map's fog stays. Changes at once, with Shadow resolution at Default its smaller shadow maps too.", false},
     // The old switch for the developers' debug menu, which the Debug Menu
     // plugin replaced (engine/debug_menu.h): no row shows it, and an "On" an
     // older bbhost saved turns the plugin on once (main.cpp).
@@ -945,6 +961,7 @@ const Row g_rows[] = {
     {Row::Section, "EFFECTS"},
     {Row::Option, nullptr, kSsr},
     {Row::Option, nullptr, kSsrQuality},  // (shown while Screen space reflections is on: row_hidden)
+    {Row::Option, nullptr, kSkinLighting},
     {Row::Option, nullptr, kSsao},
     {Row::Option, nullptr, kAoStrength},
     {Row::Option, nullptr, kMotionBlur},
@@ -954,6 +971,7 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kDepthOfField},
     {Row::Option, nullptr, kChromaticAberration},
     {Row::Option, nullptr, kVignette},
+    {Row::Option, nullptr, kLightShafts},
     {Row::Option, nullptr, kBloom},
     {Row::Option, nullptr, kSaturation},
     {Row::Option, nullptr, kFog},
@@ -1305,24 +1323,20 @@ bool output_of(unsigned* w, unsigned* h) {
 }
 
 // The scene's targets as the settings now want them, while the game runs:
-// Screen space reflections' patch in once it is on, at the Reflection
-// quality's size (off clears its pass's switch each view,
-// engine/graphics_patch.cpp, and the patch stays until the next start; a
-// quality changed while it is in makes it again), HD motion blur's sizes and the velocity map's format and size
-// made again from the settings (engine/patch_manifest.cpp) - and the targets
-// made again at the same size when the game's code changed for them, or when
-// reflections were turned on (`ssr_on`: the patched setup sets their switch).
-void targets_follow_settings(const char* what, bool ssr_on) {
+// Screen space reflections' patch in once they are on, at the Reflection
+// quality's size (it stays until the next start: the pass itself is a switch
+// of the renderer's, engine/renderer_switches.h; a quality changed while it is
+// in makes it again), HD motion blur's sizes and the velocity map's format and
+// size made again from the settings (engine/patch_manifest.cpp) - and the
+// targets made again at the same size when the game's code changed for them.
+void targets_follow_settings(const char* what) {
     const HostSettings hs = host_settings();
     bool rebuild = false, changed = false;
     std::string why;
     const bool ssr_in = patch_manifest_live_state("ssr").applied;
-    if (ssr_on && hs.ssr) {
-        // Made from the settings now, so at the quality chosen since the start.
-        if (!ssr_in && patch_manifest_refresh_live("ssr", true, &changed, &why)) graphics_ssr_live_in();
-        rebuild = true;
-    } else if (ssr_in && patch_manifest_refresh_live("ssr", true, &changed, &why)) {
+    if ((ssr_in || hs.ssr) && patch_manifest_refresh_live("ssr", true, &changed, &why)) {
         rebuild |= changed;
+        if (!ssr_in) graphics_ssr_live_in();
     }
     if (patch_manifest_refresh_live("hd-motion-blur", hs.hd_motion_blur, &changed, &why)) rebuild |= changed;
     if (patch_manifest_refresh_live("velomap-16f", true, &changed, &why)) rebuild |= changed;
@@ -1417,7 +1431,7 @@ void apply(int id) {
             static int was = -1;
             if (was >= 0 && was != s.index && live_resolution_available()) {
                 host_window_recreate_swapchain();
-                targets_follow_settings(s.label, false);
+                targets_follow_settings(s.label);
             }
             const bool turned_on = was >= 0 && was != s.index && reads_on(s, s.index);
             const bool turned_off = was >= 0 && was != s.index && !reads_on(s, s.index);
@@ -1476,7 +1490,7 @@ void apply(int id) {
                 std::fill(std::begin(was), std::end(was), -1);
                 seeded = true;
             }
-            if (was[id] >= 0 && was[id] != s.index && live_resolution_available()) targets_follow_settings(s.label, id == kSsr && s.index == 1);
+            if (was[id] >= 0 && was[id] != s.index && live_resolution_available()) targets_follow_settings(s.label);
             was[id] = s.index;
             // An upscaler chosen or not moves the game's size (the window's
             // with one and a smaller Resolution): Fullscreen's display mode
@@ -1524,12 +1538,14 @@ void apply(int id) {
         case kTextureQuality:  // the textures follow them at the next submission (host/textures.cpp)
         case kSfxTextureQuality:
         case kAnisotropicFiltering:
-            break;  // the settings object carries them (host/settings.h)
-        case kSsao:
+        case kSsao:  // the renderers and the post-process block follow them (engine/graphics_patch.cpp)
         case kMotionBlur:
         case kAntiAlias:
         case kDepthOfField:
         case kChromaticAberration:
+        case kLightShafts:
+        case kSkinLighting:
+            break;  // the settings object carries them (host/settings.h)
         case kResolution: {
             unsigned w = 0, h = 0;
             // A change the player made asks to be kept (g_res_prev set by
@@ -1544,7 +1560,7 @@ void apply(int id) {
                     // to confirm, and the entry is kept as it is (a change
                     // waiting on the dialog that never comes went on saving
                     // the old one).
-                    if (id == kResolution && live_resolution_available()) {
+                    if (live_resolution_available()) {
                         live_resolution_rebuild();
                         res_keep();
                     }
@@ -1754,6 +1770,8 @@ void rebuild_settings() {
     h.depth_of_field = on_of(kDepthOfField);
     h.chromatic_aberration = on_of(kChromaticAberration);
     h.vignette = on_of(kVignette);
+    h.light_shafts = on_of(kLightShafts);
+    h.skin_lighting = on_of(kSkinLighting);
     h.bloom = static_cast<float>(index_of(kBloom)) / 100.0f;
     h.saturation = static_cast<float>(index_of(kSaturation)) / 50.0f;  // 50 the area's own
     h.fog = static_cast<float>(index_of(kFog)) / 100.0f;
@@ -2201,7 +2219,9 @@ void host_options_load() {
                                   {"BBHOST_MOTION_BLUR", kMotionBlur},
                                   {"BBHOST_ANTI_ALIAS", kAntiAlias},
                                   {"BBHOST_DEPTH_OF_FIELD", kDepthOfField},
-                                  {"BBHOST_CHROMATIC_ABERRATION", kChromaticAberration}}) {
+                                  {"BBHOST_CHROMATIC_ABERRATION", kChromaticAberration},
+                                  {"BBHOST_LIGHT_SHAFTS", kLightShafts},
+                                  {"BBHOST_SKIN_LIGHTING", kSkinLighting}}) {
         if (const char* e = std::getenv(env); e && e[0]) {
             g_set[id].index = e[0] == '0' ? 0 : 1;  // these are {"Off","On"}
         }

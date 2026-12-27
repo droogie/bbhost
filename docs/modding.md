@@ -427,9 +427,10 @@ Increased Graphics Heap Sizes (bbhost grows that heap for the render size),
 Faster loading screens (bbhost runs loading screens unpaced), Skip Intro
 (Skip company logos, built into bbhost) and Unlock Game Region (System >
 Language lists all 21 text languages on every disc, built into bbhost
-without changing the region, so online play keeps working), and the Intel
-Black Tonemap Fix (its bytes are the built-in performance patch's, always on),
-The Old Hunters (built in and always on: the game is the edition that
+without changing the region, so online play keeps working), the Intel
+Black Tonemap Fix (it kept a light that points straight up or down from going
+out on Intel processors; bbhost makes such a light's direction right on every
+processor, `src/engine/light_angles.h`), The Old Hunters (built in and always on: the game is the edition that
 includes it) and Modern Movement's hold D-pad Down for the first quick item
 (built in, on; the NR ports' Controls carry their own copy, which it steps
 aside for)
@@ -442,13 +443,19 @@ wants one keeps its file in their own patches folder.
 
 The Performance patch (Kyo's Performance Patch v3, Velomap and Decals On) is
 built in and always on (`performance = false` under `[patches]` leaves it
-out, for a test). It writes the list's sites but five: its camera blur's
+out, for a test). It writes the list's sites but fourteen: its camera blur's
 force and its Model detail force (the Motion blur and Model detail settings
-decide those), and, since v0.2.35, the three that turned the scene
+decide those); since v0.2.35, the three that turned the scene
 renderer's own depth and G-buffer copies into NOPs (`0x26a10c0`,
 `0x26a2829`, `0x26a283f`): SSAO, the sun's shadows, the decals and depth of
 field read what those copy, in the views drawn in the renderer's modes that
-make them (the world's view fills the same targets with copies of its own).
+make them (the world's view fills the same targets with copies of its own);
+and, since v0.3.2, the nine that took effects of the game's out: its light
+shafts and skin lighting, which are settings under Graphics > EFFECTS now
+([rendering.md](rendering.md#light-shafts-and-skin-lighting)), the swell of one
+chalice dungeon's sea, a light scattering whose strength is 0 in every area,
+and the water interaction, which bbhost holds off itself
+([rendering.md](rendering.md#the-water-interaction)).
 
 | File | Patch |
 |---|---|

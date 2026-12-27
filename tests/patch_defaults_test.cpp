@@ -134,11 +134,23 @@ int main() {
     // scene's render, which the list turned into NOPs. Without them SSAO,
     // depth of field and the passes after the G-buffer read a target nothing
     // wrote that frame.
+    // Nor does one take an effect of the game's out (engine/renderer_switches.h):
+    // the places where the scene renderer's set-up turns the reflections'
+    // neighbours on, the skin's target and the debug menu's "Force Disable" of
+    // it, the sea wave's threshold, YEBIS's light shafts.
     {
         const std::vector<patch_file::Site> perf = {
 #include "engine/performance_v3_sites.inc"
         };
         constexpr std::uint64_t kCopyCalls[] = {0x026a10c0, 0x026a2829, 0x026a283f};  // 5-byte calls each
+        struct Span {
+            std::uint64_t at, bytes;
+            const char* what;
+        };
+        constexpr Span kEffects[] = {{0x026c4659, 8, "the sea waves' switch"},          {0x026c4c68, 8, "skin lighting's switch"},
+                                     {0x026c4fd0, 8, "the water interaction's switch"}, {0x026c513f, 8, "the light scattering's switch"},
+                                     {0x026c4bf8, 4, "skin lighting's target"},         {0x058b0870, 1, "skin lighting's Force Disable"},
+                                     {0x026a9579, 4, "the sea waves' threshold"},       {0x00fd3420, 0xa4, "the light shafts' enable"}};
         int over = 0;
         for (const patch_file::Site& s : perf) {
             CHECK(s.expect.size() == s.bytes.size() && !s.bytes.empty());
@@ -150,8 +162,16 @@ int main() {
                 }
             }
         }
+        for (const patch_file::Site& s : perf) {
+            for (const Span& e : kEffects) {
+                if (s.address < e.at + e.bytes && e.at < s.address + s.bytes.size()) {
+                    std::printf("  performance site %s (0x%llx) writes %s\n", s.id.c_str(), static_cast<unsigned long long>(s.address), e.what);
+                    ++over;
+                }
+            }
+        }
         CHECK(over == 0);
-        CHECK(perf.size() == 172);  // the list's 177 less the camera blur's force, Model detail's and the three copies
+        CHECK(perf.size() == 163);  // the list's 177 less the camera blur's force, Model detail's, the three copies and the effects' nine
     }
 
     // What a player starts from turns nothing on.

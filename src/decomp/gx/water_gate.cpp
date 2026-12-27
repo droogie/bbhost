@@ -65,6 +65,10 @@
 // keeps 30 a second while the camera crosses; it takes that frame's impulses
 // as any step does.
 //
+// Neither runs by default: bbhost holds the water interaction off, since no
+// impulse of the game's ever reaches a surface (engine/renderer_switches.h,
+// docs/rendering.md). BBHOST_WATER_INTERACTION=1 has them run.
+//
 // BBHOST_WATER_GATE=0: the game's update and task, every frame.
 #include "decomp/gx/water_gate.h"
 

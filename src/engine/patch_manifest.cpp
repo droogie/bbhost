@@ -240,9 +240,10 @@ std::string old_hunters_missing() {
 // anti-aliasing and the dynamic lights' shadows are cleared on each renderer
 // by the settings' own switches over the same bytes instead
 // (engine/graphics_patch.cpp settings_changed), which follow a change while
-// the game runs; the motion blur's stays here (the velocity map's, kept for an
-// upscaler). The directional shadow (+0x296c, the sun's and the moon's: the
-// buildings' shadows) stays. YEBIS's apply (sub_25d5f80) jumps past depth of
+// the game runs, and with them the light shafts and the skin's lighting; the
+// motion blur's stays here (the velocity map's, kept for an upscaler). The
+// directional shadow (+0x296c, the sun's and the moon's: the buildings'
+// shadows) stays. YEBIS's apply (sub_25d5f80) jumps past depth of
 // field's parameters (0x25d7bbc; its switch, read before them, is cleared each
 // view by the settings, engine/graphics_patch.cpp) and reads GlareShape as 0,
 // no bloom (0x25d72f0) - code read each frame, so put in and taken out while
@@ -256,7 +257,7 @@ Manifest performance_mode_manifest() {
     m.title = "Performance mode";
     m.eboot = kEboot109Sha256;
     m.description = "every post-effect and YEBIS pass off: SSAO, motion blur, anti-aliasing, depth of field, chromatic "
-                    "aberration, bloom and the dynamic lights' shadows";
+                    "aberration, bloom, light shafts, skin lighting and the dynamic lights' shadows";
     m.option = "startup.performance_mode";
     m.order = 11;
     const std::vector<std::uint8_t> one = {0x01}, zero = {0x00};
@@ -289,7 +290,13 @@ Manifest performance_mode_manifest() {
 // (the file cache's access-time skips, a condition wait made a `ret`, a cave
 // calling with a misaligned stack, the assert and DL_PANIC suppression). It is
 // kept byte for byte as players have run it, until each part is done
-// natively - all but those copies, since v0.2.35. They were three calls of
+// natively - all but those copies, since v0.2.35, and the nine sites that took
+// effects of the game's out: YEBIS's light shafts (s016, s017) and skin
+// lighting (s148 its target's format, s149, s173), which are settings now, on
+// as the game has them; the sea waves of one chalice dungeon (s128, s141); the
+// renderer's light scattering (s151), whose blend is 0 in every area; and the
+// water interaction (s150), which engine/renderer_switches.h holds off itself.
+// The copies were three calls of
 // GX's texture copy (sub_268f180) in the scene renderer (sub_26a0a30) made
 // NOPs: the scene's depth into DepthRenderTarget (+0xf48, the engine's own
 // name), which SSAO, the sun's screen-space shadows, the half- and quarter-size
@@ -335,20 +342,22 @@ Manifest fov_uncap_manifest() {
     return m;
 }
 
-// ssr, Screen space reflections (graphics.ssr): Kyo's 1.09 patch from his
-// shadPS4 list ("Enable Screen Space Reflections (READ NOTE)"), site for site,
-// which was patches/screen-space-reflections.toml. The scene context's
-// reflection pass on (its targets made and the pass run) - its ray march's step
-// scale at 0x12a8cfd left at the game's 1.0 (the list's 0.0 is dearer: 7.8 ms
-// a frame at 1080p on the Radeon 8060S against 4.2; BBHOST_SSR_STEP=list) - its two targets at a quarter
-// of the render size (Reflection quality Quarter, the default) or the game's
-// half (Half), in format 10 instead of r12d's, and the depth renders it reads at the
-// game's own half and quarter sizes - four sites that write the game's code
-// back over a performance patch's fixed sizes - as 32-bit float (0x125b1bf:
-// 0x14 -> 0x28). Two calls and two bytes as shipped (0x26a10c0, 0x26a2829,
-// 0x26c3d7d, 0x26c4fd7) undo the performance patches' changes to what it
-// reads. It loads after every patch file, so its bytes win. Its Fade To Viewer
-// goes to -10000 with it (the last two sites).
+// ssr, Screen space reflections (graphics.ssr): how the game's reflection pass
+// looks, from Kyo's 1.09 patch ("Enable Screen Space Reflections"), which was
+// patches/screen-space-reflections.toml. Its ray march's step scale at
+// 0x12a8cfd is left at the game's 1.0 (the patch's 0.0 is dearer: 7.8 ms a
+// frame at 1080p on the Radeon 8060S against 4.2; BBHOST_SSR_STEP=list), its
+// two targets are a quarter of the render size (Reflection quality Quarter,
+// the default) or the game's half (Half), in format 10 instead of r12d's, and
+// the depth renders it reads are at the game's own half and quarter sizes -
+// four sites that write the game's code back over a performance patch's fixed
+// sizes - as 32-bit float (0x125b1bf: 0x14 -> 0x28). It loads after every
+// patch file, so its bytes win. Its Fade To Viewer goes to -10000 with it (the
+// last two sites).
+//
+// The pass itself is a switch of the scene renderer's
+// (engine/renderer_switches.h). Kyo's patch turned it on by making another
+// switch's `mov byte [r13+0x2977], 1` at 0x26c4fd0 write +0x2974 instead.
 Manifest ssr_manifest();
 
 }  // namespace
@@ -366,16 +375,12 @@ Manifest ssr_manifest() {
     m.name = "ssr";
     m.title = "Screen space reflections";
     m.eboot = kEboot109Sha256;
-    m.description = "the reflection pass on, the depth renders it reads at the game's own sizes";
+    m.description = "the reflection pass's size and format, the depth renders it reads at the game's own sizes";
     m.option = "graphics.ssr";
     m.order = 9000;
     auto site = [&](const char* id, std::uint64_t at, std::vector<std::uint8_t> expect, std::vector<std::uint8_t> bytes) {
         m.sites.push_back(Site{id, at, std::move(expect), std::move(bytes), true, {}});
     };
-    site("enable-a", 0x026c4fd7, {0x01}, {0x01});
-    site("enable-b", 0x026c4fd3, {0x77}, {0x74});        // ja -> je
-    site("enable-c", 0x026c3d2f, {0x74, 0x53}, {0x90, 0x90});  // je 0x26c3d84 -> nops
-    site("enable-d", 0x026c3d7d, {0x01}, {0x01});
     const std::vector<std::uint8_t> half_w = {0x8b, 0x03, 0xd1, 0xe8, 0x89, 0x04, 0x24},
                                     half_h = {0x8b, 0x43, 0x04, 0xd1, 0xe8, 0x89, 0x44, 0x24, 0x04},
                                     quarter_w = {0x8b, 0x03, 0xc1, 0xe8, 0x02, 0x89, 0x04, 0x24},
@@ -396,8 +401,6 @@ Manifest ssr_manifest() {
         std::memcpy(b, &step, 4);
         site("step-scale", 0x012a8cfd, {0x00, 0x00, 0x80, 0x3f}, {b[0], b[1], b[2], b[3]});
     }
-    site("call-a", 0x026a10c0, {0xe8, 0xbb, 0xe0, 0xfe, 0xff}, {0xe8, 0xbb, 0xe0, 0xfe, 0xff});
-    site("call-b", 0x026a2829, {0xe8, 0x52, 0xc9, 0xfe, 0xff}, {0xe8, 0x52, 0xc9, 0xfe, 0xff});
     site("size-a", 0x026c429a, {0x44, 0x89, 0xe1}, {0x6a, 0x0a, 0x59});  // mov ecx, r12d -> push 10; pop rcx
     if (host_settings().ssr_half) {
         site("size-b", 0x026c42b4,

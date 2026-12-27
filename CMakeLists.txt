@@ -1578,6 +1578,11 @@ if(UNIX)
   add_executable(unread_maps_test tests/unread_maps_test.cpp)
   target_include_directories(unread_maps_test PRIVATE src)
   add_test(NAME unread_maps_test COMMAND unread_maps_test)
+  # The renderer's switches that settings turn (engine/renderer_switches.h), against a plain model of the rules.
+  add_executable(renderer_switches_test tests/renderer_switches_test.cpp)
+  target_include_directories(renderer_switches_test PRIVATE src)
+  target_link_libraries(renderer_switches_test PRIVATE Threads::Threads)
+  add_test(NAME renderer_switches_test COMMAND renderer_switches_test)
   # The scene's copy, left out of the views nobody reads it in (engine/scene_copy.h): the rule over views
   # recorded and played in every order, against a model of the texture's contents.
   add_executable(scene_copy_test tests/scene_copy_test.cpp src/engine/scene_copy.cpp)
