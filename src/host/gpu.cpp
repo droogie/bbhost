@@ -5888,10 +5888,10 @@ bool init_locked() {
             const char* e = std::getenv("BBHOST_MULTI_DRAW");
             one_call = qm.multiDraw && pm.maxMultiDrawCount >= draw_runs::kMostRanges && !(e && e[0] == '0');
         }
-        const memory_policy::Policy& mp = host_gpu_memory_policy();
-        g.mesh_runs = draw_runs::mode_for(std::getenv("BBHOST_MESH_RUNS"), mp.device == memory_policy::Device::kIntegrated, mp.windows_host, one_call);
+        const bool integrated = memory_policy::is_integrated(host_gpu_memory_policy().device);
+        g.mesh_runs = draw_runs::mode_for(std::getenv("BBHOST_MESH_RUNS"), integrated);
         // And the walls of the pass they are drawn in ahead of it, by their depth alone (BBHOST_DEPTH_FIRST=0|1, =compare checked).
-        g.depth_first = depth_first::mode_for(std::getenv("BBHOST_DEPTH_FIRST"), mp.device == memory_policy::Device::kIntegrated, mp.windows_host);
+        g.depth_first = depth_first::mode_for(std::getenv("BBHOST_DEPTH_FIRST"), integrated, g_vendor.load() == 0x1002);
         multi_draw = g.asks_meshes() && one_call;
         // GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear: z clipped at
         // -w, not 0 - the point lights' cube shadows' casters): VK_EXT_depth_clip_control's

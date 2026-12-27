@@ -38982,8 +38982,8 @@ bool read_recipe_file(const std::string& path, std::uint32_t& run, recipe_file::
 // tools/pipeline_list.py made, read where it exists) adds the recipes this
 // player's manifest lacks, behind those: a first start has them too. Of the
 // recipes it holds for one of the lit scene's two formats alone (Colour
-// precision, the smaller one by itself on a smaller integrated GPU) it adds
-// those of the format this start has.
+// precision, the smaller one by itself on an integrated GPU) it adds those of
+// the format this start has.
 void pipeline_manifest_load(const std::string& path, const std::string& list_path) {
     if (!pipeline_manifest_on() || path.empty()) return;
     g_pmanifest.loaded_at = std::chrono::steady_clock::now();

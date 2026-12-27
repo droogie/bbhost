@@ -746,18 +746,15 @@ void pieces() {
     }
 }
 
-// Who cuts the meshes: the switch on any device, and without it a smaller integrated GPU under Linux that can draw what is left
-// of one in one call.
+// Who cuts the meshes: the switch on any device, and without it an integrated GPU.
 void modes() {
     using draw_runs::mode_for;
-    for (u32 k = 0; k < 8; ++k) {
-        const bool small = k & 1, windows = k & 2, one_call = k & 4;
-        CHECK(mode_for("0", small, windows, one_call) == 0);
-        CHECK(mode_for("1", small, windows, one_call) == 1);
-        CHECK(mode_for("2", small, windows, one_call) == 2);
-        CHECK(mode_for("x", small, windows, one_call) == 0);
-        const int unset = small && !windows && one_call ? 1 : 0;
-        CHECK(mode_for(nullptr, small, windows, one_call) == unset && mode_for("", small, windows, one_call) == unset);
+    for (const bool integrated : {false, true}) {
+        CHECK(mode_for("0", integrated) == 0);
+        CHECK(mode_for("1", integrated) == 1);
+        CHECK(mode_for("2", integrated) == 2);
+        CHECK(mode_for("x", integrated) == 0);
+        CHECK(mode_for(nullptr, integrated) == (integrated ? 1 : 0) && mode_for("", integrated) == (integrated ? 1 : 0));
     }
 }
 

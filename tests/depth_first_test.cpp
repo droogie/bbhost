@@ -340,13 +340,13 @@ void by_hand() {
 }
 
 void modes() {
-    CHECK(mode_for(nullptr, true, false) == kOn, "unset, a small integrated GPU under Linux has it on");
-    CHECK(mode_for(nullptr, false, false) == kOff && mode_for(nullptr, true, true) == kOff && mode_for("", true, true) == kOff, "and no other");
-    for (const bool small : {false, true}) {
-        for (const bool windows : {false, true}) {
-            CHECK(mode_for("0", small, windows) == kOff && mode_for("1", small, windows) == kOn, "0 and 1 say it for any");
-            CHECK(mode_for("compare", small, windows) == kCompare && mode_for("2", small, windows) == kCompare, "and so does compare");
-            CHECK(mode_for("no", small, windows) == kOff, "anything else is off");
+    CHECK(mode_for(nullptr, true, true) == kOn && mode_for("", true, true) == kOn, "unset, AMD's integrated GPUs have it on");
+    CHECK(mode_for(nullptr, true, false) == kOff && mode_for(nullptr, false, true) == kOff && mode_for("", false, false) == kOff, "and no other");
+    for (const bool integrated : {false, true}) {
+        for (const bool amd : {false, true}) {
+            CHECK(mode_for("0", integrated, amd) == kOff && mode_for("1", integrated, amd) == kOn, "0 and 1 say it for any");
+            CHECK(mode_for("compare", integrated, amd) == kCompare && mode_for("2", integrated, amd) == kCompare, "and so does compare");
+            CHECK(mode_for("no", integrated, amd) == kOff, "anything else is off");
         }
     }
 }

@@ -876,27 +876,28 @@ to 0.26 in four places, for the same picture. `BBHOST_SCREEN_PASS=0` draws it
 over the whole buffer, as before.
 **Scenery outside the view.** The game leaves out the objects its camera cannot
 see and draws every other one whole: of a street that is one mesh, the part
-behind the player and beside the screen goes through the vertex shader too. On a
-smaller integrated GPU under Linux whose driver has `VK_EXT_multi_draw` (a Steam
-Deck) the draws into the G-buffer leave such parts out; `BBHOST_MESH_RUNS=1` has
-any GPU do it and `=0` none. A mesh's index list is cut once into runs of 128
-triangles, each with the box its vertices lie in (`host/mesh_runs.h`), and a
-draw is given the runs whose box is not wholly past one side of the screen, in
-one call where the device has `VK_EXT_multi_draw`. Where a vertex ends up is
-read out of the vertex shader: its translation is followed back from the
-position it puts out to the constants and the vertex that position is made of
-(`host/vertex_affine.h`). A shader that does anything but multiply the vertex by
-matrices - it bends a mesh over bones, or waves it in the wind, or writes to
-memory - has its meshes drawn whole. The matrices are worked out of the
-constants the draw itself is given, so it holds for a plugin's camera as for the
-game's. Of an object the game draws in several copies at once, each copy is
-looked at by itself: the shader finds a copy's matrix by the copy's number, and
-so does this. A triangle wholly past one side of the screen covers no pixel, so the
-picture stays the same and the GPU is spared vertices it would have thrown away.
-A draw recorded ahead of its place notes which constant buffers its choice rests
-on, and is drawn whole after all if one of them has been written since. Draws
-with an edited shader or a plugin's look are never cut. The exit report says how
-much was left out, and why the other draws were drawn whole.
+behind the player and beside the screen goes through the vertex shader too. On
+an integrated GPU (a Steam Deck, a laptop's Radeon) the draws into the G-buffer
+leave such parts out; `BBHOST_MESH_RUNS=1` has any GPU do it and `=0` none. A
+mesh's index list is cut once into runs of 128 triangles, each with the box its
+vertices lie in (`host/mesh_runs.h`), and a draw is given the runs whose box is
+not wholly past one side of the screen, in one call where the device has
+`VK_EXT_multi_draw` and in one for each run where it has not (AMD's driver for
+Windows). Where a vertex ends up is read out of the vertex shader: its
+translation is followed back from the position it puts out to the constants and
+the vertex that position is made of (`host/vertex_affine.h`). A shader that does
+anything but multiply the vertex by matrices - it bends a mesh over bones, or
+waves it in the wind, or writes to memory - has its meshes drawn whole. The
+matrices are worked out of the constants the draw itself is given, so it holds
+for a plugin's camera as for the game's. Of an object the game draws in several
+copies at once, each copy is looked at by itself: the shader finds a copy's
+matrix by the copy's number, and so does this. A triangle wholly past one side
+of the screen covers no pixel, so the picture stays the same and the GPU is
+spared vertices it would have thrown away. A draw recorded ahead of its place
+notes which constant buffers its choice rests on, and is drawn whole after all
+if one of them has been written since. Draws with an edited shader or a plugin's
+look are never cut. The exit report says how much was left out, and why the
+other draws were drawn whole.
 Of the triangles of the meshes asked about, 22 to 47% were left out where a
 Steam Deck stood in five places of the game. Uncapped, two runs with and two
 without in turn, it made 1.8% more frames in Central Yharnam, 2.0% in Old
@@ -906,21 +907,24 @@ in the Cathedral Ward at 1280x800, and 1.6 to 2.4% more in the first three at
 by its 15 W there, so part of the work saved is saved as power: its GPU ran at a
 lower clock with it on. Objects drawn in several copies at once were still drawn
 whole then; cutting them too brought another 0.06 to 0.08 ms a frame in four
-places. In a run through twelve places with the camera turning,
-`BBHOST_MESH_RUNS=2` found none of 2.7 million cut draws to have lost anything
-that would have been seen. Other GPUs have not been measured yet.
+places. A Radeon 680M under Windows made 3.1, 3.5, 2.4 and 5.1% more frames at
+1280x800 in four places. An RTX 3070 Ti at 3840x2160 gained nothing outside the
+noise, so a graphics card draws the meshes whole. In runs through twelve places
+with the camera turning, `BBHOST_MESH_RUNS=2` found none of the cut draws to
+have lost anything that would have been seen: 2.7 million on the Deck, 1.3
+million on the Radeon and 4.4 million on the RTX 3070 Ti.
 
 **The walls first.** The game sends what its camera sees in an order of its own,
 and much of what is drawn is covered again by something nearer: in Old Yharnam
 the main geometry pass shades every pixel three times over. A pixel that is
 hidden from the start costs next to nothing, because the GPU tests its depth
-before it shades it. So on a smaller integrated GPU under Linux (a Steam Deck)
-the depth of the walls and floors is drawn ahead of the pass, without shading
-anything; `BBHOST_DEPTH_FIRST=1` has any GPU do it and `=0` none. What counts as
-a wall is told on the CPU, from the runs of 128 triangles the meshes are cut
-into (above) and the matrices of the draw: a run whose triangles fill at least
-six pixels each. Nothing is asked of the GPU for it, and nothing is taken over
-from the frame before.
+before it shades it. So on AMD's integrated GPUs (a Steam Deck, a laptop's
+Radeon) the depth of the walls and floors is drawn ahead of the pass, without
+shading anything; `BBHOST_DEPTH_FIRST=1` has any GPU do it and `=0` none. What
+counts as a wall is told on the CPU, from the runs of 128 triangles the meshes
+are cut into (above) and the matrices of the draw: a run whose triangles fill at
+least six pixels each. Nothing is asked of the GPU for it, and nothing is taken
+over from the frame before.
 The pass itself is drawn as it was, in the game's order and with the walls in
 their places, and leaves the same picture to the last bit. For that a wall may
 go first only as long as each draw up to its own lets its fragments through by
@@ -941,7 +945,8 @@ In frames, without a cap: on a Steam Deck 3 to 11% more at 960x600 (the 60 fps
 profile's settings, four places) and 1 to 3% at 1280x800, on an RTX 3070 Ti
 about 2% at 3840x2160, on a Radeon 680M under Windows about 1% at 1280x800. It
 costs the recording of some 60 more draws a frame. Compared with the pass as it
-comes, on a Steam Deck over twelve places: 17,503 passes, 0 differing.
+comes over twelve places, 0 differing: 17,503 passes on a Steam Deck, 10,504 on
+a Radeon 680M and 32,958 on an RTX 3070 Ti, these two under Windows.
 
 **Triangles the driver leaves out.** Mesa's driver for AMD cards goes on from
 there: from the RX 5000 series on, and on the Steam Deck, it has the vertex
@@ -2575,10 +2580,10 @@ another thread before the capture read it.
 | `BBHOST_MERGE_DRAWS=0`, `=compare` | the depth of field's two pairs of draws over the whole screen drawn apart, as the game asks for them (by default each pair is made one draw: **Two draws of the depth of field in one**, above). `compare` makes each one, draws both as well, into another image, and compares the two on the GPU: 0 differing belongs in the exit report's line (with `BBHOST_TOOLING=1` as well). `copy` or `mix` makes one of the two pairs alone. `BBHOST_MERGE_DRAWS_MUTANT=1` reads the added texel one to the right, which `compare` must catch |
 | `BBHOST_MOTION_TILES=0`, `=compare` | the motion blur's two draws over the whole screen (by default over the tiles something moves in, and those the second draw reads there, alone: **The motion blur, where something moves**, above). `compare` draws by tiles, and each pass whole as well, into images of its own, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_MOTION_TILES_MUTANT=1` leaves the tiles out that the second draw only reads from, which `compare` must catch; `=2` takes every second draw for one that is not as expected, so that the first is completed each time, and 0 may differ then. `BBHOST_TEST_FILTER_STEPS=1` takes the device's filter for one that goes in steps of 1/256 of a texel: only to run this, and the depth of field's first pair at a smaller 3D resolution, on a software device under the validation layer |
 | `BBHOST_GRADING_TABLE=0`, `=compare` | the colour grading's table read as the game makes it, in 32-bit floats (by default a copy of it in 16-bit fractions: **The colour grading's table**, above). `compare` draws the pass both ways and compares the two on the GPU: some pixels one step of 255 apart (a few in a billion on a Steam Deck, one in some two hundred on an NVIDIA card), and 0 by more, belong in the exit report's line (with `BBHOST_TOOLING=1` as well) |
-| `BBHOST_MESH_RUNS=0`, `=1`, `=2` | the world's meshes drawn whole, or without what of them is off the screen (**Scenery outside the view**, above: the default on a smaller integrated GPU under Linux with `VK_EXT_multi_draw`; the others draw them whole). With `2` each draw is followed by what it left out, in an occlusion query of its own and in front of everything drawn so far: 0 draws with samples on the screen belong in the exit report's line, which names the pipelines of others. `BBHOST_MESH_RUNS_MUTANT=1` takes the screen for a fifth narrower and lower than it is and `=3` for a hundredth, which `2` must catch; `=2` does not ask at a draw's place whether the constants it was cut by are still the same |
-| `BBHOST_DEPTH_FIRST=0`, `=1`, `=compare` | the main geometry pass drawn as the game has it, or with the depth of its walls ahead of it (**The walls first**, above: the default on a smaller integrated GPU under Linux). `compare` draws the pass a second time as the game has it, into images of its own, and compares all of the two bit by bit on the GPU, colours, depth and stencil: 0 differing belongs in the exit report's line, which has how many draws had walls, and which draws ended it. Not with `BBHOST_GPU_PROFILE=1` or `=2`, which record every draw at once |
+| `BBHOST_MESH_RUNS=0`, `=1`, `=2` | the world's meshes drawn whole, or without what of them is off the screen (**Scenery outside the view**, above: the default on an integrated GPU; a graphics card draws them whole). With `2` each draw is followed by what it left out, in an occlusion query of its own and in front of everything drawn so far: 0 draws with samples on the screen belong in the exit report's line, which names the pipelines of others. `BBHOST_MESH_RUNS_MUTANT=1` takes the screen for a fifth narrower and lower than it is and `=3` for a hundredth, which `2` must catch; `=2` does not ask at a draw's place whether the constants it was cut by are still the same |
+| `BBHOST_DEPTH_FIRST=0`, `=1`, `=compare` | the main geometry pass drawn as the game has it, or with the depth of its walls ahead of it (**The walls first**, above: the default on AMD's integrated GPUs). `compare` draws the pass a second time as the game has it, into images of its own, and compares all of the two bit by bit on the GPU, colours, depth and stencil: 0 differing belongs in the exit report's line, which has how many draws had walls, and which draws ended it. Not with `BBHOST_GPU_PROFILE=1` or `=2`, which record every draw at once |
 | `BBHOST_RANGE_GUARDS=0`, `=2` | the local lights' programs worked out in full for every pixel, or with each light's own branch and none round several (**Lights, where they reach**, above). A change of it makes the 84 programs' modules anew, once |
-| `BBHOST_MULTI_DRAW=0` | the runs a cut mesh is drawn as in a draw call each, as on a device without `VK_EXT_multi_draw` (with `BBHOST_MESH_RUNS=1`: such a device draws the meshes whole by default) |
+| `BBHOST_MULTI_DRAW=0` | the runs a cut mesh is drawn as in a draw call each, as on a device without `VK_EXT_multi_draw` |
 | `BBHOST_SCREEN_PASS=0` | the game's last pass over the whole display buffer instead of the picture and 16 pixels around it (**The last pass, where the picture is**, above) |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |
@@ -2649,17 +2654,19 @@ the same range in 4 bytes a pixel for 8 (`scene-colour`,
 
 | Setting | The lit scene |
 |---|---|
-| Auto (the default) | `Reduced` on a smaller integrated GPU, `Full` on everything else |
+| Auto (the default) | `Reduced` on an integrated GPU, `Full` on a graphics card |
 | Full | RGBA16F, as the game makes it |
 | Reduced | R11G11B10F: steps of 1.6% of a value, 3.1% in blue, so a slow gradient in fog or a dark sky can show them |
 
-A Steam Deck's GPU reads and writes the computer's own memory, and there
-`Reduced` saves 0.16 ms a frame: 1.8% more frames over five places. From
-v0.2.27 to v0.3.1 everybody had it. A change makes the scene's targets again
-while the game runs; a plugin's 8-bit colour (`scene_colour_bits`) goes over
-it, and `BBHOST_COLOUR_PRECISION=auto`, `full` or `reduced` over the setting
-for one run. The pipeline list a release carries has the pipelines for both
-formats, and a start builds those of its own ([full-tour.md](full-tour.md)).
+An integrated GPU reads and writes the computer's own memory, and there
+`Reduced` tells most: 1.8% more frames on a Steam Deck over five places (0.16 ms
+a frame), 3% on a Radeon 680M under Windows at 1280x800, against 1.6% on an RTX
+3070 Ti at 3840x2160. From v0.2.27 to v0.3.1 everybody had it. A change makes
+the scene's targets again while the game runs; a plugin's 8-bit colour
+(`scene_colour_bits`) goes over it, and `BBHOST_COLOUR_PRECISION=auto`, `full`
+or `reduced` over the setting for one run. The pipeline list a release carries
+has the pipelines for both formats, and a start builds those of its own
+([full-tour.md](full-tour.md)).
 
 ## Screen space reflections
 

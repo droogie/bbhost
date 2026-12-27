@@ -37,11 +37,12 @@
 namespace gpu::depth_first {
 
 // BBHOST_DEPTH_FIRST (`env`): 0 as the game draws, 1 the walls first, "compare" the pass drawn both ways and compared. Unset,
-// the smaller integrated GPUs under Linux draw them first (a Steam Deck), and the others not until they have been measured.
+// AMD's integrated GPUs draw them first, the ones it has been compared and measured on under Linux (a Steam Deck) and under
+// Windows (a Radeon 680M), and the others as the game does.
 enum Mode : int { kOff, kOn, kCompare };
-inline int mode_for(const char* env, bool small_integrated, bool windows_host) {
+inline int mode_for(const char* env, bool integrated, bool amd) {
     if (env && *env) return std::strcmp(env, "compare") == 0 || env[0] == '2' ? kCompare : env[0] == '1' ? kOn : kOff;
-    return small_integrated && !windows_host ? kOn : kOff;
+    return integrated && amd ? kOn : kOff;
 }
 
 // What a fragment that passes its draw's tests may change in its pixel, and of that, what it leaves nothing of.

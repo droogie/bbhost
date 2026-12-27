@@ -498,10 +498,10 @@ Manifest velomap_manifest() {
 // target in: 4 bytes a pixel for 8 and the same range, in steps of 1.6% (3.1%
 // in blue), and no alpha. The glow's image and skin lighting's, whose alpha
 // their passes read, keep the game's format. On a Steam Deck 0.16 ms a frame
-// less, 1.8% more frames (five places); a graphics card has the bandwidth, so
-// Auto takes it on a smaller integrated GPU alone. The Performance patch had it
-// for everybody (retired_file). Before scene-rgba8, whose byte stands over it;
-// live, the targets made again with it (host/options.cpp
+// less, 1.8% more frames (five places), 3% on a Radeon 680M; a graphics card
+// has the bandwidth, so Auto takes it on integrated GPUs alone. The Performance
+// patch had it for everybody (retired_file). Before scene-rgba8, whose byte
+// stands over it; live, the targets made again with it (host/options.cpp
 // targets_follow_settings).
 Manifest scene_colour_manifest() {
     Manifest m;
@@ -1385,7 +1385,7 @@ bool patch_manifest_refresh_live(const std::string& name, bool on, bool* changed
 
 bool patch_scene_colour_reduced() {
     const int set = host_settings().colour_precision;
-    return set == 2 || (set == 0 && host_gpu_memory_policy().device == memory_policy::Device::kIntegrated);
+    return set == 2 || (set == 0 && memory_policy::is_integrated(host_gpu_memory_policy().device));
 }
 
 bool shadow_resolution_known(bool* applied) {

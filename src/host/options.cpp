@@ -2456,9 +2456,9 @@ const char* const* value_tips(int id, bool dlss) {
         "High: the render size itself. The cleanest blur, the dearest.",
     };
     static const char* const kColourTips[] = {
-        "Auto: Reduced on smaller integrated graphics, such as the Steam Deck's, and Full on everything else.",
+        "Auto: Reduced on integrated graphics, such as the Steam Deck's, and Full on a graphics card.",
         "Full: 16 bits a colour, as the game keeps them.",
-        "Reduced: 11 bits a colour, 10 for blue. About 2% more frames on a Steam Deck.",
+        "Reduced: 11 bits a colour, 10 for blue. About 2% more frames on a Steam Deck, 3% on a laptop's Radeon.",
     };
     static const char* const kTextureTips[] = {
         "Lowest: textures at an eighth of their width and height (0.125x), a sixty-fourth of the video memory - a 1024x2048 texture is 128x256.",
