@@ -103,7 +103,8 @@ struct ListDraw {
     // The op before it in the stream is the list packet spliced just before it,
     // with nothing recorded in place between: the recorder leaves out the binds
     // that one already made (recorder.cpp replay_packet's `prev`).
-    std::uint64_t chained;
+    std::uint32_t chained;
+    std::uint32_t whole;  // its draw is drawn whole, though it was cut down to what may be on the screen (host/draw_runs.h)
 };
 // Stage 4b.2: a segment's list packets, each chained to the one before, with
 // its dynamic offsets.
@@ -112,7 +113,8 @@ struct ListRun {
     // + ListRunDraw[n]
 };
 struct ListRunDraw {
-    std::uint64_t index, id;  // the list packet, and the token it was spliced for
+    std::uint32_t index, whole;  // the list packet; ListDraw::whole
+    std::uint64_t id;            // the token it was spliced for
     std::uint32_t dyn[2];
 };
 // A plain direct or indexed draw, no query around it: what the packet before it bound is still bound.

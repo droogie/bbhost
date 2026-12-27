@@ -41,13 +41,11 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -186,29 +184,6 @@ bool proof_wanted() { return mode() != Arena::kOff || g_check; }
 std::uint64_t done_submissions() {
     return std::max({MUTANT(7) ? label_landing::landed() : label_landing::landing(), host_gpu_completed_submits_seen(),
                      host_completions::applied()});
-}
-
-// A hand-out over a record that looks still in flight, by the counts above: the GPU's own timeline read, and read
-// again for a short while. Where the GPU writes the labels (BBHOST_LABEL_LANDING=0) GX reads a
-// block's release label the moment the GPU has written it - before bbhost has looked at the timeline (the seen
-// count stays behind until it does) and a moment before the timeline's value itself moves, the label being written
-// inside the submission it ends. (Where the host writes them, the landing's count is raised before they land: no
-// need.) Waiting here is safe in any case: the new owner has written nothing yet, and once
-// the submission has run, nothing still reads what it overwrites. Past the wait, it is the violation it looks like.
-constexpr std::int64_t kCatchUpUs = 5000;
-std::atomic<std::uint64_t> g_catch_ups{0}, g_catch_up_waits{0};  // hand-outs the timeline answered; of them, those that waited
-std::uint64_t catch_up(std::uint64_t need, std::uint64_t done) {
-    if (MUTANT(8) || label_landing::on()) return done;
-    g_catch_ups.fetch_add(1, std::memory_order_relaxed);
-    done = std::max(done, host_gpu_submissions_completed());
-    if (done >= need) return done;
-    g_catch_up_waits.fetch_add(1, std::memory_order_relaxed);
-    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(kCatchUpUs);
-    while (done < need && std::chrono::steady_clock::now() < until) {
-        std::this_thread::yield();
-        done = std::max(done, host_gpu_submissions_completed());
-    }
-    return done;
 }
 
 std::uint64_t hash_of(std::uint64_t va, std::uint64_t bytes) {
@@ -417,19 +392,6 @@ bool arena_heap(std::uint64_t* lo, std::uint64_t* hi) {
     return true;
 }
 
-// The newest stamp among the live records over [start, end) (0: none).
-std::uint64_t newest_over_locked(std::uint64_t start, std::uint64_t end) {
-    std::uint64_t p0, p1, newest = 0;
-    page_range(start, end, p0, p1);
-    for (std::uint64_t p = p0; p <= p1; ++p) {
-        for (const std::uint32_t r : g_pages[p]) {
-            const Record& rec = g_records[r];
-            if (rec.live && rec.end > start && rec.start < end) newest = std::max(newest, rec.stamp);
-        }
-    }
-    return newest;
-}
-
 void arena_handout(std::uint64_t pool, std::uint64_t node, bool top) {
     if (!proof_wanted() || !node) return;
     if (!g_in_place.load(std::memory_order_relaxed) && !MUTANT(6)) {  // the proof failed: nothing more to record
@@ -453,16 +415,8 @@ void arena_handout(std::uint64_t pool, std::uint64_t node, bool top) {
         g_outside.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    std::uint64_t done = done_submissions();
-    std::unique_lock<std::mutex> lk(g_mu);
-    if (!g_released) {
-        const std::uint64_t need = newest_over_locked(start, end);
-        if (need > done) {  // looks early by the counts: what the GPU's timeline says (catch_up)
-            lk.unlock();
-            done = catch_up(need, done);
-            lk.lock();
-        }
-    }
+    const std::uint64_t done = done_submissions();
+    std::lock_guard<std::mutex> lk(g_mu);
     if (g_released) {  // the proof failed while this hand-out came in
         g_unrecorded.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -655,8 +609,6 @@ void arena_test_reset(Arena mode) {
     g_violations_bytes.store(0);
     g_samples_checked.store(0);
     g_samples_skipped.store(0);
-    g_catch_ups.store(0);
-    g_catch_up_waits.store(0);
 }
 ArenaTestCounts arena_test_counts() {
     ArenaTestCounts c;
@@ -745,9 +697,9 @@ void arena_report() {
                       v(g_unrecorded), v(g_fell[kWhyProofOff]));
     host_log("gxvk arena: the release proof: %llu hand-outs recorded (%llu from the pool's top end, %llu outside the heap), %llu alive at most; "
              "%llu handed out again before their binding's submission completed; bytes checked %llu (%llu skipped: handed out again first, or "
-             "the ring full), %llu changed under a queued draw; %llu hand-outs the GPU's timeline answered (%llu waited for it)%s",
+             "the ring full), %llu changed under a queued draw%s",
              v(g_handouts), v(g_handouts_top), v(g_outside), static_cast<ull>(live_max), v(g_violations_order), v(g_samples_checked),
-             v(g_samples_skipped), v(g_violations_bytes), v(g_catch_ups), v(g_catch_up_waits), after);
+             v(g_samples_skipped), v(g_violations_bytes), after);
     static const char* const kNoteName[kArenaNotes] = {"constant-buffer snapshots", "vertex snapshots", "GPU writes pending",
                                                        "descriptor-table reads"};
     std::string notes;

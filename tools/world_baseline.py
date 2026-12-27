@@ -299,7 +299,7 @@ def main():
     parser.add_argument("--decomp", help="BBHOST_DECOMP for the run: 1 (the pilot shader), all, or PS hashes")
     parser.add_argument("--dump-frame", type=int, help="BBHOST_DUMP_FRAME: keep the displayed frame at this flip as frame-N.ppm")
     parser.add_argument("--env", action="append", default=[], metavar="BBHOST_NAME=VALUE",
-                        help="extra BBHOST_* setting for the run (repeatable), e.g. BBHOST_ARENA_MONITOR=1")
+                        help="extra BBHOST_* setting for the run (repeatable), e.g. BBHOST_LOCK_PROFILE=1")
     parser.add_argument("--capture-count", type=int, default=1, help="capture mode: draws to capture")
     parser.add_argument("--capture-every", type=int, default=1, help="capture mode: one of every n matching draws")
     parser.add_argument("--skip-intro", action=argparse.BooleanOptionalAction, default=True,

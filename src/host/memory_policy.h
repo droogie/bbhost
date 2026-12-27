@@ -21,7 +21,7 @@
 //   the device                                  GX's buffers         imports          upload staging   idle windows
 //   a discrete GPU with room (7.5 GiB+ free)    by handle            by window        kept             let go (***)
 //   one with small video memory                 by handle, budgeted  by window        given back (**)  let go (***)
-//   one taken as tight (BBHOST_TIGHT_MEMORY=1)  today's path         whole            kept             (no windows)
+//   one taken as tight (BBHOST_TIGHT_MEMORY=1)  by handle (****)     whole            kept             (no windows)
 //   an integrated GPU with 8 GiB or more        by handle            by platform (*)  by platform (*)  let go
 //   a smaller integrated GPU (a Steam Deck)     by handle (****)     by platform (*)  by platform (*)  let go
 //   (*) by window and given back under Windows; whole and kept under Linux,
@@ -44,7 +44,8 @@
 //   1.5 s after a free, where a sixth of the time in play lies; at a load the
 //   frees fall behind its screen. Elsewhere at any check, as before
 //   (unmeasured there).
-//   (****) where the game keeps them, no copies (since v0.2.42).
+//   (****) where the game keeps them, no copies (a smaller integrated GPU
+//   since v0.2.42, tight memory since v0.3.0).
 //
 // Why: a card with room has the video memory for the copies, and with them,
 // the twins of what the GPU writes and the copies of the vertex data GX
@@ -71,7 +72,9 @@
 // nothing by reading copies in the same RAM: it reads them where they lie.
 // By handle all the same, for the drawing pool, which commits only draws whose
 // vertices are bound so and made a Steam Deck's slow frames about a fifth
-// shorter (docs/rendering.md).
+// shorter (docs/rendering.md). A graphics card taken as one with tight memory
+// holds nothing more than it must: it reads them where they lie too, by handle
+// for the same pool.
 //
 // A graphics card's class goes by its video memory alone (tight, small_vram
 // below). Until v0.2.42 one with under 12 GiB in all its heaps was taken as

@@ -34,11 +34,23 @@ void ensure_nid_map() {
 
 void register_hle_fn(const char* name, void* fn) {
     g_hle[name] = fn;
+    g_hle_raw.erase(name);
 }
 
 void register_hle_fn_raw(const char* name, void* fn) {
     g_hle[name] = fn;
     g_hle_raw.insert(name);
+}
+
+RegisteredHle registered_hle(const char* name) {
+    const auto it = g_hle.find(name);
+    return it == g_hle.end() ? RegisteredHle{} : RegisteredHle{it->second, g_hle_raw.count(name) != 0};
+}
+
+void register_hle_again(const char* name, const RegisteredHle& was) {
+    if (!was.fn) g_hle.erase(name);
+    else if (was.raw) register_hle_fn_raw(name, was.fn);
+    else register_hle_fn(name, was.fn);
 }
 
 std::string lookup_nid_name(std::string_view nid) {
@@ -50,16 +62,17 @@ std::string lookup_nid_name(std::string_view nid) {
     return it->second;
 }
 
+std::string import_name(const std::string& name, int plt_index) {
+    // JUMP_SLOT NIDs in this eboot often point into the previous strtab entry.
+    // PLT order (kPltNames) is the ground truth for which GOT the game calls.
+    if (plt_index >= 0 && plt_index < kPltNameCount && kPltNames[plt_index] && kPltNames[plt_index][0] != '\0') return kPltNames[plt_index];
+    return name;
+}
+
 std::uint64_t bind_import(const std::string& name, const std::string& nid, std::uint64_t got_va,
                          int plt_index) {
     register_hle();
-    // JUMP_SLOT NIDs in this eboot often point into the previous strtab entry.
-    // PLT order (kPltNames) is the ground truth for which GOT the game calls.
-    std::string resolved = name;
-    if (plt_index >= 0 && plt_index < kPltNameCount && kPltNames[plt_index] &&
-        kPltNames[plt_index][0] != '\0') {
-        resolved = kPltNames[plt_index];
-    }
+    const std::string resolved = import_name(name, plt_index);
     void* fn = nullptr;
     if (!resolved.empty()) {
         auto it = g_hle.find(resolved);

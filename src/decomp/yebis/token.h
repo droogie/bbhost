@@ -8,10 +8,11 @@
 // NOP {kGxBarrierMagic} at the write pointer - as the game's packet writers
 // write, after the command buffer's refill (cb, dwords, its argument, room
 // left) when there is no room - and notes it for the host lists. The
-// renderer orders its own work, and the command processor takes the token as
-// the wait it stood for. Shared by the context's drains and waits and the
-// compute clear's wait (decomp/yebis/clear.cpp), whose clear itself is a
-// token too. For leaves: no host TLS, and the counts are relaxed atomics.
+// renderer orders its own work, so the token has nothing to wait for: it is
+// counted (decomp/gx/drain_token.cpp says why it is written at all). Shared by
+// the context's drains and waits and the compute clear's wait
+// (decomp/yebis/clear.cpp), whose clear itself is a token too. For leaves: no
+// host TLS, and the counts are relaxed atomics.
 
 #include "decomp/guest.h"
 #include "hle/modules.h"

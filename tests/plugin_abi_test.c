@@ -1,11 +1,13 @@
-/* The plugin API's version 31 structures as a C compiler lays them out - the
+/* The plugin API's version 32 structures as a C compiler lays them out - the
  * layout plugins are built against, which a host may append to and never
  * move: their sizes, the places of the fields read most, and the API table's
  * version 27 calls right after version 26's camera_zoom - the frame's three,
  * then the shaders' five, followed by version 28's camera target hook and
  * version 29's world pause, controller, world state and menus, ending with
- * its cutscene(), version 30's screen_shapes(), and version 31's draws:
- * on_draw(), draw_texture_name(), draw_state() and draw_state_make().
+ * its cutscene(), version 30's screen_shapes(), version 31's draws -
+ * on_draw(), draw_texture_name(), draw_state() and draw_state_make() - and
+ * version 32's on_task() and its lines of the scripts, ending with
+ * talk_command().
  * Built as C99, so the header stays C. */
 #include "bbhost_plugin.h"
 
@@ -66,7 +68,29 @@ _Static_assert(offsetof(BbHostApi, on_draw) == offsetof(BbHostApi, screen_shapes
 _Static_assert(offsetof(BbHostApi, draw_texture_name) == offsetof(BbHostApi, on_draw) + sizeof(void*), "draw_texture_name after on_draw");
 _Static_assert(offsetof(BbHostApi, draw_state) == offsetof(BbHostApi, draw_texture_name) + sizeof(void*), "draw_state after draw_texture_name");
 _Static_assert(offsetof(BbHostApi, draw_state_make) == offsetof(BbHostApi, draw_state) + sizeof(void*), "draw_state_make after draw_state");
-_Static_assert(sizeof(BbHostApi) == offsetof(BbHostApi, draw_state_make) + sizeof(void*), "draw_state_make ends the API table");
+_Static_assert(offsetof(BbHostApi, on_task) == offsetof(BbHostApi, draw_state_make) + sizeof(void*), "on_task after draw_state_make");
+_Static_assert(offsetof(BbHostApi, event_instruction) == offsetof(BbHostApi, on_task) + sizeof(void*), "event_instruction after on_task");
+_Static_assert(offsetof(BbHostApi, event_condition) == offsetof(BbHostApi, event_instruction) + sizeof(void*),
+               "event_condition after event_instruction");
+_Static_assert(offsetof(BbHostApi, talk_function) == offsetof(BbHostApi, event_condition) + sizeof(void*), "talk_function after event_condition");
+_Static_assert(offsetof(BbHostApi, talk_command) == offsetof(BbHostApi, talk_function) + sizeof(void*), "talk_command after talk_function");
+_Static_assert(sizeof(BbHostApi) == offsetof(BbHostApi, talk_command) + sizeof(void*), "talk_command ends the API table");
+_Static_assert(sizeof(BbEventCall) == 64 && offsetof(BbEventCall, bank) == 4 && offsetof(BbEventCall, map) == 12 &&
+                   offsetof(BbEventCall, line) == 24 && offsetof(BbEventCall, args_size) == 28 && offsetof(BbEventCall, args) == 32 &&
+                   offsetof(BbEventCall, calls) == 40 && offsetof(BbEventCall, waited) == 44 && offsetof(BbEventCall, step) == 48 &&
+                   offsetof(BbEventCall, then) == 52 && offsetof(BbEventCall, skip) == 56,
+               "BbEventCall");
+_Static_assert(BB_EVENT_NEXT == 0u && BB_EVENT_AGAIN == 1u && BB_EVENT_END == 2u && BB_EVENT_RESTART == 3u, "how an event goes on");
+_Static_assert(sizeof(BbTalkValue) == 24 && offsetof(BbTalkValue, i) == 4 && offsetof(BbTalkValue, f) == 8 && offsetof(BbTalkValue, text) == 16,
+               "BbTalkValue");
+_Static_assert(sizeof(BbTalkCall) == 48 && offsetof(BbTalkCall, id) == 4 && offsetof(BbTalkCall, entity) == 8 && offsetof(BbTalkCall, count) == 12 &&
+                   offsetof(BbTalkCall, args) == 16 && offsetof(BbTalkCall, result) == 24,
+               "BbTalkCall");
+_Static_assert(BB_TALK_FLOAT == 1u && BB_TALK_INT == 2u && BB_TALK_TEXT == 3u, "a talk value's types");
+_Static_assert(offsetof(BbTask, when) == 4 && offsetof(BbTask, group) == 8 && offsetof(BbTask, step) == 8 + sizeof(void*) &&
+                   sizeof(BbTask) == 16 + sizeof(void*),
+               "BbTask");
+_Static_assert(BB_TASK_BEFORE == 0u && BB_TASK_AFTER == 1u, "a point's sides");
 _Static_assert(sizeof(BbDrawView) == 16 && offsetof(BbDrawView, id) == 8 && offsetof(BbDrawView, slot) == 13, "BbDrawView");
 _Static_assert(sizeof(BbDrawTarget) == 16 && offsetof(BbDrawTarget, width) == 12, "BbDrawTarget");
 _Static_assert(sizeof(BbDraw) == 752 && offsetof(BbDraw, category) == 20 && offsetof(BbDraw, frame) == 32 && offsetof(BbDraw, blend) == 36 &&
@@ -110,7 +134,23 @@ _Static_assert(BB_SHADER_NONE == 0 && BB_SHADER_WAITING == 1 && BB_SHADER_TAKEN 
                "shader_state's values");
 _Static_assert(BB_SHADER_DATA_BYTES == 65536u, "a plugin's shader data");
 
+/* An event line's arguments: read at any place, 0 past their end. */
+static int arguments(void) {
+    const uint8_t bytes[11] = {0xff, 0x80, 0x34, 0x12, 0x00, 0x00, 0x20, 0xc1, 0x78, 0x56, 0x34};
+    BbEventCall c = {0};
+    c.args = bytes;
+    c.args_size = sizeof(bytes);
+    return bb_event_u8(&c, 0) == 255 && bb_event_i8(&c, 0) == -1 && bb_event_i8(&c, 1) == -128 && bb_event_i16(&c, 2) == 0x1234 &&
+           bb_event_f32(&c, 4) == -10.0f && bb_event_i32(&c, 0) == 0x123480ff && bb_event_i32(&c, 7) == 0x345678c1 && bb_event_i32(&c, 8) == 0 &&
+           bb_event_i16(&c, 9) == 0x3456 && bb_event_i16(&c, 10) == 0 && bb_event_u8(&c, 10) == 0x34 && bb_event_u8(&c, 11) == 0 &&
+           bb_event_i32(&c, 0xfffffffdu) == 0;
+}
+
 int main(void) {
+    if (!arguments()) {
+        printf("plugin_abi_test: a script line's arguments are misread\n");
+        return 1;
+    }
     printf("plugin_abi_test: version %d's structures as plugins see them\n", BB_PLUGIN_API_VERSION);
     return BB_PLUGIN_API_VERSION >= 29 ? 0 : 1;
 }

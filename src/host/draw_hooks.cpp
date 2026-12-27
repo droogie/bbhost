@@ -2,6 +2,7 @@
 
 #include "decomp/gx/draw_tags.h"
 #include "engine/gx_state.h"
+#include "host/plugin_calls.h"
 #include "log.h"
 
 #include <algorithm>
@@ -85,7 +86,6 @@ std::atomic<unsigned> g_n_readers{0};
 std::atomic<std::uint64_t> g_unread{0};  // draws on threads past the table
 thread_local Reader* t_reader = nullptr;
 thread_local bool t_past = false;
-thread_local const char* t_in = nullptr;
 
 Reader* reader() {
     if (t_reader) return t_reader;
@@ -268,15 +268,13 @@ bool call(const BbDraw& d, Edits* out) {
             if (e->thrown.load(std::memory_order_relaxed)) continue;
             BbDrawEdit edit{};
             edit.size = sizeof(edit);
-            t_in = e->name.c_str();
             try {
+                const plugin_calls::Inside in(e->name.c_str(), "on_draw hook");
                 e->fn(&d, &edit, e->user);
             } catch (...) {
                 if (!e->thrown.exchange(true)) host_log("plugin: %s: its on_draw hook threw: taken away, the game goes on", e->name.c_str());
-                t_in = nullptr;
                 continue;
             }
-            t_in = nullptr;
             ran = true;
             if (edit.drop) out->drop = true;
             if (edit.style) {
@@ -373,8 +371,6 @@ void count_swapped(Source s) {
     if (Reader* r = reader()) bump(r->swapped[s]);
 }
 void count_refused(const Note* plugin, Refused why) { refuse(plugin, why); }
-
-const char* in_call() { return t_in; }
 
 void set_namer(NameFn fn) { g_namer.store(fn, std::memory_order_release); }
 

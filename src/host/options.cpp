@@ -151,6 +151,7 @@ enum SettingId {
     kSaturation,
     kFog,
     kModelDetail,
+    kDistantCharacters,
     kTextureQuality,
     kSfxTextureQuality,
     kAnisotropicFiltering,
@@ -541,6 +542,13 @@ Setting g_set[kSettingCount] = {
     // visibly simpler up close).
     {"model_detail", "Model detail", {"Lowest", "Low", "Normal", "Full"}, 2,
      "Normal is the game's own. Low and Lowest swap in simpler models sooner; Full never does.", false},
+    // How often the characters past the nearest ten move (engine/chr_rate.h).
+    {"distant_characters", "Distant characters", {"Every 2nd frame", "Every frame"}, 1,
+     "How smoothly enemies and people farther away move. The game moves the ten nearest every frame and the others on the "
+     "screen only every 2nd, so where many are about the farther ones look choppy beside the near ones. Every frame moves "
+     "them all as it moves the near ones, for a little more work for the CPU in a crowd. While another player is in your "
+     "world the game's own way stays. Changes at once.",
+     false},
     // The textures' size in video memory (host/textures.cpp quality_drop):
     // each texture's top mip levels left out of its image, its own smaller
     // levels in their place - High none (1.0x), Medium one (0.5x), Low two
@@ -925,6 +933,7 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kTextureQuality},
     {Row::Option, nullptr, kSfxTextureQuality},
     {Row::Option, nullptr, kModelDetail},
+    {Row::Option, nullptr, kDistantCharacters},
     {Row::Option, nullptr, kAnisotropicFiltering},
     {Row::Option, nullptr, kDynamicShadows},
     {Row::Option, nullptr, kShadowResolution},
@@ -1755,6 +1764,7 @@ void rebuild_settings() {
         const int i = index_of(kModelDetail);
         h.lod_bias = i >= 0 && i < 4 ? kBias[i] : 0;
     }
+    h.distant_every_frame = index_of(kDistantCharacters) == 1;
     h.texture_quality = 3 - std::clamp(index_of(kTextureQuality), 0, 3);  // the levels left out: High none, Lowest three
     h.sfx_texture_quality = 3 - std::clamp(index_of(kSfxTextureQuality), 0, 3);
     h.anisotropy = std::clamp(index_of(kAnisotropicFiltering), 0, 4) == 0 ? 0 : 1 << std::clamp(index_of(kAnisotropicFiltering), 0, 4);

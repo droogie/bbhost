@@ -16,10 +16,9 @@
 // or 5,000 MiB of small video memory free and a frame rate above 60 - at any
 // frame rate where the run commit is on by the platform's default, and with
 // the rate's switch unset since v0.2.36 (kRuleSwitchesUnset); a card under
-// 5,000 MiB free in host memory with _SMALL unset since v0.2.40,
-// BBHOST_GXVK_HOMES_SMALL=0 the switch back, while a card with tight memory
-// keeps the old path (and Windows' run commit) unless _SMALL is set - the
-// variables as read (rule_switches); any number of threads;
+// 5,000 MiB free in host memory with _SMALL unset since v0.2.40, and one with
+// tight memory since v0.3.0, BBHOST_GXVK_HOMES_SMALL=0 the switch back for
+// both - the variables as read (rule_switches); any number of threads;
 // small_refused; homes_bound and run_commit_gives_way: Windows' run commit
 // gives way wherever the homes are bound, by the rule or BBHOST_GXVK_HOMES=1). The splice's second look at the homes a
 // pool thread's draw read (splice_holds) is played against the command processor's own answers (splice_model_test).
@@ -1352,17 +1351,17 @@ int main() {
                   "unset: a 4 GB card bound under Linux at 60 and 30", 2950, static_cast<std::uint64_t>(fps));
             check(default_at(four, false, fps, false, true, kRuleSwitchesUnset).is == Default::kBound && gives_way(four, kRuleSwitchesUnset),
                   "unset: a 4 GB card under Windows bound, the run commit gives way", 2950, static_cast<std::uint64_t>(fps));
-            // A discrete card with tight memory - a 4 GB one too - keeps the old path until it is measured: off by the tight
-            // reason alone (the small one let in), =1 not taken, and under Windows the run commit kept.
-            check(default_at(tight4, false, fps, false, false, kRuleSwitchesUnset).off == kDefaultOffTight &&
-                      default_at(tight_four, false, fps, false, false, kRuleSwitchesUnset).off == kDefaultOffTight &&
-                      !homes_allowed(tight4, false, kRuleSwitchesUnset, false) && !homes_allowed(tight_four, false, kRuleSwitchesUnset, false),
-                  "unset: tight memory off by its reason under Linux at 60 and 30", 3500, static_cast<std::uint64_t>(fps));
-            check(default_at(tight4, false, fps, false, true, kRuleSwitchesUnset).off == kDefaultOffTight && !gives_way(tight4, kRuleSwitchesUnset) &&
-                      default_at(tight_four, false, fps, false, true, kRuleSwitchesUnset).off == kDefaultOffTight && !gives_way(tight_four, kRuleSwitchesUnset),
-                  "unset: tight memory under Windows off, the run commit kept", 3500, static_cast<std::uint64_t>(fps));
-            // BBHOST_GXVK_HOMES_SMALL=1 set lets tight memory in too, in host memory (the rate's unset 1 beside it); =0 takes a
-            // 4 GB card back to the rule before - off by their reasons, the run commit kept - and leaves the rest alone.
+            // A discrete card with tight memory - a 4 GB one too - bound by default since v0.3.0, in host memory (below), and
+            // under Windows the run commit gives way to them.
+            check(default_at(tight4, false, fps, false, false, kRuleSwitchesUnset).is == Default::kBound &&
+                      default_at(tight_four, false, fps, false, false, kRuleSwitchesUnset).is == Default::kBound &&
+                      homes_allowed(tight4, false, kRuleSwitchesUnset, false) && homes_allowed(tight_four, false, kRuleSwitchesUnset, false),
+                  "unset: tight memory bound under Linux at 60 and 30", 3500, static_cast<std::uint64_t>(fps));
+            check(default_at(tight4, false, fps, false, true, kRuleSwitchesUnset).is == Default::kBound && gives_way(tight4, kRuleSwitchesUnset) &&
+                      default_at(tight_four, false, fps, false, true, kRuleSwitchesUnset).is == Default::kBound && gives_way(tight_four, kRuleSwitchesUnset),
+                  "unset: tight memory under Windows bound, the run commit gives way", 3500, static_cast<std::uint64_t>(fps));
+            // BBHOST_GXVK_HOMES_SMALL=1 set is the same for both of its setups; =0 takes a 4 GB card and one with tight memory
+            // back to the rule before - off by their reasons, the run commit kept - and leaves the rest alone.
             const RuleSwitches small1_set = rule_switches(nullptr, nullptr, "1"), small0 = rule_switches(nullptr, nullptr, "0");
             check(default_at(tight4, false, fps, false, false, small1_set).is == Default::kBound &&
                       default_at(tight_four, false, fps, false, false, small1_set).is == Default::kBound &&
@@ -1373,7 +1372,8 @@ int main() {
             check(default_at(four, false, fps, false, false, small0).off == kDefaultOffSmall &&
                       default_at(tight4, false, fps, false, false, small0).off == kDefaultOffTight &&
                       default_at(tight_four, false, fps, false, false, small0).off == (kDefaultOffTight | kDefaultOffSmall) &&
-                      !homes_allowed(four, false, small0, false) && !homes_allowed(tight4, false, small0, false) && !gives_way(four, small0),
+                      !homes_allowed(four, false, small0, false) && !homes_allowed(tight4, false, small0, false) && !gives_way(four, small0) &&
+                      !gives_way(tight4, small0) && !gives_way(tight_four, small0),
                   "BBHOST_GXVK_HOMES_SMALL=0: a 4 GB card and tight memory off by their reasons, the run commit kept", 2950,
                   static_cast<std::uint64_t>(fps));
             check(default_at(six, false, fps, false, false, small0).is == Default::kBound && default_at(roomy, false, fps, false, false, small0).is == Default::kBound,
@@ -1420,17 +1420,17 @@ int main() {
               "unset: BBHOST_GXVK_HOMES_RATE 1, _SMALL 1, _APU 0", 0, 0);
         check(rule_switch_value("0", kRuleSwitchesUnset.small) == 0 && rule_switch_value("2", kRuleSwitchesUnset.small) == 2,
               "BBHOST_GXVK_HOMES_SMALL=0 is the switch back, =2 compares", 0, 0);
-        // The variables as read (rule_switches): unset (or empty), kRuleSwitchesUnset - _SMALL 1 for small video memory, 0
-        // for tight memory; set, _SMALL's value for both of its setups.
+        // The variables as read (rule_switches): unset (or empty), kRuleSwitchesUnset - _SMALL 1 for small video memory and,
+        // since v0.3.0, for tight memory; set, _SMALL's value for both of its setups.
         {
             const auto is = [](const RuleSwitches& s, int rate, int apu, int small, int tight) {
                 return s.rate == rate && s.apu == apu && s.small == small && s.tight == tight;
             };
-            check(is(kRuleSwitchesUnset, 1, 0, 1, 0) && is(rule_switches(nullptr, nullptr, nullptr), 1, 0, 1, 0) &&
-                      is(rule_switches("", "", ""), 1, 0, 1, 0),
-                  "unset: RATE 1, APU 0, SMALL 1 with small video memory and 0 with tight memory", 0, 0);
+            check(is(kRuleSwitchesUnset, 1, 0, 1, 1) && is(rule_switches(nullptr, nullptr, nullptr), 1, 0, 1, 1) &&
+                      is(rule_switches("", "", ""), 1, 0, 1, 1),
+                  "unset: RATE 1, APU 0, SMALL 1 with small video memory and with tight memory", 0, 0);
             check(is(rule_switches(nullptr, nullptr, "1"), 1, 0, 1, 1) && is(rule_switches(nullptr, nullptr, "0"), 1, 0, 0, 0) &&
-                      is(rule_switches(nullptr, nullptr, "compare"), 1, 0, 2, 2) && is(rule_switches("0", "1", nullptr), 0, 1, 1, 0),
+                      is(rule_switches(nullptr, nullptr, "compare"), 1, 0, 2, 2) && is(rule_switches("0", "1", nullptr), 0, 1, 1, 1),
                   "set: _SMALL's value for both its setups; each variable its own", 0, 1);
         }
         check(rule_switch_value("0", 1) == 0 && rule_switch_value("1", 0) == 1 && rule_switch_value("2", 0) == 2 &&
@@ -1456,7 +1456,7 @@ int main() {
                   !bound_at(Mode::kAuto, {Default::kCompare, 0}, true),
               "bound_at: the default's answer, =1 where allowed, nothing else", 0, 0);
         // The devices whose segments and part machinery stay off with the homes on where GX's buffers are on today's path
-        // (tight memory; a smaller integrated GPU with BBHOST_GXVK_BUFFERS=0).
+        // (tight memory or a smaller integrated GPU, with BBHOST_GXVK_BUFFERS=0).
         check(device_keeps_buffers(deck) && device_keeps_buffers(apu_small) && device_keeps_buffers(tight4) && !device_keeps_buffers(apu_room) &&
                   !device_keeps_buffers(roomy) && !device_keeps_buffers(four) && !device_keeps_buffers(six),
               "the devices whose segments need GX's buffers by handle", 0, 0);

@@ -27,15 +27,14 @@ struct GpuDispatch {
     // The counters its ds_append / ds_consume in GDS count in (gcn::
     // TranslateOptions::gds_counters): for GDS dwords gds_base.., the guest
     // word each one is (0: none) and what it starts the dispatch from. GX
-    // keeps an append/consume buffer's counter in the word past its records
-    // and moves it into GDS before the dispatch and back after (DMA_DATA,
-    // gx_commit_compute_stage / gx_dispatch_post) - the initial count of a
-    // D3D11 UAV, kept or set. The dispatch counts in the word itself; a set
-    // count is written into it first, a count from another word copied in.
-    enum GdsStart : std::uint8_t { kGdsKeep, kGdsSet, kGdsCopy };
+    // keeps an append/consume buffer's counter in the word past its records,
+    // which the console moves into GDS before the dispatch and back after
+    // (gx_commit_compute_stage / gx_dispatch_post) - the initial count of a
+    // D3D11 UAV, kept or set. Here the dispatch counts in the word itself; a
+    // set count is written into it first.
+    enum GdsStart : std::uint8_t { kGdsKeep, kGdsSet };
     struct GdsCounter {
         std::uint64_t word = 0;
-        std::uint64_t from = 0;    // kGdsCopy
         std::uint32_t value = 0;   // kGdsSet
         GdsStart start = kGdsKeep;
         std::uint32_t buffer_id = 0;  // the GX id of the buffer the word belongs to, from a token (0: not known)
@@ -44,8 +43,7 @@ struct GpuDispatch {
     std::uint32_t gds_base = 0;
     GdsCounter gds[kGdsCounters] = {};
     // The counters came with the dispatch token, from the engine's objects
-    // (gx_trace.cpp take_cs_counters: each UAV's word and initial count), not
-    // from the DMA_DATA moves through GDS around the dispatch packet.
+    // (gx_trace.cpp take_cs_counters: each UAV's word and initial count).
     bool gds_from_token = false;
     // A dispatch token from GX's compute commit: the compute stage's records,
     // taken at the call from the context's pending state (gx_trace.cpp
@@ -442,12 +440,12 @@ void host_gpu_save_pipeline_cache_at_exit();  // synchronous: the window closing
 // pipelines optimized in the background and swapped in, translations taken
 // from the translation cache or made (gpu.cpp); empty when there were none.
 std::string host_gpu_compile_report();
-// Guest-memory writes ordered after the queued shader work, executed by the
-// GPU: label writes and CP DMA. Return false when the memory is not
-// imported; the caller then flushes and writes on the host.
-bool host_gpu_mem_write(std::uint64_t va, const void* data, std::size_t bytes);  // bytes % 4 == 0, <= 64 KiB
-// host_gpu_mem_write that also reports the submission serial the write is recorded
-// into: it is in memory once host_gpu_completed_submits() is past that serial.
+// A guest-memory write ordered after the queued shader work: a label, which
+// lands behind its submission, or a window of constants (bytes % 4 == 0, at
+// most 64 KiB) on the GPU's timeline. False when the memory is not imported:
+// the caller then flushes and writes on the host. `serial`: the submission the
+// write is recorded into - it is in memory once host_gpu_completed_submits()
+// is past that serial.
 bool host_gpu_mem_write_serial(std::uint64_t va, const void* data, std::size_t bytes, std::uint64_t* serial);
 // The command processor's thread, for the writes it makes from here on: the
 // chunk round count (host_lists.h round_seq_now) when the game submitted what
@@ -459,19 +457,14 @@ void host_gpu_set_write_tag(std::uint64_t epoch, const std::uint32_t* op);
 // and queued (bb-tmask0-3), no-fallback pipeline variants built and queued
 // (bb-lean0-1) - for frame statistics' detail (BBHOST_FRAME_DETAIL=1).
 void host_render_worker_jobs(std::uint64_t out[4]);
-// A CP write that must land after GPU work already recorded (what the CP writes
-// itself after a wait it passed on a label that work is still to write): on the
-// GPU's timeline in stream order whatever its size, not held back to the end of
-// the command buffer as a small host_gpu_mem_write is, and seen by the reads
-// made while recording. False - the caller waits for the GPU and writes on the
-// CPU - when the range is not imported, is over 64 KiB, or may hold a texture or
-// a render target (their caches follow the CPU's writes).
-bool host_gpu_mem_write_ordered(std::uint64_t va, const void* data, std::size_t bytes, std::uint64_t* serial);
-// Guest memory as the work being recorded now will see it (the CP writes still
-// queued applied on top), and whether a GPU write recorded into a submission
-// that has not run yet covers any of it.
-void host_gpu_read_guest(std::uint64_t va, std::size_t bytes, void* out);
-bool host_gpu_writes_pending(std::uint64_t va, std::size_t bytes);
+// A write that must land after the GPU work recorded before it and ahead of
+// what comes after: on the GPU's timeline in stream order whatever its size,
+// not held back to the end of the command buffer as a small
+// host_gpu_mem_write_serial is, and seen by the reads made while recording (a
+// window of YEBIS's constants). False - the caller writes on the CPU - when the
+// range is not imported, is over 64 KiB, or may hold a texture or a render
+// target (their caches follow the CPU's writes).
+bool host_gpu_mem_write_ordered(std::uint64_t va, const void* data, std::size_t bytes);
 // The submissions that must have run (host_gpu_submissions_completed) for every GPU write recorded into
 // [va, va+bytes) that is still to land to have landed - a shader's store, a copy, a fill, a CP write on the GPU's
 // timeline; 0 when none is. By the write tables' pages: a write beside the range in the same page counts too.
@@ -482,19 +475,14 @@ std::uint64_t host_gpu_completed_submits();
 // The same without the GPU lock, as last stored (it may trail by a retirement):
 // for a recording thread that must not wait on the renderer.
 std::uint64_t host_gpu_completed_submits_seen();
-// BBHOST_ARENA_WATCH: logs where va resolves and which recent deferred writes carried value.
-void host_gpu_explain_value(std::uint64_t va, std::uint64_t value);
-bool host_gpu_mem_fill(std::uint64_t va, std::uint32_t value, std::size_t bytes);
-bool host_gpu_mem_copy(std::uint64_t dst, std::uint64_t src, std::size_t bytes);
 // GDS counters (gcn::TranslateOptions::gds_counters; BBHOST_GDS_COUNTERS=0
 // turns them off, and GDS is dropped as before).
 bool host_gpu_gds_counters();
 bool host_gpu_gds_subgroup();  // BBHOST_GDS_SUBGROUP: the lift's GDS counters a subgroup at a time (TranslateOptions::gds_subgroup)
-// A copy out of or a fill of a counter word, on the GPU's timeline: the word
-// is the GPU's, as GX's GDS was, and its value is the one the dispatches
-// before this point in the stream left (D3D11's CopyStructureCount).
+// A copy out of a counter word, on the GPU's timeline: the word is the GPU's,
+// as GX's GDS was, and its value is the one the dispatches before this point
+// in the stream left (D3D11's CopyStructureCount).
 bool host_gpu_counter_copy(std::uint64_t dst, std::uint64_t src, std::size_t bytes);
-bool host_gpu_counter_fill(std::uint64_t dst, std::uint32_t value, std::size_t bytes);
 // A GX buffer was made over [va, va + bytes) with this D3D11 usage and bind
 // flags: with window imports (BBHOST_IMPORT_WINDOWS=1), when the GPU will read
 // it in place, its windows are imported ahead of their first use on a thread
@@ -606,9 +594,6 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
 // (BBHOST_YEBIS_WINDOWS=gpu, or a window that is not in mapped memory).
 bool host_gpu_draw_window(std::uint64_t dst, const void* data, std::uint32_t bytes);
 std::uint64_t host_gpu_guest_copy_targets();  // copy tokens handled as render-target image copies
-// A DMA fill that covers a render target's memory: clears the image (in
-// command order) and returns true; false when no target lives there.
-bool host_gpu_clear_target(std::uint64_t va, std::uint32_t value, std::size_t bytes);
 // A texture GX just created with initial data, as the T# GX
 // built for it (base filled in): the image is created and its detile queued
 // now, on the creating thread, so the first bind finds it. False when the
@@ -863,25 +848,18 @@ struct GpuHandles {
     bool full_screen_exclusive = false;
 };
 GpuHandles host_gpu_handles();
-// The command processor wrote guest memory on the CPU (DMA, WRITE_DATA):
+// The command processor wrote guest memory on the CPU:
 // device-local copies of vertex and index data over it are stale.
 void host_gpu_shadow_cp_write(std::uint64_t va, std::size_t bytes);
 std::string host_gpu_shadow_report();
 // The draw recorder thread's counts (recorder.cpp), for the same report.
 std::string host_gpu_recorder_report();
 // Occlusion (occlusion.cpp). A ZPASS_DONE dump (EVENT_WRITE PIXEL_PIPE_STAT_DUMP,
-// index 1) at va: true when the real sample counters take it - written there
-// once the submission has run - false for the caller's fake (BBHOST_OCCLUSION=0,
+// index 1) at va; `begins_block`: a query's begin, whose block is cleared too.
+// True when the real sample counters take it - written there by the host once
+// the submission has run - false for the caller's fake (BBHOST_OCCLUSION=0,
 // memory not mapped).
-bool host_gpu_zpass_dump(std::uint64_t va);
-// A query's begin: its block cleared and dumped at, both as the host lands
-// them (BBHOST_OCCLUSION_LANDED). False: not landed by the host - the caller
-// clears the block in stream order on the GPU's timeline, then dumps.
-bool host_gpu_zpass_begin(std::uint64_t block);
-// SET_PREDICATION: op 0 clears, 1 predicates the draws that follow on the
-// ZPASS block at `block` (draw if visible, or if not), `cont` ORs it with the
-// block before.
-void host_gpu_set_predication(std::uint64_t block, unsigned op, bool draw_if_visible, bool cont);
+bool host_gpu_zpass_dump(std::uint64_t va, bool begins_block);
 std::string host_gpu_occlusion_report();  // the 300-flip line; empty when off
 // BBHOST_POST_TILES: how the sun shadow's blur was drawn - since the last call, or in the whole run (`all`); empty when off
 // (render.cpp).
@@ -1126,17 +1104,16 @@ std::uint64_t host_gpu_work_needs();
 std::uint64_t host_gpu_submissions_completed();
 // host_gpu_wait_completed (below) without landing the labels it reaches: a diagnostic's
 // (BBHOST_FLIP_TIMELINE=2 times each frame's GPU completion without moving
-// when the game sees its labels). False without a timeline semaphore.
+// when the game sees its labels). False with no device.
 bool host_gpu_wait_completed_quiet(std::uint64_t need, std::uint64_t timeout_ns);
 // The GPU's PCI vendor (0x10de NVIDIA, 0x1002 AMD, 0x8086 Intel); 0 before the device is made.
 std::uint32_t host_gpu_vendor_id();
 // Sleeps until `need` submissions have finished (the timeline semaphore) or
-// `timeout_ns` passed: true when they have. False at once without a timeline
-// (the caller polls host_gpu_submissions_completed as before).
+// `timeout_ns` passed: true when they have. False at once with no device (yet).
 bool host_gpu_wait_completed(std::uint64_t need, std::uint64_t timeout_ns);
 // The same wait at a named site, counted by site - the waits, those whose value bb-submit had not handed to the driver
 // yet when they began, those that ran out, their time (host_gpu_timeline_sites_report).
-enum TimelineWaitSite : int { kTimelineStep, kTimelineCpWrite, kTimelineVblank, kTimelineSites };
+enum TimelineWaitSite : int { kTimelineStep, kTimelineVblank, kTimelineSites };
 bool host_gpu_wait_completed_at(int site, std::uint64_t need, std::uint64_t timeout_ns);
 std::string host_gpu_timeline_sites_report();
 // The GX layer's catch-up (host/gpu_catch_up.h), for the block reclaim and the
@@ -1158,12 +1135,10 @@ void host_gpu_completion_token(int kind, std::uint64_t va);
 // whose submission has run stored - the timeline's value read, never waited
 // on, and those submissions' labels landed first.
 void host_gpu_apply_completions();
-// The labels' counts so far, for the 300-flip lines: GPU fills into guest
-// memory by what they write - onto command-arena chunk markers, 4-byte 4s (GX's
-// block-pool releases), others - and the batches they came in; writes the host
-// landed; host completions stored, and the timeline values read for them.
+// The labels' counts so far, for the 300-flip lines: writes the host landed;
+// host completions stored, and the timeline values read for them.
 struct GpuLabelCounts {
-    std::uint64_t fills_marker = 0, fills_four = 0, fills_other = 0, fill_batches = 0, landed = 0, completions = 0, completion_reads = 0;
+    std::uint64_t landed = 0, completions = 0, completion_reads = 0;
 };
 GpuLabelCounts host_gpu_label_counts();
 const char* host_present_step(double& seconds);  // window.cpp: what the presenting thread is doing  // BBHOST_STALL_TEST: hold the renderer, as a frame dump does

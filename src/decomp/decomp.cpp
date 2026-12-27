@@ -12,8 +12,10 @@
 #include "log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -33,8 +35,17 @@ struct Placed {
     const DecompFunction* fn;
     bool compared;
 };
-std::vector<Placed> g_placed;
+std::vector<Placed> g_placed;                // decomp_install's: room for them all, then one after the other
+std::atomic<std::size_t> g_placed_count{0};  // how many are in
 bool g_comparing = false;
+
+// Those placed so far, for any thread, also while more are being placed: the
+// list itself is looked at only once one is in, behind the room's making.
+std::span<const Placed> placed() {
+    const std::size_t n = g_placed_count.load(std::memory_order_acquire);
+    if (!n) return {};
+    return {g_placed.data(), n};
+}
 
 // Trampolines are carved from executable pages within a rel32 of the whole
 // image: the displaced instructions run there re-aimed (decomp/insn.h), then
@@ -211,7 +222,7 @@ void decomp_add(const DecompFunction& fn) { g_added.push_back(fn); }
 bool decomp_comparing() { return g_comparing; }
 
 int decomp_placed(const char* name) {
-    for (const Placed& p : g_placed)
+    for (const Placed& p : placed())
         if (std::strcmp(p.fn->name, name) == 0) return p.compared ? 2 : 1;
     return 0;
 }
@@ -236,6 +247,7 @@ void decomp_install(ElfImage* image) {
     const char* cmp = std::getenv("BBHOST_DECOMP_COMPARE");
     g_comparing = cmp && cmp[0] == '1';
     std::vector<std::string> ours, kept, kept_required;
+    g_placed.reserve(g_placed.size() + g_added.size());
     for (const DecompFunction& fn : g_added) {
         if (!fn.required && (all_off || listed(off, fn.name))) {
             kept.emplace_back(fn.name);
@@ -248,6 +260,7 @@ void decomp_install(ElfImage* image) {
             continue;
         }
         g_placed.push_back({&fn, compare});
+        g_placed_count.store(g_placed.size(), std::memory_order_release);
         ours.push_back(compare ? std::string(fn.name) + " (compared)" : std::string(fn.name));
     }
     // The count first, then the names in parts: the game's (switched off or not placed), then ours.
@@ -267,12 +280,12 @@ std::vector<std::string> decomp_required_names() {
 
 std::vector<std::string> decomp_placed_names() {
     std::vector<std::string> out;
-    for (const Placed& p : g_placed) out.emplace_back(p.fn->name);
+    for (const Placed& p : placed()) out.emplace_back(p.fn->name);
     return out;
 }
 
 void decomp_report() {
-    for (const Placed& p : g_placed) {
+    for (const Placed& p : placed()) {
         if (p.fn->report) p.fn->report();
         if (!p.compared) continue;
         host_log("decomp: %s (%s, 0x%llx): %llu calls compared with the game's, %llu differ", p.fn->name, p.fn->area,

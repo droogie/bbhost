@@ -27,7 +27,9 @@
 // renderer clears the image a draw into the view draws into, in the stream's
 // order, where the pass's stores went into a texture over the same memory - a
 // dispatch and a storage image a frame, and nothing of it in a target already
-// drawn. The compute pass runs where the token found no room.
+// drawn. The compute pass runs where the token found no room. The token names
+// the view's resource; for a view whose place in the registry's table a newer
+// view has taken the host puts it back first (view_put_back).
 //
 // And the one decomp/yebis/context.cpp makes for YEBIS's drains and shader
 // waits: the compute clear's wait - the game's yebis_wait_compute written
@@ -40,6 +42,7 @@
 #include "decomp/guest.h"
 #include "decomp/yebis/token.h"
 
+#include "core/thunk.h"
 #include "engine/gx_resources.h"
 #include "log.h"
 
@@ -127,6 +130,19 @@ __attribute__((target("sse4.1"))) u32 unorm8(float c) {
     return static_cast<u32>(_mm_cvttsd_si32(r));
 }
 
+// A view the registry's table no longer has, a newer view in its place: made
+// known again from the view itself, as for a draw that binds it
+// (gx_yebis_bound_view), and its extent << 32 | its generation's low word, as
+// the token carries them; 0 when it cannot be told. Takes locks: the leaf below
+// calls it through the FS-switching thunk.
+GUEST_ABI u64 view_put_back(u64 view) {
+    std::uint32_t extent = 0;
+    std::uint64_t gen = 0;
+    gx_yebis_bound_view(view, MUTANT(9) ? 1 : 2, nullptr, &extent, &gen);
+    return static_cast<u64>(extent) << 32 | static_cast<std::uint32_t>(gen);
+}
+One g_view_put_back = nullptr;
+
 // The view's clear as a token (hle/modules.h, kGxClearMagic with no id): its
 // target's words, the colour, and the extent and generation the registry has
 // for the view. Whether it was written.
@@ -139,7 +155,11 @@ __attribute__((always_inline)) inline bool clear_token(u64 cb, u64 view, u64 rt,
     for (u32 k = 0; k < 4; ++k) body[8 + k] = load<u32>(colour + 4ull * (MUTANT(6) ? 3 - k : k));
     std::uint32_t extent = 0;
     std::uint64_t gen = 0;
-    gx_yebis_view(view, nullptr, &extent, &gen);
+    if (!gx_yebis_view(view, nullptr, &extent, &gen) && g_view_put_back && !MUTANT(8)) {
+        const u64 again = g_view_put_back(view);
+        extent = static_cast<std::uint32_t>(again >> 32);
+        gen = static_cast<std::uint32_t>(again);
+    }
     body[12] = extent;
     body[13] = static_cast<std::uint32_t>(gen);
     return yebis_token(cb, body, 3 + kGxClearWords);
@@ -283,6 +303,7 @@ constexpr u8 kEntryClearView[] = {PUSH6, 0x48, 0x83, 0xec, 0x18};
 }  // namespace
 
 void decomp_yebis_clear_add() {
+    g_view_put_back = reinterpret_cast<One>(thunk_wrap(reinterpret_cast<void*>(&view_put_back)));
     const DecompFunction fns[] = {
         {"yebis_context_clear_render_target_view", "yebis", 0x2e41320, kEntryClearView, sizeof kEntryClearView,
          reinterpret_cast<void*>(&yebis_context_clear_render_target_view), DecompKind::Leaf},

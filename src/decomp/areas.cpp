@@ -9,6 +9,7 @@ void decomp_event_interpreter_add();   // events/interpreter.cpp: the EMEVD inte
 void decomp_player_data_add();         // player/player_data.cpp: echoes, the level price, item discovery
 void decomp_item_lots_add();           // items/item_lots.cpp: the item-lot roll
 void decomp_talk_evaluator_add();      // talk/evaluator.cpp: the EzState expression evaluator
+void decomp_talk_commands_add();       // talk/commands.cpp: the talk scripts' commands past the game's own
 void decomp_chalice_ritual_add();      // chalice/ritual.cpp: a chalice ritual's roll, map uid and pairs
 void decomp_follow_camera_add();       // camera/follow_camera.cpp: ChrExFollowCam::Update
 void decomp_gx_flush_wait_add();       // gx/flush_wait.cpp: the render path's flush wait
@@ -48,9 +49,11 @@ void decomp_sfx_camera_quad_add();     // sfx/camera_quad.cpp: the quads an effe
 void decomp_adaptive_mutex_add();      // sync/adaptive_mutex.cpp: DLAdaptiveMutex::Lock
 void decomp_ez_work_add();             // sync/ez_work.cpp: CSEzWork::ProcessOne - the work pools' job pop, and their node caches
 void decomp_job_group_add();           // sync/job_group.cpp: the work pools' job groups - a wait for one covers all its jobs
+void decomp_task_runner_add();         // tasks/runner.cpp: the main loop's call of a task, with its time by group
 void decomp_physics_ragdoll_drive_add();  // physics/ragdoll_drive.cpp: the ragdoll keyframe controller's drive, by the frame clock's step
 void decomp_chr_replay_manipulator_add();  // chr/replay_manipulator.cpp: the replay ghosts' update, by game time with the frame clock
 void decomp_chr_sync_add();               // chr/chr_sync.cpp: the local player's character sync, by game time with the frame clock
+void decomp_pad_vibration_add();          // input/pad_vibration.cpp: a pad's update - both motors by their own strengths
 
 void decomp_add_areas() {
     decomp_flag_store_add();
@@ -58,6 +61,7 @@ void decomp_add_areas() {
     decomp_player_data_add();
     decomp_item_lots_add();
     decomp_talk_evaluator_add();
+    decomp_talk_commands_add();
     decomp_chalice_ritual_add();
     decomp_follow_camera_add();
     decomp_gx_flush_wait_add();
@@ -97,7 +101,9 @@ void decomp_add_areas() {
     decomp_adaptive_mutex_add();
     decomp_ez_work_add();
     decomp_job_group_add();
+    decomp_task_runner_add();
     decomp_physics_ragdoll_drive_add();
     decomp_chr_replay_manipulator_add();
     decomp_chr_sync_add();
+    decomp_pad_vibration_add();
 }

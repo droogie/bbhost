@@ -7,14 +7,13 @@
 // few and made once.
 //
 // The command processor makes them (as it draws such a draw in order, under
-// g.mu); the pool's commits (S7.2, BBHOST_YEBIS_LISTS) find them from any
-// thread (find, without a lock), by the guest range and a hash of the bytes
-// the range holds now -
-// a range whose bytes changed is another copy, never this one. An entry is
-// written whole before it is published (its address stored last, release)
-// and never changes after; the buffer is never written where an entry lies.
-// Full (its slots or its bytes), no copy is made: the draw takes today's
-// lookups in order.
+// g.mu); the pool's commits find them from any thread (find, without a lock),
+// by the guest range and a hash of the bytes the range holds now - a range
+// whose bytes changed is another copy, never this one. An entry is written
+// whole before it is published (its address stored last, release) and never
+// changes after; the buffer is never written where an entry lies. Full (its
+// slots or its bytes), no copy is made: the draw takes today's lookups in
+// order.
 //
 // Bytes are copied the second time they are seen, at a later flip than the
 // first: a range its library rewrites every frame (a sprite that moves) is

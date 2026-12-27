@@ -107,6 +107,7 @@ std::uint64_t main_thread_waited_ns(int kind) {
 }
 std::uint64_t main_thread_waited_total_ns(int kind) { return g_waited_ns[kind].load(std::memory_order_relaxed); }
 void frame_stats_time_main_waits() { g_timing.store(true, std::memory_order_relaxed); }
+const std::atomic<std::uint64_t>* main_thread_waited_counters() { return g_waited_ns; }
 
 MainThreadWait::MainThreadWait(int kind) : kind_(kind) {
     if ((t_main_loop && g_timing.load(std::memory_order_relaxed)) || (!g_log_threads.empty() && log_waits())) t0_ = now_ns();

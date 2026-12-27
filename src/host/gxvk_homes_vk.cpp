@@ -21,6 +21,7 @@
 #include "host/gpu_internal.h"
 #include "host/gxvk.h"
 #include "host/gxvk_lists.h"
+#include "host/home_bytes.h"
 #include "host/list_resolve.h"
 #include "host/memory_policy.h"
 #include "log.h"
@@ -110,7 +111,14 @@ struct Home {
     std::uint8_t* hz_gpu = nullptr;
     std::uint64_t hz_mem = 0;  // ...made for the home at this memory, of hz_bytes
     std::uint32_t hz_bytes = 0;
+    // The bytes of a home of 4 KiB at most as the walk has them, for the CPU (host/home_bytes.h; under g.mesh_runs).
+    home_bytes::Kept kept;
 };
+// [dst, +bytes) of home e are now `from`'s (null: what was written cannot be read here).
+void kept_change(Home& e, std::uint64_t dst, const void* from, std::uint64_t bytes) {
+    if (g.mesh_runs)
+        home_bytes::change(e.kept, e.bytes, static_cast<std::uint32_t>(dst - e.memory), from, static_cast<std::uint32_t>(bytes), hle_video_flip_count());
+}
 inline std::uint32_t state_of(std::uint32_t w) { return w & 0xff; }
 inline std::uint32_t gen_of(std::uint32_t w) { return (w >> 8) & 0xff; }
 // A home's pending copies: written under g.mu only (one writer at a time: a load and a store), anyone's to read.
@@ -234,6 +242,7 @@ bool g_pend_overlap = false;     // two pending copies may share bytes: the flus
 SettleList g_settle;
 VkBuffer g_ring_buf = VK_NULL_HANDLE;
 VkDeviceAddress g_ring_addr = 0;
+bool g_ring_cached = false;  // it lies in host-cached memory
 std::atomic<bool> g_settle_policy{false};
 // Whether copy-backs are settled now: the policy, with the pool's segments off - its list-mode draws read no capture, and
 // a commit made before a copy-back would bind the home's old bytes at its splice.
@@ -444,6 +453,7 @@ void recycle(std::uint32_t index) {
     delete[] e->mirror;
     e->mirror = nullptr;
     e->settle.reset();
+    if (g.mesh_runs) home_bytes::start(e->kept);
     e->differs.store(false, std::memory_order_relaxed);
     e->filled.store(false, std::memory_order_relaxed);  // (made again, it is published by its word's release)
     e->pending.store(0, std::memory_order_relaxed);
@@ -627,12 +637,16 @@ void unsettle_locked(std::uint32_t index, Home& e) {
 // where a GPU write of the memory's last user could still land.
 bool fill_locked(Home& e) {
     if (!hle_kernel_va_mapped(e.memory, e.bytes)) return false;
+    // (Read once, for the home and for what is kept of it here.)
+    std::uint8_t once[home_bytes::kMost];
+    const void* from = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory));
+    if (g.mesh_runs && e.bytes <= sizeof(once)) from = std::memcpy(once, from, e.bytes);
     if (e.map) {
         // A home in host memory: its bytes written here by the CPU - no staging copy, no transfer. Nothing on the GPU
         // reads the home yet (this is its first use: no copy into it has been recorded either, ready_for_copy fills
         // first) or still reads its range (a range is freed once the work that read it has run), and the recording
         // that binds it is submitted after this write, which the memory's coherence makes visible to it.
-        std::memcpy(e.map, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes);
+        std::memcpy(e.map, from, e.bytes);
         g_fills_cpu.fetch_add(1, std::memory_order_relaxed);
     } else {
         begin_recording_locked();
@@ -641,7 +655,7 @@ bool fill_locked(Home& e) {
         DevBuffer sb;
         VkDeviceSize so = 0;
         if (!acquire_staging_locked(sb, e.bytes, so)) return false;
-        std::memcpy(sb.map, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes);
+        std::memcpy(sb.map, from, e.bytes);
         const VkBufferCopy region{so, e.offset, e.bytes};
         vkCmdCopyBuffer(cmd, sb.buffer, e.buffer, 1, &region);
         VkMemoryBarrier mb{};
@@ -650,6 +664,7 @@ bool fill_locked(Home& e) {
         mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
+    kept_change(e, e.memory, from, e.bytes);
     if (compare_on()) {
         if (!e.mirror) e.mirror = new std::uint8_t[e.bytes];
         std::memcpy(e.mirror, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory)), e.bytes);
@@ -834,9 +849,8 @@ void homes_decide(const DeviceInfo& d) {
     if (gave_way) list_resolve::commit_give_way();
     char switches[160] = "";
     if (sw.rate != unset.rate || sw.apu != unset.apu || sw.small != unset.small || sw.tight != unset.tight || forced != Memory::kNone)
-        std::snprintf(switches, sizeof(switches), "; BBHOST_GXVK_HOMES_RATE=%d, _APU=%d, _SMALL=%d%s%s%s", sw.rate, sw.apu, sw.small,
-                      sw.tight != sw.small ? " (unset: 0 with tight memory)" : "", forced != Memory::kNone ? ", _MEMORY=" : "",
-                      forced == Memory::kHost ? "host" : forced == Memory::kDevice ? "device" : "");
+        std::snprintf(switches, sizeof(switches), "; BBHOST_GXVK_HOMES_RATE=%d, _APU=%d, _SMALL=%d%s%s", sw.rate, sw.apu, sw.small,
+                      forced != Memory::kNone ? ", _MEMORY=" : "", forced == Memory::kHost ? "host" : forced == Memory::kDevice ? "device" : "");
     // The default (BBHOST_GXVK_HOMES unset): on as 1 turns them on, in compare mode where a setup's switch at 2 lets them
     // in, or off with its reasons in one line.
     char by_default[512] = "";
@@ -849,8 +863,7 @@ void homes_decide(const DeviceInfo& d) {
                 why += w;
             };
             if (def.off & kDefaultOffIntegrated) add("an integrated GPU");
-            if (def.off & kDefaultOffTight)
-                add(d.integrated ? "tight memory" : "tight memory, kept on the old path until measured: BBHOST_GXVK_HOMES_SMALL=1 lets them in");
+            if (def.off & kDefaultOffTight) add("tight memory");
             if (def.off & kDefaultOffSmall) {
                 std::snprintf(b, sizeof(b), "small video memory, %llu MiB free at the start", free_mib);
                 add(b);
@@ -862,14 +875,14 @@ void homes_decide(const DeviceInfo& d) {
             if (def.off & kDefaultOffRunCommit) add("the run commit on by BBHOST_RUN_COMMIT, which the pool's segments give way to");
             host_log("gxvk homes: off by default here (%s%s) - the constant buffers' homes, and with them the draw segments prepared on "
                      "the pool's threads, are on by default with a graphics card - with room, or %llu MiB of video memory free at the "
-                     "start, or in host memory with less (BBHOST_GXVK_HOMES_SMALL unset or 1) or with tight memory (=1) - at any frame rate "
+                     "start, or in host memory with less or with tight memory (BBHOST_GXVK_HOMES_SMALL unset or 1) - at any frame rate "
                      "(with BBHOST_GXVK_HOMES_RATE=0 above %d fps only, where the run commit is not on by Windows' default; where it is, "
                      "it gives way to them), and on an integrated GPU. Decided at start: a frame rate "
                      "changed in play applies at the next start. BBHOST_GXVK_HOMES=1 turns them on%s",
                      why.c_str(), switches, kSmallHomesFreeMiB, kDefaultAboveFps,
                      (def.off & (kDefaultOffIntegrated | kDefaultOffTight | kDefaultOffSmall))
-                         ? " where the device takes them; BBHOST_GXVK_HOMES_APU=1 (an integrated GPU) and BBHOST_GXVK_HOMES_SMALL=1 (a card "
-                           "with tight memory, or under 5,000 MiB free, where unset does too: homes in host memory) let them in"
+                         ? " where the device takes them; BBHOST_GXVK_HOMES_APU unset or 1 (an integrated GPU) and BBHOST_GXVK_HOMES_SMALL "
+                           "unset or 1 (a card with tight memory, or under 5,000 MiB free: homes in host memory) let them in"
                          : (def.off & kDefaultOffRate) ? "; BBHOST_GXVK_HOMES_RATE unset or 1 at any frame rate"
                                                        : "");
             return;
@@ -879,7 +892,7 @@ void homes_decide(const DeviceInfo& d) {
         if (d.integrated)
             std::snprintf(card, sizeof(card), "an integrated GPU%s (BBHOST_GXVK_HOMES_APU)", d.integrated_room ? " with 8 GiB of video memory or more" : "");
         else if (d.tight)
-            std::snprintf(card, sizeof(card), "a graphics card with tight memory (BBHOST_GXVK_HOMES_SMALL=%d)", sw.tight);
+            std::snprintf(card, sizeof(card), "a graphics card with tight memory (BBHOST_GXVK_HOMES_SMALL; =0 keeps the old path)");
         else if (d.small_vram)
             std::snprintf(card, sizeof(card), "a graphics card with %llu MiB of video memory free at the start%s", free_mib,
                           free_mib < kSmallHomesFreeMiB && !budget_given ? " (BBHOST_GXVK_HOMES_SMALL; =0 keeps the old path)" : "");
@@ -914,7 +927,7 @@ void homes_decide(const DeviceInfo& d) {
                  : d.tight    ? "tight memory"
                               : "small video memory under 5,000 MiB free at the start: their pool would take the room the images and the mirrors need",
                  d.integrated ? "BBHOST_GXVK_HOMES_APU=1 makes them there (in host memory under 8 GiB of video memory)"
-                 : d.tight    ? "BBHOST_GXVK_HOMES_SMALL=1 makes them in host memory"
+                 : d.tight    ? "BBHOST_GXVK_HOMES_SMALL unset or 1 makes them in host memory"
                               : "BBHOST_GXVK_HOMES_SMALL unset or 1 makes them in host memory, BBHOST_GXVK_HOMES_BUDGET_MB=N in video memory with that budget");
         return;
     }
@@ -1161,7 +1174,10 @@ bool pool_holding(std::uint64_t va, std::uint64_t bytes, Located* out, VkDeviceA
     const VkDeviceAddress at = e->address + (va - e->memory);
     if (e->word.load(std::memory_order_acquire) != w) return stop(kRunStopOrder);  // (ended, or taken back and made again, meanwhile)
     t_run_draw->list->note_home(addr_note(h.index, gen_of(w)));
-    if (out || address) e->differs.store(true, std::memory_order_relaxed);  // (what the draw does with it is not known here)
+    if (out || address) {  // (what the draw does with it is not known here)
+        e->differs.store(true, std::memory_order_relaxed);
+        home_bytes::lose(e->kept);
+    }
     if (out) *out = loc;
     if (address) *address = at;
     g_bound_addr.fetch_add(1, std::memory_order_relaxed);
@@ -1196,7 +1212,10 @@ bool homes_holding_locked(std::uint64_t va, std::uint64_t bytes, Located* out, V
         return true;
     }
     if (pending_of(*e)) bump(g_addr_pending);  // (a copy into it pending: the callers that bind ask the copies first - counted)
-    if ((out || address) && !reads) e->differs.store(true, std::memory_order_relaxed);
+    if ((out || address) && !reads) {
+        e->differs.store(true, std::memory_order_relaxed);
+        home_bytes::lose(e->kept);
+    }
     if (out) *out = {e->buffer, e->offset + (va - e->memory), class_bytes(e->cls) - (va - e->memory)};
     if (address) *address = e->address + (va - e->memory);
     if ((out || address) && settle_on()) e->settle.stamp_read(g.flushes);
@@ -1380,6 +1399,20 @@ int homes_bind_locked(std::uint32_t handle, std::uint64_t base, std::uint64_t by
     bump(st == kEnded ? g_bound_ended : g_bound);
     if (bytes > e->bytes - (base - e->memory)) bump(g_bound_past);  // (a shader reading past the buffer's end: its class's room)
     return kHomeBound;
+}
+
+std::uint32_t homes_read_bytes(std::uint32_t handle, std::uint64_t base, std::uint32_t dwords, std::uint32_t* to, std::uint32_t* number) {
+    Home* e = home_at(gxvk_homes::handle_index(handle));
+    if (!e) return 0;
+    const std::uint32_t w = e->word.load(std::memory_order_acquire), st = state_of(w);
+    if (gen_of(w) != gxvk_homes::handle_gen(handle) || (st != kLive && st != kEnded)) return 0;
+    if (base < e->memory || base - e->memory >= e->bytes || ((base - e->memory) & 3)) return 0;
+    return home_bytes::read(e->kept, static_cast<std::uint32_t>(base - e->memory) / 4, dwords, to, number);
+}
+
+bool homes_bytes_hold(std::uint32_t handle, std::uint32_t number) {
+    const Home* e = home_at(gxvk_homes::handle_index(handle));
+    return e && home_bytes::holds(e->kept, number);
 }
 
 bool homes_splice_ok(std::uint32_t note) {
@@ -1617,7 +1650,8 @@ std::string homes_hoist_report() {
     return out;
 }
 
-int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map, bool into_open_batch) {
+int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map, bool into_open_batch,
+                         const void* cpu) {
     if (!gxvk_homes::made_on() || !bytes) return kHomeCopyNotHome;
     drain_locked();
     if (!g_ix.may_meet(dst, bytes)) return kHomeCopyNotHome;
@@ -1637,6 +1671,8 @@ int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, V
     }
     unsettle_locked(index, *e);  // (a settled home's capture goes first, on the GPU: this copy is newer)
     if (e->mirror && src_map) std::memcpy(e->mirror + (dst - e->memory), src_map, bytes);
+    // (The captures' ring lies in memory the CPU reads well, or it is not read here: `src_map` may be write-combined.)
+    kept_change(*e, dst, cpu ? cpu : src == g_ring_buf && g_ring_cached ? src_map : nullptr, bytes);
     e->differs.store(true, std::memory_order_relaxed);
     bump(g_copies_in);
     // Into the transfer batch open now (where the homes' copies defer: the caller's `into_open_batch`), at this point of
@@ -1692,6 +1728,7 @@ int homes_settle_in_locked(std::uint64_t dst, std::uint64_t bytes, std::uint32_t
     }
     if (!ready_for_copy(*e, dst, bytes)) return kHomeCopyNotHome;  // (a whole copy-back: a new home counts as filled)
     if (e->mirror) std::memcpy(e->mirror, cb_capture::bytes_at(at), bytes);
+    kept_change(*e, dst, cb_capture::bytes_at(at), bytes);  // (host-cached here)
     if (!e->settle.settling()) pending_add(*e, 1);
     e->differs.store(true, std::memory_order_relaxed);
     e->settle.set(at, piece, static_cast<std::uint32_t>(bytes));
@@ -1718,9 +1755,10 @@ void homes_retired_locked(std::uint64_t completed) {
     if (n) g_settled.fetch_add(n, std::memory_order_relaxed);
 }
 
-void homes_ring_made(VkBuffer buffer, VkDeviceAddress address) {
+void homes_ring_made(VkBuffer buffer, VkDeviceAddress address, bool cached) {
     g_ring_buf = buffer;
     g_ring_addr = address;
+    g_ring_cached = cached;
 }
 
 bool homes_ring_cached() { return g_settle_policy.load(std::memory_order_relaxed); }
@@ -1734,8 +1772,11 @@ int homes_copy_in_staged_locked(std::uint64_t dst, std::uint64_t bytes, const vo
     DevBuffer sb;
     VkDeviceSize so = 0;
     if (dst >= e->memory && dst + bytes <= e->memory + e->bytes && acquire_staging_locked(sb, bytes, so)) {
+        std::uint8_t once[home_bytes::kMost];  // (read once, for the home and for what is kept of it here)
+        const void* cpu = nullptr;
+        if (g.mesh_runs && bytes <= sizeof(once)) from = cpu = std::memcpy(once, from, bytes);
         std::memcpy(sb.map, from, bytes);
-        const int r = homes_copy_in_locked(dst, bytes, sb.buffer, so, sb.map);
+        const int r = homes_copy_in_locked(dst, bytes, sb.buffer, so, sb.map, false, cpu);
         if (r == kHomeCopyTaken) bump(g_copies_staged);
         return r;
     }

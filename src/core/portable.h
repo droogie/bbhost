@@ -13,6 +13,10 @@
 bool host_mkdir(const char* path);
 // The names in a directory (no . and ..), unsorted; false when it cannot be read.
 bool host_list_dir(const char* path, std::vector<std::string>* names);
+// Ends the process now, once what stdio holds is written: no atexit handler runs and no static object's destructor, which
+// would take from the threads that still run what they are using. On Windows it isn't ExitProcess (what _exit is there): that
+// detaches every DLL under the loader lock, and a guest or driver thread inside one hangs it.
+[[noreturn]] void host_end_process(int code);
 // This process's CPU time, user plus system, every thread, in milliseconds.
 std::uint64_t host_process_cpu_ms();
 // The calling thread's CPU time, user plus system, in nanoseconds

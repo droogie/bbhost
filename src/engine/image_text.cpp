@@ -2,6 +2,7 @@
 
 #include "core/elf.h"
 #include "core/memory.h"
+#include "engine/image_changes.h"
 #include "log.h"
 
 #include <algorithm>
@@ -27,7 +28,7 @@ struct Site {
 
 }  // namespace
 
-ImageTextResult image_replace_text(ElfImage* image, const ImageText* items, std::size_t count) {
+ImageTextResult image_replace_text(ElfImage* image, const ImageText* items, std::size_t count, ImageChanges* changes) {
     ImageTextResult out;
     GuestMemory& mem = image->mem;
     // Each text into the tail, and where each string's references go now.
@@ -82,6 +83,7 @@ ImageTextResult image_replace_text(ElfImage* image, const ImageText* items, std:
             continue;
         }
         for (std::size_t k = i; k < j; ++k) {
+            if (changes) changes->note(*image, mem.slide + sites[k].va + 3, 4);
             std::memcpy(guest_ptr(mem, mem.slide + sites[k].va + 3), &sites[k].disp, 4);
             ++out.leas;
         }
@@ -100,6 +102,7 @@ ImageTextResult image_replace_text(ElfImage* image, const ImageText* items, std:
         const bool locked = !(seg->flags & kWrite);
         if (locked && !guest_protect_rwx(&mem, lo, hi - lo)) continue;
         const std::uint64_t ptr = mem.slide + it->second;
+        if (changes) changes->note(*image, at, 8);
         std::memcpy(guest_ptr(mem, at), &ptr, 8);
         if (locked) {
             if (seg->flags & kExec) guest_protect_rx(&mem, lo, hi - lo);

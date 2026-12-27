@@ -1,7 +1,7 @@
 // Gnm's label, wait, inline-data, predication, indirect-buffer and counter
 // writers as our source (docs/decomp.md). Twelve small leaf methods of Gnm's
-// command buffers - every writer of a packet the command processor acts on,
-// besides our tokens, that the game calls - through which every completion
+// command buffers - every writer of a packet a host list carries, besides our
+// tokens, that the game calls - through which every completion
 // the game asks the GPU for is written, every wait it makes the GPU do on one
 // - GX's block pools and command arena, Map and its queries, YEBIS's drains
 // and compute utilities, Scaleform's fences, the compute ring's retirement,
@@ -18,9 +18,11 @@
 //   one's (0x148b430), the same code: the GPU waits until memory or a
 //   register compares as asked - 343k;
 // - WRITE_DATA (0x1473b80 to memory, 0x1473ce0 through L2 with a cache
-//   policy): dwords from the caller written inline - none in a tour;
+//   policy): dwords from the caller written inline - none in a tour, and
+//   counted as a packet not run should one come;
 // - SET_PREDICATION on an occlusion result, and cleared (0x1477570,
-//   0x1477600), with the command buffer's predication flag - none in a tour;
+//   0x1477600), with the command buffer's predication flag - none in a tour,
+//   and counted as not run too;
 // - INDIRECT_BUFFER on the compute command buffer (0x148b330,
 //   GXComputeQueue::Submit's) - 79;
 // - the draw engine's side of the constant engine's counters,

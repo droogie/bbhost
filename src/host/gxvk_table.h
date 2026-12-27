@@ -22,6 +22,10 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace mesh_table {
+struct Meshes;
+}
+
 namespace gxvk {
 
 enum EntryState : std::uint32_t { kEntryFree = 0, kEntryMade = 1, kEntryPlaced = 2, kEntryRetired = 3 };
@@ -34,6 +38,9 @@ struct BufferEntry {
     // release once the fields above it are written; read with acquire.
     std::atomic<std::uint32_t> word{0};
     // Written by the thread that makes the entry, before its word.
+    // Which buffer this is, of all that ever were: no other gets its number, where a handle's generation comes round again.
+    // Read by a thread that may be late (host/mesh_table.h).
+    std::atomic<std::uint64_t> number{0};
     std::uint64_t holder = 0, memory = 0;
     std::uint32_t bytes = 0;
     std::uint8_t usage = 0, bind = 0;
@@ -54,6 +61,9 @@ struct BufferEntry {
     // tried for it before flip room_retry_flip.
     bool room_refused = false;
     std::uint32_t room_retry_flip = 0;
+    // An index buffer's meshes in runs of triangles (host/mesh_table.h): made by the draws that ask for them, taken from it
+    // as the entry is taken back. Null in every entry that is free.
+    std::atomic<mesh_table::Meshes*> meshes{nullptr};
 };
 
 // Where a placed entry's bytes lie: a range of one of the copy pool's blocks, or of an import (kInPlaceBlock).

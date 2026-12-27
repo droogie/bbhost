@@ -11,16 +11,17 @@
 //
 // Here the renderer orders its own work - a barrier ends every pass, and
 // dispatches, transfers and copies carry theirs - so the GPU half of that is
-// redundant, and the label's one other effect was on the command processor:
-// a wait it passes on a label still to be written puts what it then writes
-// to memory itself (a query block's reset, a WRITE_DATA, a DMA_DATA) on the
-// GPU's timeline, behind the work before (hle/gnm_exec.cpp,
-// cp_write_after_waits). So ours writes a two-dword NOP {kGxBarrierMagic} in
-// the drain's place, and the command processor takes it as exactly that
-// wait: no label, no end-of-pipe event, no wait, nothing for the GPU. Over
-// the 12-place tour: 4.0M drains, each an EOP label (1.4 us of the command
-// processor, and a fill recorded at the end of the command buffer) and a
-// WAIT_REG_MEM (0.26 us) - 60 bytes of command buffer for 8.
+// redundant, and so is the other half, the stall of the command processor: it
+// has nothing to write behind one - what a token writes to memory the renderer
+// orders with its other work, and no packet writes any but the labels. So ours
+// writes a two-dword NOP {kGxBarrierMagic} in the drain's place - no label, no
+// end-of-pipe event, no wait, nothing for the GPU - and the command processor
+// counts it. It is written at all because writing nothing moves where a
+// frame's command buffer ends in its chunk, which has moved the flips' pacing
+// before (prepareFlip's room, decomp/gx/dead_packets.cpp). Over the 12-place
+// tour: 4.0M drains, each an EOP label (1.4 us of the command processor, and a
+// fill recorded at the end of the command buffer) and a WAIT_REG_MEM (0.26 us)
+// - 60 bytes of command buffer for 8.
 //
 // A leaf: the drain's arguments are (command buffer, event, cache action);
 // it reads and writes the command buffer {+0x8 end, +0x10 write pointer,

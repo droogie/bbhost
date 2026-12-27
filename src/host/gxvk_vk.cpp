@@ -47,6 +47,7 @@
 #include "host/gpu_internal.h"
 #include "host/gxvk_budget.h"
 #include "host/memory_policy.h"
+#include "host/mesh_table.h"
 #include "host/gxvk_table.h"
 #include "hle/modules.h"
 #include "log.h"
@@ -673,7 +674,10 @@ void gxvk_begin_recording_locked() {
     std::optional<cache_rw::Write> cw;  // (the pool's draws shut out once for all of them, not at each)
     const auto take_back = [&cw](std::uint32_t index) {
         if (!cw) cw.emplace(cache_rw::kBuffers);
-        if (BufferEntry* e = gxvk::entry_at(index)) let_go_locked(*e);
+        if (BufferEntry* e = gxvk::entry_at(index)) {
+            let_go_locked(*e);
+            mesh_table::forget(*e);
+        }
         gxvk::recycle(index);
         g_taken_back.fetch_add(1, std::memory_order_relaxed);
     };

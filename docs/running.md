@@ -158,7 +158,10 @@ and the next start removes it.
 
 ## Controls
 
-A controller works as on the console. Without one, the keyboard and mouse
+A controller works as on the console, its vibration included: the game's own
+option turns that off, and it rests while the keyboard and mouse are used.
+
+Without a controller the keyboard and mouse
 take over and the button prompts follow: the mouse turns the camera and works
 in the menus, and every action can be rebound (F9 or the game's Key Bindings
 menu) - to a key, any of five mouse buttons, or the wheel turned up or down
@@ -498,10 +501,9 @@ drawn, so the command processor does not look each draw's bytes up; one
 that finds no room keeps the mirrors until a later draw finds room for it
 (`BBHOST_GXVK_ROOM_RETRY=0` leaves it on the mirrors for good, as before;
 `BBHOST_GXVK_BUFFERS=0` goes back to
-the mirrors for all of them; `=1` makes the copies with
-`BBHOST_TIGHT_MEMORY=1` too). On
-a smaller integrated GPU (a Steam Deck) each buffer's place in the
-game's memory is looked up once and kept, with no copy
+the mirrors for all of them). On
+a smaller integrated GPU (a Steam Deck) and with `BBHOST_TIGHT_MEMORY=1` each
+buffer's place in the game's memory is looked up once and kept, with no copy
 (`BBHOST_GXVK_IN_PLACE=0` makes copies there, `=1` keeps the place on any
 GPU). With small video memory the copies have a
 budget - an eighth of the video memory free at the start,
@@ -852,6 +854,23 @@ edges stay per pixel. At the Abhorrent Beast one such pixel shader shaded 1 to
 pipeline libraries, runs Full (the log's `gpu: variable-rate shading` line
 says which); a pixel shader that writes depth or stencil, or uses the sample
 mask, keeps a full rate unless the driver allows coarse shading with it. `BBHOST_VRS=0` turns the extension off.
+
+Distant characters (F9's Detail section, below Model detail; it changes at
+once) decides how often the characters past the nearest ten move. The game
+moves the ten nearest every frame and the others every second frame, by a step
+twice as long, if they are on the screen or among the nearest twenty; what is
+farther and behind the camera moves every fifth. So where more than ten are
+about - seven more in the Nightmare of Mensis from its north path - the farther
+ones move at half the frame rate beside near ones that move smoothly. Every
+frame, the default, moves them all as the game moves the near ones
+(`engine/chr_rate.h`: a number among the game's own settings for its
+characters, put out of reach); what is behind the camera keeps its fifth. On a
+Steam Deck those seven cost the main loop half a millisecond a frame and an
+uncapped frame rate about 1%; three more in Central Yharnam cost nothing to
+measure. While another player is in your world the game's own way stays: the
+order a session's characters are sent in goes by the same number.
+`BBHOST_DISTANT_CHARACTERS=0` or `=1` stands in for the setting for a run; the
+log's `characters:` line says which way it is.
 
 The native frame clock (experimental, off by default: Native frame clock
 (experimental) under F9's Frame rate, or the same switch on the setup

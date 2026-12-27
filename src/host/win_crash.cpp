@@ -9,7 +9,7 @@
 #include "engine/sf_heap_probe.h"
 #include "hle/fs.h"
 #include "hle/modules.h"
-#include "host/draw_hooks.h"
+#include "host/plugin_calls.h"
 #include "log.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -87,7 +87,12 @@ void where_log(std::uint64_t a, const char* what) {
     }
 }
 
-void report(EXCEPTION_POINTERS* ep, DWORD tid) {
+void in_plugin_log(const plugin_calls::In& in) {
+    if (in.plugin) host_log("  inside plugin %s's %s", in.plugin, in.what);
+}
+
+// `in`: the plugin's callback the faulting thread was in.
+void report(EXCEPTION_POINTERS* ep, DWORD tid, const plugin_calls::In& in) {
     const EXCEPTION_RECORD* r = ep->ExceptionRecord;
     const CONTEXT* c = ep->ContextRecord;
     const std::uint64_t pc = c->Rip;
@@ -106,7 +111,7 @@ void report(EXCEPTION_POINTERS* ep, DWORD tid) {
              static_cast<unsigned long long>(in_guest(pc) ? guest_pc(legacy_cpu_guest_pc(pc)) : pc), code_name(r->ExceptionCode),
              static_cast<unsigned long>(r->ExceptionCode), kind, static_cast<unsigned>(tid));
     legacy_cpu_crash_line(pc);
-    if (const char* plugin = draw_hooks::in_call()) host_log("  inside plugin %s's on_draw hook (plugin API 31)", plugin);
+    in_plugin_log(in);
     host_log("  rax=%llx rdi=%llx rsi=%llx rdx=%llx rcx=%llx r8=%llx r13=%llx r15=%llx rsp=%llx rbp=%llx",
              static_cast<unsigned long long>(c->Rax), static_cast<unsigned long long>(c->Rdi),
              static_cast<unsigned long long>(c->Rsi), static_cast<unsigned long long>(c->Rdx),
@@ -195,6 +200,7 @@ void report(EXCEPTION_POINTERS* ep, DWORD tid) {
 HANDLE g_report_go = nullptr, g_report_done = nullptr;
 EXCEPTION_POINTERS* g_report_ep = nullptr;
 DWORD g_report_tid = 0, g_reporter_tid = 0;
+plugin_calls::In g_report_in;  // the faulting thread's: the reporter's own says nothing
 SRWLOCK g_report_lock = SRWLOCK_INIT;
 
 DWORD WINAPI reporter_main(void*) {
@@ -204,7 +210,7 @@ DWORD WINAPI reporter_main(void*) {
             host_log("crash: STACK_OVERFLOW rsp=0x%llx (thread %lu); the report follows",
                      static_cast<unsigned long long>(g_report_ep->ContextRecord->Rsp), static_cast<unsigned long>(g_report_tid));
         }
-        report(g_report_ep, g_report_tid);
+        report(g_report_ep, g_report_tid, g_report_in);
         std::fflush(nullptr);
         SetEvent(g_report_done);
     }
@@ -214,12 +220,13 @@ DWORD WINAPI reporter_main(void*) {
 // be started.
 void report_elsewhere(EXCEPTION_POINTERS* ep) {
     if (!g_report_go || GetCurrentThreadId() == g_reporter_tid) {  // (a fault in the reporter itself: it reports on its own stack)
-        report(ep, GetCurrentThreadId());
+        report(ep, GetCurrentThreadId(), plugin_calls::t_in);
         return;
     }
     AcquireSRWLockExclusive(&g_report_lock);
     g_report_ep = ep;
     g_report_tid = GetCurrentThreadId();
+    g_report_in = plugin_calls::t_in;
     SetEvent(g_report_go);
     WaitForSingleObject(g_report_done, 30000);
     ReleaseSRWLockExclusive(&g_report_lock);
@@ -246,7 +253,7 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
     // filter before std::terminate would. The vectored handler reports only
     // faults (every thrown exception passes it first), so the report of
     // where it was thrown is made here.
-    if (!reportable(code) && t_reporting++ == 0) report(ep, GetCurrentThreadId());
+    if (!reportable(code) && t_reporting++ == 0) report(ep, GetCurrentThreadId(), plugin_calls::t_in);
     hle_fs_log_recent_opens();
     host_log("crash: unhandled exception 0x%lx%s at 0x%llx; exiting 139", static_cast<unsigned long>(code),
              code == 0x20474343 ? " (a C++ exception nothing caught)" : "", static_cast<unsigned long long>(ep->ContextRecord->Rip));
@@ -271,6 +278,7 @@ void log_own_stack() {
 // and where, then leaves with 134.
 [[noreturn]] void end_after(const char* what) {
     host_log("crash: %s (thread %lu)", what, static_cast<unsigned long>(GetCurrentThreadId()));
+    in_plugin_log(plugin_calls::t_in);
     log_own_stack();
     hle_fs_log_recent_opens();
     std::fflush(nullptr);

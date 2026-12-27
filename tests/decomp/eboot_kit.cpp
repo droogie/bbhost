@@ -265,11 +265,14 @@ __attribute__((weak)) int decomp_placed(const char*) { return 0; }
 // What the loader binds imports with (core/imports.h), for a test: traps.
 std::string lookup_nid_name(std::string_view nid) { return std::string(nid); }
 
+std::string import_name(const std::string& name, int plt_index) {
+    // The PLT's order names the slot the game calls (core/imports.cpp).
+    return plt_index >= 0 && plt_index < kPltNameCount && kPltNames[plt_index] ? std::string(kPltNames[plt_index]) : name;
+}
+
 std::uint64_t bind_import(const std::string& nid_name, const std::string& nid, std::uint64_t got, int plt_index) {
     using namespace eboot_kit;
-    // The PLT's order names the slot the game calls (core/imports.cpp).
-    const std::string name =
-        plt_index >= 0 && plt_index < kPltNameCount && kPltNames[plt_index] ? std::string(kPltNames[plt_index]) : nid_name;
+    const std::string name = import_name(nid_name, plt_index);
     static const struct {
         const char* name;
         const void* fn;

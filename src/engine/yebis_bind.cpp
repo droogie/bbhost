@@ -447,7 +447,7 @@ void run_ordered(const Work& work) {
             continue;
         }
         const Copy& c = work.copies[i];
-        if (host_gpu_mem_write_ordered(c.dst, g_arena + c.at, c.bytes, nullptr)) {
+        if (host_gpu_mem_write_ordered(c.dst, g_arena + c.at, c.bytes)) {
             g_ordered.fetch_add(1, std::memory_order_relaxed);
         } else if (hle_kernel_va_mapped(c.dst, c.bytes)) {
             // Not on the GPU's timeline (not imported memory): everything

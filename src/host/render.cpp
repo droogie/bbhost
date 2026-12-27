@@ -41,6 +41,7 @@
 #include "host/import_fallback.h"
 #include "host/import_linger.h"
 #include "host/index_max.h"
+#include "host/kept_clears.h"
 #include "host/label_landing.h"
 #include "host/list_resolve.h"
 #include "host/lvp_split.h"
@@ -54,6 +55,9 @@
 #include "host/shader_overrides.h"
 #include "host/translation_cache.h"
 #include "host/vertex_plan.h"
+#include "host/home_bytes.h"
+#include "host/mesh_table.h"
+#include "host/recipe_table.h"
 
 #include "host/cb_proof.h"
 #include "host/gxvk.h"
@@ -102,6 +106,7 @@
 #include <cstdarg>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <filesystem>
 #include <fstream>
@@ -295,7 +300,7 @@ bool primitive_topology(std::uint32_t prim, VkPrimitiveTopology& topo, bool& rec
 }
 
 // ---- images -----------------------------------------------------------------
-std::map<std::uint64_t, RtImage> g_rts;   // by base VA
+std::map<std::uint64_t, RtImage> g_rts;   // by base VA: the targets, and the copies' snapshots (RtImage::snapshot)
 // Stage 4b.1b: a target let go stays allocated - its node out of the map, its
 // Vulkan objects destroyed - for kRtGraveFlips flips, so the targets the
 // command processor published for the pool's draws stay readable while a
@@ -685,6 +690,9 @@ struct GfxPipeline {
     // whether its Vulkan pipeline was the one the manifest built at the start.
     std::shared_ptr<struct PipelineRecipe> recipe;
     bool prebuilt = false;
+    // Where its vertex stage puts a mesh (host/recipe_table.h), by the shape of a draw: made by the first draw that asks
+    // (runs_stage_of), on whichever thread, and never given back.
+    recipe_table::Stage* runs_stage = nullptr;
 };
 std::unordered_map<std::uint64_t, GfxPipeline> g_gfx;  // never erased, so references to pipelines stay valid
 
@@ -786,17 +794,15 @@ std::atomic<std::uint64_t> g_rt_created{0}, g_untraced_draws{0}, g_clears{0}, g_
 // line), and each source, destination and reason is logged once.
 enum CopyRefusal : int {
     kCopyRefusedSmaller,      // fewer bytes than the source target holds
-    kCopyRefusedSnapshot,     // the source is a copy's snapshot, not a drawn target
     kCopyRefusedUndrawn,      // a target nothing has drawn into yet
     kCopyRefusedDepthFormat,  // a depth format without a copy path
     kCopyRefusedNoImage,      // the destination image (or the depth scratch) could not be made
     kCopyRefusedCount
 };
-const char* const kCopyRefusedNames[kCopyRefusedCount] = {"smaller destination", "snapshot source", "undrawn source",
-                                                          "depth format", "no image"};
+const char* const kCopyRefusedNames[kCopyRefusedCount] = {"smaller destination", "undrawn source", "depth format", "no image"};
 const char* const kCopyRefusedWhy[kCopyRefusedCount] = {
-    "fewer bytes than the source target holds", "the source is a copy's snapshot, not a drawn target",
-    "nothing has drawn into the source yet", "a depth format without a copy path", "the destination image could not be made"};
+    "fewer bytes than the source target holds", "nothing has drawn into the source yet", "a depth format without a copy path",
+    "the destination image could not be made"};
 std::atomic<std::uint64_t> g_copy_refused[kCopyRefusedCount] = {};
 // Copies one destination long out of a larger target, the overlap copied
 // into the destination's image (copy_overlap_locked).
@@ -860,6 +866,9 @@ std::atomic<std::uint64_t> g_vertex_input_draws{0}, g_vertex_input_kept{0}, g_ve
 std::atomic<std::uint64_t> g_vertex_version_records{0};  // records a copy version held, bound there (not the mirrors' stale page)
 std::atomic<std::uint64_t> g_vertex_tables_with_input{0};  // vertex-input draws whose vertex shader still reads the table
 std::atomic<std::uint64_t> g_vertex_staged_records{0};  // plan_vertex_input: records copied into device memory for their draw
+// Draws of the pool whose mesh was cut down to what may be on the screen (cut_draw), spliced; and of them drawn whole after
+// all, a buffer they rested on holding other bytes at the draw's place than at its commit.
+std::atomic<std::uint64_t> g_cut_spliced{0}, g_cut_whole{0};
 // plan_vertex_input: records in host memory whose extent stopped at the end of
 // their GX buffer, and of those the ones the mirrors then kept (BBHOST_VERTEX_CLAMP).
 std::atomic<std::uint64_t> g_vertex_records_clamped{0}, g_vertex_clamped_mirrored{0};
@@ -1626,7 +1635,7 @@ bool vb_race_wide_on() { return g_vb_race_level == 3; }
 void vb_race_note_locked(const char* name, std::uint64_t va, std::uint64_t bytes, bool mirrored, std::uint8_t why, std::uint64_t holder) {
     if (!g_vb_race) return;
     static const bool hooked = [] {
-        if (label_landing::on() && g_vb_race_land) label_landing::set_before_land(&vb_race_before_land);
+        if (g_vb_race_land) label_landing::set_before_land(&vb_race_before_land);
         return true;
     }();
     (void)hooked;
@@ -1640,7 +1649,7 @@ void vb_race_note_locked(const char* name, std::uint64_t va, std::uint64_t bytes
     }
     if (watched) {
         std::uint64_t done = 0;
-        if (g.timeline && vkGetSemaphoreCounterValue(g.device, g.timeline, &done) == VK_SUCCESS && done)
+        if (vkGetSemaphoreCounterValue(g.device, g.timeline, &done) == VK_SUCCESS && done)
             vb_race_retired_locked(done - 1);
     }
     if (!bytes || bytes > (16u << 20) || watched > (1u << 20) || !hle_kernel_va_mapped(va, bytes)) return;
@@ -1769,7 +1778,7 @@ void vb_race_retired_locked(std::uint64_t serial) {
             ++g_vb_why_changed[w.why];
             ++g_vb_hands_changed[w.hands & 31];
             if (w.loading) ++g_vb_loading_changed;
-            const bool late = !w.land_checked && label_landing::on() && label_landing::landed() > w.serial;
+            const bool late = !w.land_checked && label_landing::landed() > w.serial;
             if (late) ++g_vb_changed_late;
             if (g_vb_race_log_all && g_vb_changed <= 20000) {
                 // One line a change: what it was, how far behind the GPU ran,
@@ -2121,9 +2130,6 @@ void image_barrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, 
                          1, &b);
 }
 
-// Copies of render targets made by the engine's buffer-copy shader, keyed
-// by the destination memory; sampled like the targets themselves.
-std::map<std::uint64_t, RtImage> g_snapshots;
 // For fills (find_rt_for_fill, render_htile_fill_locked): the largest target
 // or snapshot made, in bytes, so a fill looks only at targets that start
 // within that distance below it; and every address a depth target's HTILE
@@ -2137,7 +2143,7 @@ void destroy_rt_image(RtImage& r) {
     if (copy_census::on()) copy_census::retire(r.base);
     // A pending copy out of it is made from this image (destroyed once the work in
     // flight has run); one into it is never made (BBHOST_COPY_ELIDE).
-    if (copy_elide_live() && rt_at_locked(r.base) == &r) copy_elide_touch_locked(r.base, copy_elide::kRetire);
+    if (copy_elide_live() && find_render_target(r.base) == &r) copy_elide_touch_locked(r.base, copy_elide::kRetire);
     if (r.view_clear) {
         r.view_clear = r.view_clear_load = false;
         ++g_vc_dropped;
@@ -2271,6 +2277,21 @@ bool take_pending_htile(std::uint64_t key, RtImage& r) {
 }
 std::atomic<std::uint64_t> g_fill_pending{0}, g_fill_applied{0};
 
+// Clear tokens whose view has no image yet, kept with the resource they clear
+// (host/kept_clears.h) until something uses it (kept_clears_make_locked).
+// BBHOST_KEPT_CLEARS=0: such a clear goes by address, as a fill does
+// (clear_by_address_locked), as before.
+kept_clears::Table<GpuClearView> g_kept;  // under g.mu
+struct KeptCounts {
+    std::uint64_t kept = 0, resources = 0;          // clears kept; the first ones a resource had at a place
+    std::uint64_t covered = 0;                      // by a later clear
+    std::uint64_t ran[kKeptUses] = {};              // at the resource's first use, by what it was
+    std::uint64_t images[kKeptUses] = {};           // and the images that made
+    std::uint64_t copied_over = 0, gone = 0;        // by a copy over the whole image; with their resource
+    std::uint64_t by_address[kKeptByAddresses] = {};
+    std::uint64_t no_image = 0;                     // no image could be made for them
+} g_kept_n;  // under g.mu
+
 // Bumped whenever what rt_image() would answer for the same registers can
 // change: a target or snapshot made, dropped or replaced, or an unpadded
 // extent learned. target_image() reuses its last answer until then.
@@ -2283,20 +2304,18 @@ std::atomic<std::uint64_t> g_rt_gen{1};  // (atomic: stage 4b.1b's pool reads it
 // objects (a target's format and size are its object's for life).
 std::atomic<std::uint64_t> g_rt_erase_gen{1};
 
-// A target or snapshot out of its map, the next one's place returned; a
-// target's object to the graveyard. Its images are let go before, while it is
-// the map's still (destroy_rt_image makes a copy pending out of it), and both
-// under one cache_rw::Write(kTargets): the pool's draws look the maps up.
-std::map<std::uint64_t, RtImage>::iterator rt_unlink_locked(std::map<std::uint64_t, RtImage>& m, std::map<std::uint64_t, RtImage>::iterator it) {
+// A target or snapshot out of the map, the next one's place returned, its
+// object to the graveyard. Its images are let go before, while it is the
+// map's still (destroy_rt_image makes a copy pending out of it), and both
+// under one cache_rw::Write(kTargets): the pool's draws look the map up.
+std::map<std::uint64_t, RtImage>::iterator rt_unlink_locked(std::map<std::uint64_t, RtImage>::iterator it) {
     const auto next = std::next(it);
-    if (&m == &g_rts) {
-        g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);
-        rt_bury_locked(it);
-    } else {
-        m.erase(it);
-    }
+    g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);
+    rt_bury_locked(it);
     return next;
 }
+// What an image of the map is, for the log.
+const char* rt_kind(const RtImage& r) { return r.snapshot ? "snapshot" : r.depth ? "depth target" : "colour target"; }
 
 // Milliseconds of a monotonic clock, for ages of a second and more (the
 // reuse retire's idle times, the once-a-second sweeps). On Linux the kernel's
@@ -2468,26 +2487,45 @@ const bool g_rt_draw_gen = [] {
     return !(e && e[0] == '0');
 }();
 // Under g.mu: targets found already that generation's; taken from no
-// generation, a dead resource's, another live resource's; images made for a
-// generation, of them ones the registry would have given another; target
-// lookups with no generation, by what asked: [0] a native draw whose view
-// was not seen made, [1] YEBIS's draws, [2] Scaleform's, [3] packet draws,
-// [4] a clear token whose view was not seen made.
-std::uint64_t g_draw_gen_same = 0, g_draw_gen_taken[3] = {}, g_draw_gen_made = 0, g_draw_gen_made_other = 0, g_draw_gen_none[5] = {};
+// generation, a dead resource's, one's whose end is still on its way here (the
+// registry has the new resource at the memory already; the renderer walks the
+// old one's end with the submission that carries it), another live resource's;
+// images made for a generation, of them ones the registry would have given
+// another; target lookups with no generation, by what asked: [0] a native draw
+// whose view was not seen made, [1] YEBIS's draws, [2] Scaleform's and the
+// wrapper's own, [3] packet draws, [4] a clear token whose view was not seen
+// made; and the display's own buffers, which are no resource of the game's and
+// have none.
+std::uint64_t g_draw_gen_same = 0, g_draw_gen_taken[4] = {}, g_draw_gen_made = 0, g_draw_gen_made_other = 0, g_draw_gen_none[5] = {};
+std::uint64_t g_draw_gen_display = 0;
+void count_no_generation(int asker, std::uint64_t base) {
+    if (hle_video_is_display_buffer(base)) {
+        ++g_draw_gen_display;
+        return;
+    }
+    ++g_draw_gen_none[asker];
+    static const char* const kAsker[kAskers] = {"a native draw", "a draw of YEBIS's", "a draw of Scaleform's or the wrapper's", "a packet draw", "a clear"};
+    static int logs = 0;  // under g.mu
+    if (logs++ < 12) {
+        host_log("render: %s names no resource for its target 0x%llx: found by its address (flip %llu)", kAsker[asker],
+                 static_cast<unsigned long long>(base), static_cast<unsigned long long>(hle_video_flip_count()));
+    }
+}
 void rt_take_generation(RtImage& r, std::uint32_t gen) {
     if (!gen) return;
     if (static_cast<std::uint32_t>(r.gx_gen) == gen) {
         ++g_draw_gen_same;
         return;
     }
-    const int why = !r.gx_gen ? 0 : r.dead_ms ? 1 : 2;
+    const int why = !r.gx_gen ? 0 : r.dead_ms ? 1 : static_cast<std::uint32_t>(rt_resource_gen(r.base, 1)) == gen ? 2 : 3;
     ++g_draw_gen_taken[why];
-    static int logs = 0;
-    if (logs++ < 12) {
-        host_log("render: %s target 0x%llx %ux%u format %d drawn as generation %u's, %s%llu", r.depth ? "depth" : "colour",
-                 static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format), gen,
-                 why == 0 ? "no resource's before" : why == 1 ? "a dead resource's before: generation " : "another live resource's before: generation ",
-                 static_cast<unsigned long long>(why ? r.gx_gen : 0));
+    static int logs[4] = {};
+    static const char* const kBefore[4] = {"no resource's before", "a dead resource's before", "before one's whose end is on its way",
+                                           "another live resource's before"};
+    if (logs[why]++ < 8) {
+        host_log("render: %s target 0x%llx %ux%u format %d drawn as generation %u's, %s: generation %llu (flip %llu)", r.depth ? "depth" : "colour",
+                 static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format), gen, kBefore[why],
+                 static_cast<unsigned long long>(r.gx_gen), static_cast<unsigned long long>(hle_video_flip_count()));
     }
     if (!g_rt_draw_gen) return;
     r.gx_gen = gen;
@@ -2505,18 +2543,18 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
     if (copy_elide_live()) {
         if (t_elide_lookup) {
             // An attachment of an in-order draw: noted for its decision (copy_elide_bound_locked) while the lookup keeps
-            // the target; one it replaces (another shape) or makes over a snapshot has the copy made first, as below.
+            // the target; one it replaces (another shape) or makes of a copy's snapshot has the copy made first, as below.
             if (g_elide_mutant != 1) {
-                const auto it = g_rts.find(base);
-                const RtImage* r = it != g_rts.end() ? &it->second : nullptr;
-                if (r && r->format == format && r->width == width && r->height == height && r->layers >= layers && r->depth == depth) {
+                const RtImage* r = find_render_target(base);
+                if (r && !r->snapshot && r->format == format && r->width == width && r->height == height && r->layers >= layers &&
+                    r->depth == depth) {
                     copy_elide_bound_locked(base);
                 } else {
                     copy_elide_touch_locked(base, copy_elide::kWrite);
                 }
             }
         } else if (copy_elide_hides(base) || g_elide.is_src(base)) {
-            const RtImage* r = rt_at_locked(base);
+            const RtImage* r = find_render_target(base);
             if (!r || r->format != format || r->width != width || r->height != height || r->layers < layers || r->depth != depth) {
                 static int logs = 0;  // under g.mu
                 if (logs < 16) {
@@ -2550,51 +2588,10 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         refill.fill_va = old.fill_va;
         refill.fill_bytes = old.fill_bytes;
     };
-    if (auto st = g_snapshots.find(base); st != g_snapshots.end()) {
-        RtImage& snap = st->second;
-        if (!depth && layers == 1 && snap.initialised && snap.format == format && snap.width == width && snap.height == height) {
-            // Copy dispatch wrote this address before any draw created a
-            // colour target here (the blur ping-pong dest). Keep those
-            // pixels: destroying the snapshot and allocating a new image
-            // left 0x1508e0000 black while 0x16ab40000 held the clinic.
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            if (auto it = g_rts.find(base); it != g_rts.end()) {
-                destroy_rt_image(it->second);
-                rt_unlink_locked(g_rts, it);
-                ++g_rt_gen;
-                bump_view_epoch();
-            }
-            RtImage promoted = std::move(snap);
-            g_snapshots.erase(st);
-            ++g_rt_gen;
-            bump_view_epoch();
-            if (g_pending_clears.erase(base)) ++g_pending_gen;
-            tex_event(base, static_cast<std::uint64_t>(width) * height * 4, "render target 0x%llx %ux%u format %d: promoted from a snapshot",
-                      static_cast<unsigned long long>(base), width, height, format);
-            static std::atomic<int> logs{0};
-            if (logs.fetch_add(1) < 16) {
-                host_log("render: promoted snapshot 0x%llx to colour target %ux%u format %d",
-                         static_cast<unsigned long long>(base), width, height, format);
-            }
-            ++g_rt_gen;
-            g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (the next run publishes its targets anew)
-            RtImage& kept = g_rts.emplace(base, std::move(promoted)).first->second;  // (a new object: the old one is unlinked)
-            g_max_rt_bytes = std::max<std::uint64_t>(g_max_rt_bytes, rt_size_bytes(kept));
-            rt_written(kept);
-            rt_take_generation(kept, gen);
-            return &kept;
-        }
-        g.rt_replacements.fetch_add(1);
-        take_fill(st->second);
-        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-        destroy_rt_image(st->second);
-        rt_unlink_locked(g_snapshots, st);
-        ++g_rt_gen;
-        bump_view_epoch();
-    }
     RtImage grown_from;  // a layered target that needs more layers; its layers are copied into the new image
     bool grow = false;
     bool carry = false;  // the same memory in another format of its texel size: grown_from's pixels carried over
+    kept_clears_make_locked(base, gen, kKeptDraw);  // the clears its resource had before any image: they make it
     auto it = g_rts.find(base);
     if (it != g_rts.end()) {
         RtImage& r = it->second;
@@ -2602,6 +2599,26 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         // faces are drawn one slice at a time), so fewer slices than the image
         // has is the same target.
         if (r.format == format && r.width == width && r.height == height && r.layers >= layers) {
+            if (r.snapshot) {
+                // A copy wrote this address before any draw bound a target
+                // here (the blur ping-pong's destination): its image is the
+                // target's from now on, pixels and all. What was looked up
+                // among the drawn targets alone is looked up again.
+                {
+                    cache_rw::Write rts_cw(cache_rw::kTargets);  // the pool's draws read it
+                    r.snapshot = false;
+                }
+                ++g_rt_gen;
+                g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (the next run publishes its targets anew)
+                bump_view_epoch();
+                tex_event(base, static_cast<std::uint64_t>(width) * height * 4, "render target 0x%llx %ux%u format %d: a copy's snapshot until now",
+                          static_cast<unsigned long long>(base), width, height, format);
+                static std::atomic<int> logs{0};
+                if (logs.fetch_add(1) < 16) {
+                    host_log("render: a copy's snapshot 0x%llx is a colour target from now on, %ux%u format %d",
+                             static_cast<unsigned long long>(base), width, height, format);
+                }
+            }
             if (!r.slice_bytes) r.slice_bytes = slice_bytes;
             apply_pending_clear(r);
             rt_written(r);
@@ -2654,7 +2671,7 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
         }
         cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
         if (!grow && !carry) destroy_rt_image(r);
-        rt_unlink_locked(g_rts, it);
+        rt_unlink_locked(it);
         ++g_rt_gen;
         bump_view_epoch();
     }
@@ -2743,7 +2760,7 @@ RtImage* rt_image(std::uint64_t base, VkFormat format, std::uint32_t width, std:
     ++g_rt_gen;
     cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
     g_rt_erase_gen.fetch_add(1, std::memory_order_acq_rel);  // (the next run publishes its targets anew)
-    if (const auto old = g_rts.find(base); old != g_rts.end()) rt_unlink_locked(g_rts, old);  // (a new object, never one in place)
+    if (const auto old = g_rts.find(base); old != g_rts.end()) rt_unlink_locked(old);  // (a new object, never one in place)
     RtImage& created = g_rts.emplace(base, r).first->second;
     g_max_rt_bytes = std::max<std::uint64_t>(g_max_rt_bytes, rt_size_bytes(created));
     rt_written(created);
@@ -4296,6 +4313,7 @@ struct VertexInputPlan {
     // By element: the guest address it reads at vertex 0 (a binding's va is its lowest element's, and a binding may hold
     // elements of several records copied side by side: RunDigest's vertex input).
     std::uint64_t el_va[16] = {};
+    std::uint32_t handle[16] = {};  // by element: the GX buffer it is bound from (host/gxvk.h), where `served` is kServedHandle
 };
 // BBHOST_SLOW_DIAG=1 (a diagnostic, off by default): where each draw's
 // vertex elements and indices are read from - by what served them, and so
@@ -8503,7 +8521,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         if (vs_noted) note_sweep_hit(vs_key);
         if (vs_noted) {
             note_stage_translation(0, vs_words, vs_key, stage_lean);
-            note_vs_precompile_miss(vs_name, vs_in);
+            if (!ds_lift && !ds_native) note_vs_precompile_miss(vs_name, vs_in);  // (a domain shader is not compiled ahead)
             note_image_dims(0, vs_name, vs_prog, pl.vs.meta(), vs_dims);
             note_first_translation(0, vs_name);
             if (!gs_lift) note_vs_dependencies(vs_name, vs_words, vs_input, output_links, stage_lean, s, vs_dims, vs_sampler_modes);
@@ -9676,6 +9694,7 @@ struct Precompiler {
     std::atomic<std::uint64_t> clip_twins_queued{0}, clip_twins_built{0}, clip_twins_failed{0};
     std::unordered_set<std::uint64_t> vs_stage_keys;            // under mu
     std::atomic<std::uint64_t> vs_queued{0}, vs_done{0}, vs_failed{0}, vs_translate_us{0}, vs_library_us{0}, vs_stage_hits{0};
+    std::atomic<std::uint64_t> vs_domains{0};  // domain shaders, left to their hull draws' pipelines
     std::uint64_t vs_miss_not_ready = 0, vs_miss_queued = 0, vs_miss_compiling = 0, vs_miss_failed = 0, vs_miss_path = 0, vs_miss_comp = 0, vs_miss_rsrc = 0, vs_miss_out_cntl = 0,
                   vs_miss_formats = 0, vs_miss_elements = 0, vs_miss_dims = 0, vs_miss_modes = 0, vs_miss_other = 0;  // under mu
     std::vector<std::string> not_ready;                         // under mu: the first draw translations with no record
@@ -10329,6 +10348,7 @@ std::atomic<UniformCounts*> g_uniform_counts{nullptr};
 thread_local UniformCounts* t_uniform_counts = nullptr;
 std::atomic<std::uint64_t> g_uniform_misfits{0};
 std::atomic<std::uint64_t> g_uniform_short{0};  // note_uniform_short
+std::atomic<std::uint64_t> g_uniform_padded{0};  // one shorter than what its stage reads, copied with zeros after its bytes (BBHOST_TOOLING=1)
 std::atomic<std::uint64_t> g_storage_lean_draws{0};  // drawn with it (counted with BBHOST_TOOLING=1)
 __attribute__((noinline)) UniformCounts& uniform_counts_made() {
     UniformCounts* const c = new UniformCounts;  // kept to the exit: the report sums every thread's
@@ -10754,6 +10774,7 @@ std::string translation_error_kind(const std::string& e) {
 // The shader sweep's results (shader_sweep_start).
 struct SweepStats {
     std::atomic<std::uint64_t> queued{0}, done{0}, skipped{0}, failed{0}, us{0}, eboot{0}, bundles{0};
+    std::atomic<std::uint64_t> domains{0};  // domain shaders, left to their hull draws' pipelines
     std::mutex mu;
     std::map<std::string, std::uint64_t> fail_reasons;  // under mu
     std::unordered_set<std::uint64_t> keys;              // under mu: the stage keys it compiled (and their twins)
@@ -11334,6 +11355,16 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
     rec.out_cntl = regs[8];
     const gcn::Program prog = gcn::decode(code.words.data(), code.words.size());
     if (!prog.errors.empty()) return give_up("decode");
+    // A domain shader: a container of the vertex type whose program reads its
+    // patch from the tessellation's local memory. Its stage takes the patch as
+    // its hull shader leaves it, so the pipeline of its hull draws makes it
+    // (the hull prebuild, the pipeline manifest, the draw), nothing here.
+    // (ds_swizzle_b32, 53, reads no memory: gcn/translate.cpp's uses_lds.)
+    if (std::any_of(prog.insts.begin(), prog.insts.end(),
+                    [](const gcn::Inst& in) { return in.enc == gcn::Enc::DS && !in.gds && in.op != 53; })) {
+        (job.sweep ? g_sweep_stats.domains : w.vs_domains).fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     gcn::TranslateOptions paths_options;  // as paths_for
     paths_options.stage = gcn::Stage::Vertex;
     paths_options.rsrc1 = rec.rsrc1;
@@ -11607,11 +11638,12 @@ void sweep_thread(int index) {
                     g_sweeper.finished = true;
                     std::ofstream(g_sweeper.stamp_path, std::ios::trunc)
                         << g_sweeper.stamp << "shaders " << g_sweeper.total << " compiled " << g_sweep_stats.done.load() << " skipped "
-                        << g_sweep_stats.skipped.load() << " failed " << g_sweep_stats.failed.load() << "\n";
-                    host_log("render: shader sweep: done, %llu compiled into the caches, %llu compiled by the game first, %llu failed; %.1f s "
-                             "after it started (%.1f s of its threads' time)",
+                        << g_sweep_stats.skipped.load() << " failed " << g_sweep_stats.failed.load() << " domain "
+                        << g_sweep_stats.domains.load() << "\n";
+                    host_log("render: shader sweep: done, %llu compiled into the caches, %llu compiled by the game first, %llu failed, %llu "
+                             "domain shaders left to their hull draws' pipelines; %.1f s after it started (%.1f s of its threads' time)",
                              static_cast<unsigned long long>(g_sweep_stats.done.load()), static_cast<unsigned long long>(g_sweep_stats.skipped.load()),
-                             static_cast<unsigned long long>(g_sweep_stats.failed.load()),
+                             static_cast<unsigned long long>(g_sweep_stats.failed.load()), static_cast<unsigned long long>(g_sweep_stats.domains.load()),
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - g_sweeper.started).count(),
                              g_sweep_stats.us.load() / 1e6);
                 }
@@ -11732,7 +11764,8 @@ void compile_session_progress(std::uint64_t& total, std::uint64_t& done, std::ui
     }
     total = sweep_total + pre_done + pre_left;
     // What the sweep finished (a cancel drops the rest without doing it).
-    const std::uint64_t sweep_did = g_sweep_stats.done.load() + g_sweep_stats.skipped.load() + g_sweep_stats.failed.load();
+    const std::uint64_t sweep_did =
+        g_sweep_stats.done.load() + g_sweep_stats.skipped.load() + g_sweep_stats.failed.load() + g_sweep_stats.domains.load();
     done = std::min(sweep_did, sweep_total) + pre_done;
     (void)sweep_left;
     failed = g_sweep_stats.failed.load();
@@ -11780,12 +11813,14 @@ void shader_sweep_report() {
         left = g_sweeper.jobs.size() + static_cast<std::size_t>(g_sweeper.running);
     }
     host_log("render: shader sweep: %llu of %llu shaders (%llu the eboot's own, %llu the bundles') compiled into the caches (%.1f s of its "
-             "threads' time), %llu compiled by the game first, %llu failed, %zu left; stages a draw built that it had compiled %llu; "
+             "threads' time), %llu compiled by the game first, %llu failed, %llu domain shaders left to their hull draws' pipelines, %zu "
+             "left; stages a draw built that it had compiled %llu; "
              "%llu translations left out of the full translation cache%s%s",
              static_cast<unsigned long long>(g_sweep_stats.done.load()), static_cast<unsigned long long>(g_sweep_stats.queued.load()),
              static_cast<unsigned long long>(g_sweep_stats.eboot.load()), static_cast<unsigned long long>(g_sweep_stats.bundles.load()),
              g_sweep_stats.us.load() / 1e6, static_cast<unsigned long long>(g_sweep_stats.skipped.load()),
-             static_cast<unsigned long long>(g_sweep_stats.failed.load()), left, static_cast<unsigned long long>(g_sweep_stats.draw_hits.load()),
+             static_cast<unsigned long long>(g_sweep_stats.failed.load()), static_cast<unsigned long long>(g_sweep_stats.domains.load()), left,
+             static_cast<unsigned long long>(g_sweep_stats.draw_hits.load()),
              static_cast<unsigned long long>(translation_cache_bounded_left_out()), reasons.empty() ? "" : "; failed by reason:", reasons.c_str());
 }
 
@@ -12552,13 +12587,15 @@ void precompile_report() {
     host_log("render: vertex shaders compiled at creation: %llu clip-varying twins and %llu without vertex inputs among them "
              "(BBHOST_PREDICT_VARIANTS)", static_cast<unsigned long long>(g_vs_clip_twins.load()),
              static_cast<unsigned long long>(g_vs_fetchless.load()));
-    host_log("render: vertex shaders compiled at creation: %llu queued, %llu done, %llu failed (translate %.1f s, libraries %.1f s); "
+    host_log("render: vertex shaders compiled at creation: %llu queued, %llu done, %llu failed, %llu domain shaders left to their hull draws' "
+             "pipelines (translate %.1f s, libraries %.1f s); "
              "pipeline builds that found the stage ready %llu; no-fallback translations it did not serve: never queued %llu, still queued %llu, "
              "being compiled %llu, failed %llu, "
              "without vertex input %llu, VGPR_COMP_CNT %llu, resource registers %llu, output control %llu, constant formats %llu, "
              "elements %llu, image dims %llu, sampler modes %llu, other %llu",
              static_cast<unsigned long long>(w.vs_queued.load()), static_cast<unsigned long long>(w.vs_done.load()),
-             static_cast<unsigned long long>(w.vs_failed.load()), w.vs_translate_us.load() / 1e6, w.vs_library_us.load() / 1e6,
+             static_cast<unsigned long long>(w.vs_failed.load()), static_cast<unsigned long long>(w.vs_domains.load()),
+             w.vs_translate_us.load() / 1e6, w.vs_library_us.load() / 1e6,
              static_cast<unsigned long long>(w.vs_stage_hits.load()), static_cast<unsigned long long>(w.vs_miss_not_ready),
              static_cast<unsigned long long>(w.vs_miss_queued), static_cast<unsigned long long>(w.vs_miss_compiling),
              static_cast<unsigned long long>(w.vs_miss_failed), static_cast<unsigned long long>(w.vs_miss_path),
@@ -12597,7 +12634,7 @@ void precompile_report() {
     for (const std::string& n : w.not_ready) names += n;
     std::string reasons;
     for (const auto& [why, count] : w.fail_reasons) reasons += " " + why + " x" + std::to_string(count) + ";";
-    if (!reasons.empty()) host_log("render: pixel shaders not compiled at creation, by reason:%s", reasons.c_str());
+    if (!reasons.empty()) host_log("render: shaders not compiled at creation, by reason:%s", reasons.c_str());
     if (g_prebuild_report) g_prebuild_report();
     if (g_recipe_shadow_n[0].load() || g_recipe_shadow_n[1].load() || g_recipe_shadow_n[2].load()) {
         host_log("render: hull prebuild recipe shadow: synthesized recipes whose content key was the draw's: %llu; whose keys differ: %llu; "
@@ -15712,46 +15749,41 @@ void drain_target_blocks_locked() {
     };
     std::uint64_t moved = 0;
     int no_room = 0;  // (BBHOST_HEAP_DRAIN_FINISH) targets no hole took this turn, left for a later one
-    for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots}) {
-        for (auto& [base, r] : *m) {
-            if (!r.image || r.memory.block != block || !image_memory_in_vram(r.memory)) continue;
-            if (moved >= (32ull << 20)) return;
-            const std::uint64_t bytes = r.memory.size;
-            if (!rt_remake_locked(r, true)) {
-                // BBHOST_HEAP_DRAIN_FINISH: no other block's hole takes it, and
-                // the block is down to its last few - video memory of its own,
-                // and the block goes back.
-                const std::uint64_t left = image_heap_block_used_locked(block);
-                if (finish && heap_drain::leftover_own(true, left, bytes, vram_headroom()) &&
-                    rt_remake_locked(r, false, true)) {
-                    moved += bytes;
-                    g_td_bytes += bytes;
-                    ++g_td_targets;
-                    ++g_td_own;
-                    g_td_own_bytes += bytes;
-                    drain_diag("block %d: a %llu KiB %s no hole elsewhere takes, given video memory of its own (%llu MiB left in the block)",
-                               block, static_cast<unsigned long long>(bytes >> 10), m == &g_rts ? "target" : "snapshot",
-                               static_cast<unsigned long long>(left >> 20));
-                    continue;
-                }
-                if (finish) {  // the rest may still move: this one at a later turn
-                    if (no_room++ == 0)
-                        drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - the rest moves first", block,
-                                   static_cast<unsigned long long>(bytes >> 10), m == &g_rts ? "target" : "snapshot",
-                                   static_cast<unsigned long long>(left >> 20));
-                    if (no_room >= heap_drain::kNoRoomTurn) return;
-                    continue;
-                }
-                drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - passed over", block,
-                           static_cast<unsigned long long>(bytes >> 10), m == &g_rts ? "target" : "snapshot",
-                           static_cast<unsigned long long>(left >> 20));
-                pass_over();
-                return;
+    for (auto& [base, r] : g_rts) {
+        if (!r.image || r.memory.block != block || !image_memory_in_vram(r.memory)) continue;
+        if (moved >= (32ull << 20)) return;
+        const std::uint64_t bytes = r.memory.size;
+        if (!rt_remake_locked(r, true)) {
+            // BBHOST_HEAP_DRAIN_FINISH: no other block's hole takes it, and
+            // the block is down to its last few - video memory of its own,
+            // and the block goes back.
+            const std::uint64_t left = image_heap_block_used_locked(block);
+            if (finish && heap_drain::leftover_own(true, left, bytes, vram_headroom()) &&
+                rt_remake_locked(r, false, true)) {
+                moved += bytes;
+                g_td_bytes += bytes;
+                ++g_td_targets;
+                ++g_td_own;
+                g_td_own_bytes += bytes;
+                drain_diag("block %d: a %llu KiB %s no hole elsewhere takes, given video memory of its own (%llu MiB left in the block)",
+                           block, static_cast<unsigned long long>(bytes >> 10), rt_kind(r), static_cast<unsigned long long>(left >> 20));
+                continue;
             }
-            moved += bytes;
-            g_td_bytes += bytes;
-            ++g_td_targets;
+            if (finish) {  // the rest may still move: this one at a later turn
+                if (no_room++ == 0)
+                    drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - the rest moves first", block,
+                               static_cast<unsigned long long>(bytes >> 10), rt_kind(r), static_cast<unsigned long long>(left >> 20));
+                if (no_room >= heap_drain::kNoRoomTurn) return;
+                continue;
+            }
+            drain_diag("block %d: no room for a %llu KiB %s, %llu MiB left in the block - passed over", block,
+                       static_cast<unsigned long long>(bytes >> 10), rt_kind(r), static_cast<unsigned long long>(left >> 20));
+            pass_over();
+            return;
         }
+        moved += bytes;
+        g_td_bytes += bytes;
+        ++g_td_targets;
     }
     if (heap_drain::turn_stuck(no_room, moved, dropped, pinned_left && reloc_moved)) {
         drain_diag("block %d: nothing moved this turn, %d target(s) no hole takes, %llu MiB left - passed over", block, no_room,
@@ -15881,9 +15913,8 @@ void compact_image_heap_locked() {
         }
         // Render targets and snapshots, largest first, while the credit lasts.
         std::vector<std::pair<std::uint64_t, RtImage*>> moves;
-        for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots})
-            for (auto& [base, r] : *m)
-                if (r.image && r.memory.block == block && image_memory_in_vram(r.memory)) moves.push_back({r.memory.size, &r});
+        for (auto& [base, r] : g_rts)
+            if (r.image && r.memory.block == block && image_memory_in_vram(r.memory)) moves.push_back({r.memory.size, &r});
         std::stable_sort(moves.begin(), moves.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         for (const auto& [bytes, r] : moves) {
             if (!heap_compact::may_copy(credit, copied)) break;
@@ -15915,10 +15946,9 @@ void compact_image_heap_locked() {
     }
     std::vector<std::vector<heap_compact::Item>> items(blocks.size());
     std::vector<bool> pinned(blocks.size(), false);
-    for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots})
-        for (const auto& [base, r] : *m)
-            if (r.image && r.memory.block >= 0 && static_cast<std::size_t>(r.memory.block) < items.size() && image_memory_in_vram(r.memory))
-                items[static_cast<std::size_t>(r.memory.block)].push_back({r.memory.size, heap_place::kTargets});
+    for (const auto& [base, r] : g_rts)
+        if (r.image && r.memory.block >= 0 && static_cast<std::size_t>(r.memory.block) < items.size() && image_memory_in_vram(r.memory))
+            items[static_cast<std::size_t>(r.memory.block)].push_back({r.memory.size, heap_place::kTargets});
     textures_compact_items_locked(items, pinned, heap_compact::kHotMs);
     for (const int k : g_hc_skip)
         if (k >= 0 && static_cast<std::size_t>(k) < pinned.size()) pinned[static_cast<std::size_t>(k)] = true;
@@ -15975,20 +16005,18 @@ void render_return_targets_locked() {
     const std::uint64_t now = steady_ms();
     if (now - last_ms < 1000) return;
     last_ms = now;
-    for (std::map<std::uint64_t, RtImage>* m : {&g_rts, &g_snapshots}) {
-        for (auto& [base, r] : *m) {
-            if (!r.image || image_memory_in_vram(r.memory)) continue;
-            if (!vram_room_for(r.memory.size)) return;
-            const std::uint64_t bytes = r.memory.size;
-            if (!rt_return_one_locked(r)) return;
-            ++g_rt_returned;
-            g_rt_returned_bytes += bytes;
-            if (g_rt_returned <= 8)
-                host_log("render: %s 0x%llx %ux%u format %d back in video memory from host memory (%llu MiB)",
-                         m == &g_rts ? (r.depth ? "depth target" : "render target") : "snapshot", static_cast<unsigned long long>(base),
-                         r.width, r.height, static_cast<int>(r.format), static_cast<unsigned long long>(bytes >> 20));
-            return;
-        }
+    for (auto& [base, r] : g_rts) {
+        if (!r.image || image_memory_in_vram(r.memory)) continue;
+        if (!vram_room_for(r.memory.size)) return;
+        const std::uint64_t bytes = r.memory.size;
+        if (!rt_return_one_locked(r)) return;
+        ++g_rt_returned;
+        g_rt_returned_bytes += bytes;
+        if (g_rt_returned <= 8)
+            host_log("render: %s 0x%llx %ux%u format %d back in video memory from host memory (%llu MiB)", rt_kind(r),
+                     static_cast<unsigned long long>(base), r.width, r.height, static_cast<int>(r.format),
+                     static_cast<unsigned long long>(bytes >> 20));
+        return;
     }
 }
 
@@ -16003,22 +16031,18 @@ void render_vram_census_locked(VramCensus& c, std::uint32_t display_w, std::uint
             c.rt_host.add(bytes);
             continue;
         }
-        if (r.written_ms && now - r.written_ms >= kIdleMs) c.rt_idle.add(bytes);
+        const bool idle = r.written_ms && now - r.written_ms >= kIdleMs;
+        if (r.snapshot) {
+            c.snapshots.add(bytes);
+            c.note_block(r.memory.block, VramCensus::kBlockSnapshot, bytes);
+            if (idle) c.snap_idle.add(bytes);
+            continue;
+        }
+        if (idle) c.rt_idle.add(bytes);
         c.note_block(r.memory.block, r.depth ? VramCensus::kBlockDepth : VramCensus::kBlockColour, bytes);
         if (r.depth) c.rt_depth.add(bytes);
         else if (display_w && r.width == display_w && r.height == display_h) c.rt_display.add(bytes);
         else c.rt_colour.add(bytes);
-    }
-    for (const auto& [base, r] : g_snapshots) {
-        if (!r.image) continue;
-        const std::uint64_t bytes = r.memory.size;
-        if (!image_memory_in_vram(r.memory)) {
-            c.rt_host.add(bytes);
-            continue;
-        }
-        c.snapshots.add(bytes);
-        c.note_block(r.memory.block, VramCensus::kBlockSnapshot, bytes);
-        if (r.written_ms && now - r.written_ms >= kIdleMs) c.snap_idle.add(bytes);
     }
 }
 
@@ -16177,16 +16201,11 @@ bool ranges_overlap(std::uint64_t a, std::size_t na, std::uint64_t b, std::size_
     return a < b + nb && b < a + na;
 }
 
-RtImage* pick_rt(std::uint64_t base) {
-    auto it = g_rts.find(base);
-    if (it != g_rts.end()) return &it->second;
-    auto st = g_snapshots.find(base);
-    return st == g_snapshots.end() ? nullptr : &st->second;
-}
-
 // A drawn colour or depth target overlapping [va, va + bytes), for the
 // stale-read check (textures.cpp): its image is the only copy of what was
 // drawn there, so a texture uploaded from that memory reads something else.
+// (Not a copy's snapshot: a texture at its very base takes its image, and one
+// elsewhere over it was never asked about.)
 const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes) {
     const RtImage* hit = nullptr;
     auto it = g_rts.lower_bound(va + bytes);
@@ -16194,7 +16213,7 @@ const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes) {
         --it;
         const RtImage& r = it->second;
         if (r.base + g_max_rt_bytes <= va) break;
-        if (r.initialised && ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) hit = &r;
+        if (r.initialised && !r.snapshot && ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) hit = &r;
     }
     return hit;
 }
@@ -16216,35 +16235,32 @@ bool render_owed_clear_over_locked(std::uint64_t va, std::size_t bytes) {
 }
 
 RtImage* find_rt_for_fill_walk(std::uint64_t va, std::size_t bytes) {
-    if (RtImage* r = pick_rt(va)) return r;
+    if (RtImage* r = find_render_target(va)) return r;
     if (va && va < (1ull << 40) && (va << 8) > va) {
-        if (RtImage* r = pick_rt(va << 8)) return r;
+        if (RtImage* r = find_render_target(va << 8)) return r;
     }
     if ((va & 0xff) == 0 && va > 0xff) {
-        if (RtImage* r = pick_rt(va >> 8)) return r;
+        if (RtImage* r = find_render_target(va >> 8)) return r;
     }
     // The lowest-based target overlapping the fill, else the lowest snapshot
-    // (no exact base is left: pick_rt had those). Only targets starting below
-    // the fill's end and within the largest target's size of its start can
-    // overlap it; walking all of them was ~1.5% of the command processor.
-    RtImage* hit = nullptr;
-    auto scan = [&](std::map<std::uint64_t, RtImage>& m) {
-        auto it = m.lower_bound(va + bytes);
-        while (it != m.begin()) {
-            --it;
-            RtImage& r = it->second;
-            if (r.base + g_max_rt_bytes <= va) break;
-            if (ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) hit = &r;  // walking down: the last one is the lowest
-        }
-    };
-    scan(g_rts);
-    if (!hit) scan(g_snapshots);
-    return hit;
+    // (no exact base is left: the lookups above had those). Only targets
+    // starting below the fill's end and within the largest target's size of
+    // its start can overlap it; walking all of them was ~1.5% of the command
+    // processor.
+    RtImage *target = nullptr, *snapshot = nullptr;
+    auto it = g_rts.lower_bound(va + bytes);
+    while (it != g_rts.begin()) {
+        --it;
+        RtImage& r = it->second;
+        if (r.base + g_max_rt_bytes <= va) break;
+        if (ranges_overlap(va, bytes, r.base, rt_size_bytes(r))) (r.snapshot ? snapshot : target) = &r;  // walking down: the last one is the lowest
+    }
+    return target ? target : snapshot;
 }
 
 // The game fills the same memory every frame, so the answer for (va, bytes)
 // is kept while no target or snapshot comes or goes (g_rt_gen: every insert
-// and erase of either map bumps it). The walk down the targets was ~1% of a
+// and erase bumps it). The walk down the targets was ~1% of a
 // Steam Deck's command processor. BBHOST_FILL_MEMO=0: walked every time.
 RtImage* find_rt_for_fill(std::uint64_t va, std::size_t bytes) {
     static const bool on = [] {
@@ -16263,57 +16279,6 @@ RtImage* find_rt_for_fill(std::uint64_t va, std::size_t bytes) {
     m = Memo{va, bytes, g_rt_gen, r};
     return r;
 }
-
-// DMA fill: only when the bytes cover the image.
-bool clear_target_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]) {
-    auto it = g_rts.find(va);
-    if (it == g_rts.end()) return false;
-    if (bytes < rt_size_bytes(it->second)) return false;
-    if (copy_elide_live()) copy_elide_touch_locked(va, copy_elide::kOverwrite);  // cleared whole (BBHOST_COPY_ELIDE)
-    rt_written(it->second);
-    clear_image_locked(it->second, rgba);
-    note_fill_last(it->second, va, bytes, rgba);
-    return true;
-}
-
-// The game clears targets with CP DMA fills of their memory; the image is
-// the target's real storage here, so clear that instead.
-bool render_clear_by_fill_locked(std::uint64_t va, std::size_t bytes, std::uint32_t value) {
-    auto it = g_rts.find(va);
-    if (it == g_rts.end()) return false;
-    RtImage& r = it->second;
-    float rgba[4] = {};
-    // A Native+ chain target's memory is the game's 8-bit format (RtImage::guest).
-    const VkFormat gf = rt_guest_format(r);
-    const bool bgra = gf == VK_FORMAT_B8G8R8A8_UNORM || gf == VK_FORMAT_B8G8R8A8_SRGB;
-    if (r.depth) {
-        float f;
-        std::memcpy(&f, &value, 4);
-        rgba[0] = r.format == VK_FORMAT_D32_SFLOAT || r.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? f : static_cast<float>(value & 0xffffff) / 16777215.0f;
-    } else if (value != 0 && rt_guest_bytes_per_pixel(r) == 4 &&
-               (gf == VK_FORMAT_R8G8B8A8_UNORM || gf == VK_FORMAT_R8G8B8A8_SRGB || bgra)) {
-        // Unpacked as the memory layout the shader would see (RGBA order).
-        rgba[0] = (value & 0xff) / 255.0f;
-        rgba[1] = ((value >> 8) & 0xff) / 255.0f;
-        rgba[2] = ((value >> 16) & 0xff) / 255.0f;
-        rgba[3] = ((value >> 24) & 0xff) / 255.0f;
-        if (bgra) std::swap(rgba[0], rgba[2]);  // clear_target_locked swaps back for BGRA images
-    } else if (value != 0 && r.format == VK_FORMAT_R32_SFLOAT) {
-        std::memcpy(&rgba[0], &value, 4);
-    } else if (value != 0) {
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 6) {
-            host_log("render: clear of target 0x%llx (format %d) with 0x%08x approximated as zero", static_cast<unsigned long long>(va),
-                     r.format, value);
-        }
-    }
-    return clear_target_locked(va, bytes, rgba);
-}
-
-bool render_clear_target_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]) {
-    return clear_target_locked(va, bytes, rgba);
-}
-
 
 // BBHOST_GX_CLEAR_VIEWS=1: what the fill path did with a clear being checked
 // against its clear token (defined with host_gpu_clear_view).
@@ -16437,6 +16402,7 @@ const bool g_fill_textures = [] {
 
 bool render_handle_fill_locked(std::uint64_t va, std::size_t bytes, const float rgba[4], std::uint32_t depth_clear,
                                std::uint32_t stencil_clear) {
+    kept_clears_by_address_locked(va, bytes, kKeptFill);  // older ones of the resources it covers go first, its way
     RtImage* r = find_rt_for_fill(va, bytes);
     // Found by overlap, starting inside it (not an exact or encoded base):
     // the fill belongs to whatever is placed at `va` next, so it waits there.
@@ -16718,6 +16684,18 @@ void report_walk_census_locked() {
 // and those whose light block was not found (drawn with none: nothing).
 std::atomic<std::uint64_t> g_onepass_faced{0}, g_onepass_unfaced{0};
 
+// The exit report's lines on the world's meshes drawn without what of them is off the screen (host/draw_runs.h).
+void mesh_runs_report() {
+    for (const std::string& line : {draw_runs::report(), mesh_table::report(), recipe_table::report(), left_out_report()})
+        if (!line.empty()) host_log("render: %s", line.c_str());
+    const home_bytes::Counts h = home_bytes::counts();
+    using ull = unsigned long long;
+    host_log("render: what the constant buffers' homes hold, kept for the CPU: %llu of %llu changes taken (%llu MiB), %llu KiB kept; read %llu "
+             "times, not known %llu; draws cut by them ahead of their place %llu, drawn whole there after all %llu",
+             static_cast<ull>(h.taken), static_cast<ull>(h.changes), static_cast<ull>(h.taken_bytes >> 20), static_cast<ull>(h.kept_bytes >> 10),
+             static_cast<ull>(h.reads), static_cast<ull>(h.unknown), static_cast<ull>(g_cut_spliced.load()), static_cast<ull>(g_cut_whole.load()));
+}
+
 void render_report() {
     cross_vendor_report();
     ::publish_memo_report();
@@ -16739,6 +16717,7 @@ void render_report() {
     }
     cb_proof::report();
     cb_census::report();
+    if (g.mesh_runs) mesh_runs_report();
     if (g.cb_uniform_dwords) {
         const auto [uniform_draws, uniform_bindings] = uniform_counts_sum();
         host_log("render: constant buffers as uniform buffers: %llu draws pushed %llu of them; %llu copied onto the %llu-byte step from "
@@ -16748,8 +16727,9 @@ void render_report() {
                  static_cast<unsigned long long>(g_uniform_realigned.load()), static_cast<unsigned long long>(g.ubo_align),
                  static_cast<unsigned long long>(g_uniform_misfits.load()), static_cast<unsigned long long>(g_storage_lean_draws.load()));
         if (!gcn::cb_uniform_range_check())
-            host_log("render: %llu bindings whose V# is shorter than what their stage reads, left storage buffers",
-                     static_cast<unsigned long long>(g_uniform_short.load()));
+            host_log("render: constant buffers shorter than what their stage reads: %llu bindings copied with zeros after their bytes, %llu left "
+                     "storage buffers",
+                     static_cast<unsigned long long>(g_uniform_padded.load()), static_cast<unsigned long long>(g_uniform_short.load()));
         if (uniform_compare_on()) uniform_compare_report();
         uniform_refused_report();
     }
@@ -17197,14 +17177,13 @@ void render_report() {
 }
 
 RtImage* find_render_target(std::uint64_t base) {
-    auto it = g_rts.find(base);
-    if (it != g_rts.end()) return &it->second;
-    auto st = g_snapshots.find(base);
-    return st == g_snapshots.end() ? nullptr : &st->second;
+    const auto it = g_rts.find(base);
+    return it == g_rts.end() ? nullptr : &it->second;
 }
 
 RtImage* next_render_target_locked(std::uint64_t after, std::uint64_t below) {
     auto it = g_rts.upper_bound(after);
+    while (it != g_rts.end() && it->first < below && it->second.snapshot) ++it;
     return it != g_rts.end() && it->first < below ? &it->second : nullptr;
 }
 
@@ -17212,13 +17191,9 @@ RtImage* next_render_target_locked(std::uint64_t after, std::uint64_t below) {
 // there, or the GX texture the game made there, or nothing but memory.
 std::string copy_destination_describe_locked(std::uint64_t dst_base) {
     char buf[160];
-    if (auto rt = g_rts.find(dst_base); rt != g_rts.end()) {
-        const RtImage& d = rt->second;
-        std::snprintf(buf, sizeof(buf), "%s target %ux%u format %d%s", d.depth ? "depth" : "colour", d.width, d.height,
-                      static_cast<int>(d.format), d.initialised ? "" : " (never drawn)");
-    } else if (auto st = g_snapshots.find(dst_base); st != g_snapshots.end()) {
-        std::snprintf(buf, sizeof(buf), "a copy's snapshot %ux%u format %d", st->second.width, st->second.height,
-                      static_cast<int>(st->second.format));
+    if (const RtImage* d = find_render_target(dst_base)) {
+        std::snprintf(buf, sizeof(buf), "%s %ux%u format %d%s", rt_kind(*d), d->width, d->height, static_cast<int>(d->format),
+                      d->initialised ? "" : " (never drawn)");
     } else if (std::uint32_t t[8]; gx_resource_tsharp(dst_base, t)) {
         std::snprintf(buf, sizeof(buf), "GX texture %ux%u dfmt %u nfmt %u, no image of a target", (t[2] & 0x3fff) + 1,
                       ((t[2] >> 14) & 0x3fff) + 1, (t[1] >> 20) & 0x3f, (t[1] >> 26) & 0xf);
@@ -17237,8 +17212,7 @@ void note_copy_refused_locked(CopyRefusal why, const char* via, std::uint64_t sr
     char source[160];
     if (const RtImage* s = find_render_target(src_base)) {
         const std::size_t src_bytes = static_cast<std::size_t>(s->width) * s->height * (s->depth ? 4 : rt_bytes_per_pixel(*s));
-        std::snprintf(source, sizeof(source), "%s %ux%u format %d (0x%zx bytes)",
-                      !g_rts.count(src_base) ? "a copy's snapshot" : s->depth ? "depth target" : "colour target", s->width, s->height,
+        std::snprintf(source, sizeof(source), "%s %ux%u format %d (0x%zx bytes)", rt_kind(*s), s->width, s->height,
                       static_cast<int>(s->format), src_bytes);
     } else {
         std::snprintf(source, sizeof(source), "not a render target");
@@ -17270,13 +17244,16 @@ std::string render_target_copy_report() {
     return buf;
 }
 
-// A snapshot image for a copy into `dst_base`: `format`, width x height, one
-// layer, written by the depth copy's compute pass when it holds a depth plane
-// and that pass is there. Null when the image could not be made.
+// A snapshot image for a copy into `dst_base` (RtImage::snapshot): `format`,
+// width x height, one layer, written by the depth copy's compute pass when it
+// holds a depth plane and that pass is there. It takes the place of what stood
+// there - a target or an older snapshot of another shape, whose memory the copy
+// overwrites. Null when the image could not be made (what stood there stays).
 RtImage* make_copy_snapshot_locked(std::uint64_t src_base, std::uint64_t dst_base, VkFormat format, std::uint32_t width,
                                    std::uint32_t height, bool from_depth) {
     RtImage r;
     r.base = dst_base;
+    r.snapshot = true;
     r.format = format;
     r.width = width;
     r.height = height;
@@ -17333,8 +17310,13 @@ RtImage* make_copy_snapshot_locked(std::uint64_t src_base, std::uint64_t dst_bas
                  static_cast<unsigned long long>(src_base), static_cast<unsigned long long>(dst_base), r.width, r.height, r.format);
     }
     ++g_rt_gen;
-    cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers look the snapshots up too
-    RtImage& made = g_snapshots.emplace(dst_base, r).first->second;
+    cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+    if (const auto old = g_rts.find(dst_base); old != g_rts.end()) {
+        g.rt_replacements.fetch_add(1);
+        destroy_rt_image(old->second);
+        rt_unlink_locked(old);
+    }
+    RtImage& made = g_rts.emplace(dst_base, r).first->second;
     g_max_rt_bytes = std::max<std::uint64_t>(g_max_rt_bytes, rt_size_bytes(made));
     rt_written(made);
     made.created_flip = made.written_flip;
@@ -17600,13 +17582,6 @@ std::uint64_t g_ce_decided = 0, g_ce_proven_swaps = 0, g_ce_proven_drops = 0, g_
               g_ce_undone = 0;
 std::uint64_t g_ce_unproven[full_write::kFails] = {};
 
-
-RtImage* rt_at_locked(std::uint64_t base) {
-    if (auto it = g_rts.find(base); it != g_rts.end()) return &it->second;
-    if (auto it = g_snapshots.find(base); it != g_snapshots.end()) return &it->second;
-    return nullptr;
-}
-
 bool copy_elide_hides_tsharp(const std::uint32_t* w) {
     const std::uint64_t vbase = static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1] & 0xff) << 32);
     return copy_elide_hides(tsharp_base(w)) || (vbase != tsharp_base(w) && copy_elide_hides(vbase));
@@ -17616,7 +17591,7 @@ bool copy_elide_hides_tsharp(const std::uint32_t* w) {
 RtImage* copy_elide_source_locked(const RtImage& dst) {
     const std::uint64_t src = g_elide.redirect(dst.base);
     if (!src) return nullptr;
-    RtImage* s = rt_at_locked(src);
+    RtImage* s = find_render_target(src);
     if (!s || !s->image || s->width != dst.width || s->height != dst.height || s->format != dst.format) {
         ++g_ce_lost;  // the ledger's invariant says this cannot happen; bind the destination as it is
         return nullptr;
@@ -17631,8 +17606,8 @@ RtImage* copy_elide_source_locked(const RtImage& dst) {
 // been at its token, the census not counting it again. compare: it was made
 // then, and the source is compared with what it wrote.
 void copy_elide_make_locked(const copy_elide::Pending& p, copy_elide::End why) {
-    RtImage* s = rt_at_locked(p.src);
-    RtImage* d = rt_at_locked(p.dst);
+    RtImage* s = find_render_target(p.src);
+    RtImage* d = find_render_target(p.dst);
     if (!s || !d || !s->image || !d->image || s->width != d->width || s->height != d->height || s->format != d->format) {
         if (g_ce_lost++ < 8) {
             host_log("render: copy elision: a pending copy 0x%llx -> 0x%llx could not be made (%s): an image went without the ledger",
@@ -17651,8 +17626,8 @@ void copy_elide_make_locked(const copy_elide::Pending& p, copy_elide::End why) {
 }
 // A pending copy never made: its destination is overwritten whole or retired.
 void copy_elide_drop_locked(const copy_elide::Pending& p) {
-    RtImage* s = rt_at_locked(p.src);
-    RtImage* d = rt_at_locked(p.dst);
+    RtImage* s = find_render_target(p.src);
+    RtImage* d = find_render_target(p.dst);
     if (d) g_ce_saved_bytes += rt_size_bytes(*d);
     if (g_copy_elide == 2 && s && d && s->image && d->image && s->width == d->width && s->height == d->height && s->format == d->format) {
         copy_compare_record_locked(*s, *d, "dropped");
@@ -17690,8 +17665,8 @@ bool copy_elide_swap_locked(std::uint64_t src) {
         return false;
     }
     const copy_elide::Pending* p = g_elide.find_src(src);
-    RtImage* s = rt_at_locked(src);
-    RtImage* d = p ? rt_at_locked(p->dst) : nullptr;
+    RtImage* s = find_render_target(src);
+    RtImage* d = p ? find_render_target(p->dst) : nullptr;
     if (!s || !d || !rt_swappable(*s, *d) || g_elide_mutant == 5) {
         ++g_ce_swap_refused;
         return false;
@@ -17852,8 +17827,8 @@ void copy_elide_undo_locked() {
     t_elide_undo_n = 0;
     if (t_elide_drawn || !n) return;
     for (int i = 0; i < n; ++i) {
-        RtImage* a = rt_at_locked(t_elide_undo[i].from);
-        RtImage* b = rt_at_locked(t_elide_undo[i].to);
+        RtImage* a = find_render_target(t_elide_undo[i].from);
+        RtImage* b = find_render_target(t_elide_undo[i].to);
         if (a && b && a->format == b->format && a->width == b->width && a->height == b->height) {
             const copy_census::Quiet census_quiet;
             record_target_copy_raw_locked(*a, *b, a->width, a->height);
@@ -17912,7 +17887,7 @@ bool copy_elide_point_copy_locked(const DrawState& s, const GpuDraw& d, const Gf
     if (!stages[0].images.empty() || stages[1].images.size() != 1 || stages[1].samplers.size() != 1) return refuse(kPrImages, "not one image and one sampler");
     const StageImages::Image& im = stages[1].images[0];
     if (!im.resolved || !im.view || !stages[1].samplers[0]) return refuse(kPrImages, "image or sampler not resolved");
-    RtImage* const src = rt_at_locked(image_base(im));
+    RtImage* const src = find_render_target(image_base(im));
     const bool unorm8 = dst.format == VK_FORMAT_B8G8R8A8_UNORM || dst.format == VK_FORMAT_R8G8B8A8_UNORM;
     if (!src || src == &dst || src->depth || src->format != dst.format || !unorm8 || src->width != dst.width || src->height != dst.height ||
         src->layers != 1 || dst.layers != 1) {
@@ -18001,15 +17976,15 @@ void copy_elide_canary_after_draw() {
     if (!t_elide_canary_n && !t_elide_point_n) return;
     std::lock_guard<GpuMutex> lock(g.mu);
     for (int i = 0; i < t_elide_canary_n; ++i) {
-        if (RtImage* r = rt_at_locked(t_elide_canary[i].base)) {
+        if (RtImage* r = find_render_target(t_elide_canary[i].base)) {
             copy_canary_check_locked(*r, t_elide_canary[i].who);
             ++g_ce_canaries;
         }
     }
     t_elide_canary_n = 0;
     for (int i = 0; i < t_elide_point_n; ++i) {
-        RtImage* a = rt_at_locked(t_elide_point[i].src);
-        RtImage* b = rt_at_locked(t_elide_point[i].dst);
+        RtImage* a = find_render_target(t_elide_point[i].src);
+        RtImage* b = find_render_target(t_elide_point[i].dst);
         if (!a || !b) continue;
         copy_compare_record_locked(*a, *b, "point copy drawn");
         if (copy_elide_defer_locked(*a, *b, b->width, b->height)) ++g_ce_point_drawn;
@@ -18197,14 +18172,10 @@ bool copy_overlap_locked(RtImage& src, std::uint64_t src_base, std::uint64_t dst
     RtImage* dst = nullptr;
     const char* what = "";
     bool fresh = false;
-    if (auto rt = g_rts.find(dst_base); rt != g_rts.end()) {
-        if (rt->second.depth || rt_guest_bytes_per_pixel(rt->second) != bpp) return false;
-        dst = &rt->second;
-        what = "its target";
-    } else if (auto st = g_snapshots.find(dst_base); st != g_snapshots.end()) {
-        if (rt_guest_bytes_per_pixel(st->second) != bpp) return false;
-        dst = &st->second;
-        what = "its snapshot";
+    if (RtImage* there = find_render_target(dst_base)) {
+        if (there->depth || rt_guest_bytes_per_pixel(*there) != bpp) return false;
+        dst = there;
+        what = there->snapshot ? "its snapshot" : "its target";
     } else if (std::uint32_t t[8]; gx_resource_tsharp(dst_base, t)) {
         const std::uint32_t tw = (t[2] & 0x3fff) + 1, th = ((t[2] >> 14) & 0x3fff) + 1;
         if (tsharp_texel_bytes((t[1] >> 20) & 0x3f) != bpp || static_cast<std::size_t>(tw) * th * bpp > bytes) return false;
@@ -18256,10 +18227,8 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
         }
     }
     auto it = g_rts.find(src_base);
-    if (it == g_rts.end()) {
-        if (g_snapshots.count(src_base)) note_copy_refused_locked(kCopyRefusedSnapshot, via, src_base, dst_base, bytes);
-        return false;
-    }
+    if (it == g_rts.end()) return false;
+    if (src_base == dst_base) return true;  // onto itself: nothing changes
     if (!it->second.initialised) {
         note_copy_refused_locked(kCopyRefusedUndrawn, via, src_base, dst_base, bytes);
         return false;
@@ -18277,8 +18246,8 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
     // Native+: a copy of a 16-bit chain target makes its destination one too, from its next
     // lookup (Lantern's NoteCopyTarget); until then the copy converts (record_target_copy_raw_locked).
     if (!from_depth && src.guest != VK_FORMAT_UNDEFINED) {
-        if (auto d = g_rts.find(dst_base); d != g_rts.end() && !d->second.depth && d->second.guest == VK_FORMAT_UNDEFINED &&
-                                            nativeplus::note_copy(src_base, dst_base, d->second.width, d->second.height, d->second.format)) {
+        if (const RtImage* d = find_render_target(dst_base); d && !d->snapshot && !d->depth && d->guest == VK_FORMAT_UNDEFINED &&
+                                                             nativeplus::note_copy(src_base, dst_base, d->width, d->height, d->format)) {
             ++g_rt_gen;
         }
     }
@@ -18288,57 +18257,32 @@ bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, s
         note_copy_refused_locked(kCopyRefusedSmaller, via, src_base, dst_base, bytes);
         return false;
     }
-    // If a render target already lives at the destination, copy into *it*.
-    // find_render_target() - and so every sampler - prefers g_rts over
-    // g_snapshots, so writing a parallel snapshot here would leave the copy
-    // where nothing reads it: the game ping-pongs its full-screen blur between
-    // a target it renders into and one it copies into, and the copied half
-    // stayed at whatever the render half last left, which is how the composited
-    // frame went black once the world started using that chain.
-    RtImage* into = nullptr;
+    // Into the image that stands at the destination when it is of the source's
+    // shape, else into a new snapshot in its place: what stood there is stale,
+    // the copy overwrites the memory it stands for. (The game ping-pongs its
+    // full-screen blur between a target it renders into and one it copies
+    // into: a copy that went anywhere but into that second target's own image
+    // left it at whatever its draws last left, and the composited frame black
+    // once the world started using that chain.)
     // A Native+ chain target and the game's own 8-bit image of it hold the same thing: a copy
     // between them is made into the target there, converting (RtImage::guest).
-    if (auto rt = g_rts.find(dst_base);
-        rt != g_rts.end() && !rt->second.depth &&
-        (rt->second.format == snap_format || (!from_depth && rt_guest_format(rt->second) == rt_guest_format(src))) &&
-        rt->second.width == src.width && rt->second.height == src.height) {
-        into = &rt->second;
+    RtImage* into = nullptr;
+    if (RtImage* there = find_render_target(dst_base);
+        there && !there->depth && there->width == src.width && there->height == src.height &&
+        (there->format == snap_format || (!there->snapshot && !from_depth && rt_guest_format(*there) == rt_guest_format(src)))) {
+        into = there;
     }
-    RtImage* snap = nullptr;
     if (!into) {
-        auto st = g_snapshots.find(dst_base);
-        if (st != g_snapshots.end() &&
-            (st->second.format != snap_format || st->second.width != src.width || st->second.height != src.height)) {
-            g.rt_replacements.fetch_add(1);
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            destroy_rt_image(st->second);
-            rt_unlink_locked(g_snapshots, st);
-            ++g_rt_gen;
-            bump_view_epoch();
-            st = g_snapshots.end();
-        }
-        snap = st != g_snapshots.end() ? &st->second
-                                       : make_copy_snapshot_locked(src_base, dst_base, snap_format, src.width, src.height, from_depth);
-        if (!snap) {
+        into = make_copy_snapshot_locked(src_base, dst_base, snap_format, src.width, src.height, from_depth);
+        if (!into) {
             note_copy_refused_locked(kCopyRefusedNoImage, via, src_base, dst_base, bytes);
             return false;
         }
-        if (!from_depth) snap->guest = src.guest;  // a copy of a Native+ chain target is one too
-        // A render target at the destination that did not match is now stale -
-        // the copy overwrote the memory it stands for - and samplers would
-        // still prefer it over the snapshot. Drop it.
-        if (auto rt = g_rts.find(dst_base); rt != g_rts.end()) {
-            g.rt_replacements.fetch_add(1);
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            destroy_rt_image(rt->second);
-            rt_unlink_locked(g_rts, rt);
-            ++g_rt_gen;
-            bump_view_epoch();
-        }
     }
+    if (!from_depth && into->snapshot) into->guest = src.guest;  // a copy of a Native+ chain target is one too
     // BBHOST_COPY_ELIDE: left unmade while nothing needs it made (copy_elide_defer_locked).
-    if (copy_elide_defer_locked(src, into ? *into : *snap, src.width, src.height)) return true;
-    if (!record_target_copy_locked(src, into ? *into : *snap, src.width, src.height)) {
+    if (copy_elide_defer_locked(src, *into, src.width, src.height)) return true;
+    if (!record_target_copy_locked(src, *into, src.width, src.height)) {
         note_copy_refused_locked(kCopyRefusedNoImage, via, src_base, dst_base, bytes);
         return false;
     }
@@ -18593,9 +18537,8 @@ void stage_final_views(const gcn::TranslateResult& meta, const StageImages& pre,
             // Every bind counted by kind for the exit report.
             static SeenOnce<64, 16> said;
             const std::uint64_t base = image_base(im);
-            const auto rt = g_rts.find(base);
-            const auto sn = rt == g_rts.end() ? g_snapshots.find(base) : g_snapshots.end();
-            const int kind = rt != g_rts.end() ? (rt->second.depth ? 0 : 1) : sn != g_snapshots.end() ? 2 : 3;
+            const RtImage* rt = find_render_target(base);
+            const int kind = !rt ? 3 : rt->snapshot ? 2 : rt->depth ? 0 : 1;
             g_compare_binds[kind].fetch_add(1, std::memory_order_relaxed);
             if (said.first(base)) {
                 static const char* const kinds[4] = {"a depth target", "a colour target", "a snapshot of a target", "a texture"};
@@ -18749,24 +18692,20 @@ void render_pipeline_time_us(std::uint64_t out[5]) {
 bool render_pass_open_locked() { return g_pass.active; }
 
 bool render_target_newer_overlapping_locked(std::uint64_t va, std::size_t bytes, std::uint64_t after_flip, const RtImage* self) {
-    const auto scan = [&](const std::map<std::uint64_t, RtImage>& m) {
-        auto it = m.lower_bound(va + bytes);
-        while (it != m.begin()) {
-            --it;
-            const RtImage& r = it->second;
-            if (r.base + g_max_rt_bytes <= va) break;
-            if (&r != self && r.created_flip > after_flip && ranges_overlap(va, bytes, r.base, std::max<std::size_t>(rt_size_bytes(r), 1))) {
-                return true;
-            }
-        }
-        return false;
-    };
-    return scan(g_rts) || scan(g_snapshots);
+    auto it = g_rts.lower_bound(va + bytes);
+    while (it != g_rts.begin()) {
+        --it;
+        const RtImage& r = it->second;
+        if (r.base + g_max_rt_bytes <= va) break;
+        if (&r != self && r.created_flip > after_flip && ranges_overlap(va, bytes, r.base, std::max<std::size_t>(rt_size_bytes(r), 1))) return true;
+    }
+    return false;
 }
 
 std::uint64_t g_gen_retired_targets = 0, g_gen_retired_bytes = 0, g_gen_kept_written = 0, g_gen_adopted = 0;  // under g.mu
 std::uint64_t g_gen_dead_marked = 0;  // under g.mu: targets and snapshots whose resource died, waiting out the idle time
 std::uint64_t g_gen_taken_next = 0;   // under g.mu: taken by the texture made over their memory without data (gx_successor_gen)
+std::uint64_t g_gen_other_kind = 0;   // under g.mu: not taken by it, a depth image under a colour texture or the other way round
 std::uint64_t g_gen_rebuild_n = 0, g_gen_rebuild_bytes = 0;  // under g.mu: of the retired, at once at a size change's rebuild
 
 // A target or snapshot whose GX resource died goes once it has been idle for
@@ -18778,23 +18717,22 @@ std::uint64_t g_gen_rebuild_n = 0, g_gen_rebuild_bytes = 0;  // under g.mu: of t
 // is), rather than each being retired and made again cleared. Retired under
 // a texture that only fills and copies, the fills fell to the textures and
 // the copies to the memory underneath, which the fills never reach.
-void retire_target_locked(std::map<std::uint64_t, RtImage>::iterator it, bool snapshot) {
+void retire_target_locked(std::map<std::uint64_t, RtImage>::iterator it) {
     RtImage& r = it->second;
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1) < 8) {
-        host_log("render: %s 0x%llx %ux%u format %d (%llu MiB) retired with its GX resource (generation %llu)",
-                 snapshot ? "snapshot" : r.depth ? "depth target" : "colour target", static_cast<unsigned long long>(r.base), r.width, r.height,
-                 static_cast<int>(r.format), static_cast<unsigned long long>(r.memory.size >> 20), static_cast<unsigned long long>(r.gx_gen));
+        host_log("render: %s 0x%llx %ux%u format %d (%llu MiB) retired with its GX resource (generation %llu)", rt_kind(r),
+                 static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format),
+                 static_cast<unsigned long long>(r.memory.size >> 20), static_cast<unsigned long long>(r.gx_gen));
     }
     ++g_gen_retired_targets;
     g_gen_retired_bytes += r.memory.size;
-    if (!snapshot) {
+    if (!r.snapshot) {
         if (g_gen_retired_at.size() > 65536) g_gen_retired_at.clear();
         g_gen_retired_at[r.base] = steady_ms();
     }
-    tex_event(r.base, rt_size_bytes(r), "%s 0x%llx %ux%u format %d retired with its GX resource (generation %llu)",
-              snapshot ? "snapshot" : r.depth ? "depth target" : "colour target", static_cast<unsigned long long>(r.base), r.width, r.height,
-              static_cast<int>(r.format), static_cast<unsigned long long>(r.gx_gen));
+    tex_event(r.base, rt_size_bytes(r), "%s 0x%llx %ux%u format %d retired with its GX resource (generation %llu)", rt_kind(r),
+              static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format), static_cast<unsigned long long>(r.gx_gen));
     // The unpadded extent learned at the address stays: a view-less pass
     // (YEBIS's, the wrapper's) that makes a target there again sizes it by it.
     textures_drop_rt_regions_locked(it->first);
@@ -18814,55 +18752,56 @@ void retire_target_locked(std::map<std::uint64_t, RtImage>::iterator it, bool sn
 // ones - at 2560x1600, 200-360 MiB of them for ten seconds after each change,
 // while the new size's targets took a new image heap block: a 6 GB card that
 // had 400 MiB to spare went past the driver's budget at the first change.
-std::uint64_t rebuild_successor_gen(std::uint64_t dead_memory, std::size_t dead_bytes, std::uint64_t image_base) {
+std::uint64_t rebuild_successor_gen(std::uint64_t dead_memory, std::size_t dead_bytes, std::uint64_t image_base, bool depth) {
     GxResourceInfo live;
-    if (gx_resource_at(image_base, 1, &live) && live.memory == image_base && live.type >= 2 && !live.initial_data) return live.gen;
-    if (gx_resource_at(dead_memory, 1, &live) && live.memory == dead_memory && live.bytes == dead_bytes && live.type >= 2 && !live.initial_data)
-        return live.gen;
+    const auto takes_it = [&] { return live.type >= 2 && !live.initial_data && gx_bound_as_depth(live) == depth; };
+    if (gx_resource_at(image_base, 1, &live) && live.memory == image_base && takes_it()) return live.gen;
+    if (gx_resource_at(dead_memory, 1, &live) && live.memory == dead_memory && live.bytes == dead_bytes && takes_it()) return live.gen;
     return 0;
 }
 
 void render_retire_generation_locked(std::uint64_t base, std::size_t bytes, std::uint64_t gen, std::uint64_t after_submitted, bool rebuild) {
+    // Clears of it that nothing came to use go with it: every submission that could is walked. Not on to the memory's
+    // next resource, as an image is below: that one is cleared, written or drawn whole before it is read.
+    g_kept_n.gone += g_kept.drop(base, bytes, static_cast<std::uint32_t>(gen));
     bool gone = false;
-    for (int k = 0; k < 2; ++k) {
-        std::map<std::uint64_t, RtImage>& m = k ? g_snapshots : g_rts;
-        for (auto it = m.lower_bound(base); it != m.end() && it->first < base + bytes;) {
-            RtImage& r = it->second;
-            if (r.gx_gen != gen) {
-                ++it;
-                continue;
-            }
-            if (r.written_seq > after_submitted) {
-                // Drawn into by a submission made after its resource died: the
-                // memory's newer resource took it over (same base and shape).
-                r.gx_gen = rt_resource_gen(r.base, rt_size_bytes(r));
-                ++g_gen_kept_written;
-                ++it;
-                continue;
-            }
-            if (const std::uint64_t next = rebuild ? rebuild_successor_gen(base, bytes, r.base) : gx_successor_gen(base, r.base, rt_size_bytes(r))) {
-                r.gx_gen = next;
-                ++g_gen_taken_next;
-                ++it;
-                continue;
-            }
-            if (rebuild) {
-                // The old size's alone: it goes now (destroyed once the work in
-                // flight has run), not after the idle time.
-                ++g_gen_rebuild_n;
-                g_gen_rebuild_bytes += r.memory.size;
-                cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-                retire_target_locked(it, k == 1);
-                it = rt_unlink_locked(m, it);
-                gone = true;
-                continue;
-            }
-            r.dead_ms = steady_ms();
-            r.dead_after = after_submitted;
-            r.dead_memory = base;
-            ++g_gen_dead_marked;
+    for (auto it = g_rts.lower_bound(base); it != g_rts.end() && it->first < base + bytes;) {
+        RtImage& r = it->second;
+        if (r.gx_gen != gen) {
             ++it;
+            continue;
         }
+        if (r.written_seq > after_submitted) {
+            // Drawn into by a submission made after its resource died: the
+            // memory's newer resource took it over (same base and shape).
+            r.gx_gen = rt_resource_gen(r.base, rt_size_bytes(r));
+            ++g_gen_kept_written;
+            ++it;
+            continue;
+        }
+        if (const std::uint64_t next = rebuild ? rebuild_successor_gen(base, bytes, r.base, r.depth) : gx_successor_gen(base, r.base, rt_size_bytes(r), r.depth)) {
+            r.gx_gen = next;
+            ++g_gen_taken_next;
+            ++it;
+            continue;
+        }
+        g_gen_other_kind += !rebuild && gx_successor_gen(base, r.base, rt_size_bytes(r), !r.depth);
+        if (rebuild) {
+            // The old size's alone: it goes now (destroyed once the work in
+            // flight has run), not after the idle time.
+            ++g_gen_rebuild_n;
+            g_gen_rebuild_bytes += r.memory.size;
+            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+            retire_target_locked(it);
+            it = rt_unlink_locked(it);
+            gone = true;
+            continue;
+        }
+        r.dead_ms = steady_ms();
+        r.dead_after = after_submitted;
+        r.dead_memory = base;
+        ++g_gen_dead_marked;
+        ++it;
     }
     if (gone) {
         ++g_rt_gen;
@@ -18872,36 +18811,33 @@ void render_retire_generation_locked(std::uint64_t base, std::size_t bytes, std:
 
 std::uint64_t dead_targets_waiting_locked() {
     std::uint64_t n = 0;
-    for (const auto* m : {&g_rts, &g_snapshots}) {
-        for (const auto& [base, r] : *m) n += r.dead_ms != 0;
-    }
+    for (const auto& [base, r] : g_rts) n += r.dead_ms != 0;
     return n;
 }
 
 void render_orphans_locked(OrphanImages out[2]) {
     out[0] = out[1] = OrphanImages{};
-    for (int k = 0; k < 2; ++k) {
-        for (const auto& [base, r] : k ? g_snapshots : g_rts) {
-            if (!r.image) continue;
-            if (r.gx_gen) {
-                GxResourceInfo live;
-                if (!gx_resource_at(base, 1, &live) || live.gen != r.gx_gen) {
-                    ++out[k].gone;
-                    out[k].gone_bytes += r.memory.size;
-                }
+    for (const auto& [base, r] : g_rts) {
+        if (!r.image) continue;
+        OrphanImages& o = out[r.snapshot ? 1 : 0];
+        if (r.gx_gen) {
+            GxResourceInfo live;
+            if (!gx_resource_at(base, 1, &live) || live.gen != r.gx_gen) {
+                ++o.gone;
+                o.gone_bytes += r.memory.size;
             }
-            const std::size_t span = std::max<std::size_t>(rt_size_bytes(r), 1);
-            if (gx_resource_at(base, span, nullptr)) continue;
-            if (gx_resource_overlapping(base, span, nullptr)) {
-                ++out[k].partial;
-                out[k].partial_bytes += r.memory.size;
-            } else {
-                ++out[k].n;
-                out[k].bytes += r.memory.size;
-                if (const int mw = gx_middleware_at(base, span)) {
-                    ++(mw == 1 ? out[k].yebis : out[k].scaleform);
-                    (mw == 1 ? out[k].yebis_bytes : out[k].scaleform_bytes) += r.memory.size;
-                }
+        }
+        const std::size_t span = std::max<std::size_t>(rt_size_bytes(r), 1);
+        if (gx_resource_at(base, span, nullptr)) continue;
+        if (gx_resource_overlapping(base, span, nullptr)) {
+            ++o.partial;
+            o.partial_bytes += r.memory.size;
+        } else {
+            ++o.n;
+            o.bytes += r.memory.size;
+            if (const int mw = gx_middleware_at(base, span)) {
+                ++(mw == 1 ? o.yebis : o.scaleform);
+                (mw == 1 ? o.yebis_bytes : o.scaleform_bytes) += r.memory.size;
             }
         }
     }
@@ -18910,73 +18846,63 @@ void render_orphans_locked(OrphanImages out[2]) {
 ReuseRetired render_retire_reused_locked(std::uint64_t now_ms, std::uint64_t idle_ms, std::chrono::steady_clock::time_point deadline,
                                          bool address_rule) {
     ReuseRetired out;
-    static std::uint64_t cursor_rts = 0, cursor_snapshots = 0;  // the next base each scan looks at
-    bool stopped = false;
-    const auto sweep = [&](std::map<std::uint64_t, RtImage>& m, bool snapshots, std::uint64_t& cursor) {
-        if (stopped) return;
-        int k = 0;
-        for (auto it = m.lower_bound(cursor); it != m.end();) {
-            if ((++k & 15) == 0 && std::chrono::steady_clock::now() >= deadline) {
-                cursor = it->first;
-                stopped = true;
-                return;
-            }
-            RtImage& r = it->second;
-            if (r.dead_ms && res_identity_on()) {
-                // Its GX resource died (render_retire_generation_locked).
-                if (r.written_seq > r.dead_after) {
-                    // Drawn into since by the memory's next resource: its now.
-                    r.gx_gen = rt_resource_gen(r.base, rt_size_bytes(r));
-                    r.dead_ms = 0;
-                    ++g_gen_adopted;
-                    ++it;
-                    continue;
-                }
-                if (const std::uint64_t next = gx_successor_gen(r.dead_memory, r.base, rt_size_bytes(r))) {
-                    // Made over its memory without data since: that texture's.
-                    r.gx_gen = next;
-                    r.dead_ms = 0;
-                    ++g_gen_taken_next;
-                    ++it;
-                    continue;
-                }
-                if (r.dead_ms + idle_ms <= now_ms) {
-                    cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-                    retire_target_locked(it, snapshots);
-                    it = rt_unlink_locked(m, it);
-                    out.dead_n += 1;
-                    continue;
-                }
+    static std::uint64_t cursor = 0;  // the next base the scan looks at
+    int k = 0;
+    auto it = g_rts.lower_bound(cursor);
+    while (it != g_rts.end()) {
+        if ((++k & 15) == 0 && std::chrono::steady_clock::now() >= deadline) break;
+        RtImage& r = it->second;
+        if (r.dead_ms && res_identity_on()) {
+            // Its GX resource died (render_retire_generation_locked).
+            if (r.written_seq > r.dead_after) {
+                // Drawn into since by the memory's next resource: its now.
+                r.gx_gen = rt_resource_gen(r.base, rt_size_bytes(r));
+                r.dead_ms = 0;
+                ++g_gen_adopted;
                 ++it;
                 continue;
             }
-            const std::size_t span = std::max<std::size_t>(rt_size_bytes(r), 1);
-            if (!address_rule || r.written_ms + idle_ms > now_ms || gx_resource_at(r.base, span, nullptr) ||
-                (!gx_resource_newer_overlapping(r.base, span, r.written_flip) &&
-                 !render_target_newer_overlapping_locked(r.base, span, r.written_flip, &r))) {
+            if (const std::uint64_t next = gx_successor_gen(r.dead_memory, r.base, rt_size_bytes(r), r.depth)) {
+                // Made over its memory without data since: that texture's.
+                r.gx_gen = next;
+                r.dead_ms = 0;
+                ++g_gen_taken_next;
                 ++it;
                 continue;
             }
-            static std::atomic<int> logs{0};
-            if (logs.fetch_add(1) < 8) {
-                host_log("render: %s 0x%llx %ux%u format %d (%llu MiB) retired: a newer object holds its memory, last written %llu s ago",
-                         snapshots ? "snapshot" : r.depth ? "depth target" : "colour target", static_cast<unsigned long long>(r.base), r.width,
-                         r.height, static_cast<int>(r.format), static_cast<unsigned long long>(r.memory.size >> 20),
-                         static_cast<unsigned long long>((now_ms - r.written_ms) / 1000));
+            if (r.dead_ms + idle_ms <= now_ms) {
+                cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+                retire_target_locked(it);
+                it = rt_unlink_locked(it);
+                out.dead_n += 1;
+                continue;
             }
-            ++out.n;
-            out.bytes += r.memory.size;
-            if (g_reuse_retired_at.size() > 65536) g_reuse_retired_at.clear();
-            g_reuse_retired_at[it->first] = now_ms;
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            textures_drop_rt_regions_locked(it->first);
-            destroy_rt_image(r);
-            it = rt_unlink_locked(m, it);
+            ++it;
+            continue;
         }
-        cursor = 0;  // the scan reached the end: the next one starts over
-    };
-    sweep(g_rts, false, cursor_rts);
-    sweep(g_snapshots, true, cursor_snapshots);
+        const std::size_t span = std::max<std::size_t>(rt_size_bytes(r), 1);
+        if (!address_rule || r.written_ms + idle_ms > now_ms || gx_resource_at(r.base, span, nullptr) ||
+            (!gx_resource_newer_overlapping(r.base, span, r.written_flip) &&
+             !render_target_newer_overlapping_locked(r.base, span, r.written_flip, &r))) {
+            ++it;
+            continue;
+        }
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1) < 8) {
+            host_log("render: %s 0x%llx %ux%u format %d (%llu MiB) retired: a newer object holds its memory, last written %llu s ago",
+                     rt_kind(r), static_cast<unsigned long long>(r.base), r.width, r.height, static_cast<int>(r.format),
+                     static_cast<unsigned long long>(r.memory.size >> 20), static_cast<unsigned long long>((now_ms - r.written_ms) / 1000));
+        }
+        ++out.n;
+        out.bytes += r.memory.size;
+        if (g_reuse_retired_at.size() > 65536) g_reuse_retired_at.clear();
+        g_reuse_retired_at[it->first] = now_ms;
+        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+        textures_drop_rt_regions_locked(it->first);
+        destroy_rt_image(r);
+        it = rt_unlink_locked(it);
+    }
+    cursor = it == g_rts.end() ? 0 : it->first;  // (at the end: the next scan starts over)
     if (out.n || out.dead_n) {
         ++g_rt_gen;
         bump_view_epoch();
@@ -19027,26 +18953,28 @@ void image_reuse_sweep_locked() {
 
 std::string draw_gen_report_locked() {
     using ull = unsigned long long;
-    char buf[640];
+    char buf[768];
     std::snprintf(buf, sizeof(buf),
                   "targets by the generation of the resource their view was made of%s: found that resource's %llu, taken from no resource "
-                  "%llu, from a dead resource %llu, from another live resource %llu; made for it %llu (the registry's guess another %llu); "
-                  "lookups with no generation: native draws whose view was not seen made %llu, YEBIS's %llu, Scaleform's %llu, packet "
-                  "draws %llu, clears whose view was not seen made %llu",
+                  "%llu, from a dead resource %llu, from one whose end was on its way %llu, from another live resource %llu; made for it %llu "
+                  "(the registry's guess another %llu); "
+                  "lookups with no generation: native draws whose view was not seen made %llu, YEBIS's %llu, Scaleform's and the wrapper's "
+                  "%llu, packet draws %llu, clears whose view was not seen made %llu; the display's own buffers, no resource's, %llu",
                   g_rt_draw_gen ? "" : " (BBHOST_RT_DRAW_GEN=0: counted only)", static_cast<ull>(g_draw_gen_same),
                   static_cast<ull>(g_draw_gen_taken[0]), static_cast<ull>(g_draw_gen_taken[1]), static_cast<ull>(g_draw_gen_taken[2]),
-                  static_cast<ull>(g_draw_gen_made), static_cast<ull>(g_draw_gen_made_other), static_cast<ull>(g_draw_gen_none[0]),
+                  static_cast<ull>(g_draw_gen_taken[3]), static_cast<ull>(g_draw_gen_made), static_cast<ull>(g_draw_gen_made_other), static_cast<ull>(g_draw_gen_none[0]),
                   static_cast<ull>(g_draw_gen_none[1]), static_cast<ull>(g_draw_gen_none[2]), static_cast<ull>(g_draw_gen_none[3]),
-                  static_cast<ull>(g_draw_gen_none[4]));
+                  static_cast<ull>(g_draw_gen_none[4]), static_cast<ull>(g_draw_gen_display));
     return buf;
 }
 
 std::string image_reuse_report_locked() {
-    char buf[768];
+    char buf[1024];
     std::snprintf(buf, sizeof(buf),
                   "targets and snapshots retired with their GX resource %llu (%llu MiB; %llu of them, %llu MiB, at once at a resolution or "
                   "render-size change, the rest once idle), kept as drawn after it died %llu (by the "
-                  "time it died %llu, later %llu), taken by a texture made over their memory without data %llu, waiting %llu, targets made "
+                  "time it died %llu, later %llu), taken by a texture made over their memory without data %llu (depth under colour or colour "
+                  "under depth, not taken, %llu), waiting %llu, targets made "
                   "again there within the idle time %llu; "
                   "images retired as their memory went to newer objects: targets and snapshots %llu (%llu MiB), shader-written textures %llu "
                   "(%llu MiB); targets made again within the idle time %llu; %llu sweeps, %llu us on average, the longest %llu us",
@@ -19054,6 +18982,7 @@ std::string image_reuse_report_locked() {
                   static_cast<unsigned long long>(g_gen_rebuild_n), static_cast<unsigned long long>(g_gen_rebuild_bytes >> 20),
                   static_cast<unsigned long long>(g_gen_kept_written + g_gen_adopted), static_cast<unsigned long long>(g_gen_kept_written),
                   static_cast<unsigned long long>(g_gen_adopted), static_cast<unsigned long long>(g_gen_taken_next),
+                  static_cast<unsigned long long>(g_gen_other_kind),
                   static_cast<unsigned long long>(dead_targets_waiting_locked()),
                   static_cast<unsigned long long>(g_gen_remade),
                   static_cast<unsigned long long>(g_reuse_targets.n), static_cast<unsigned long long>(g_reuse_targets.bytes >> 20),
@@ -19082,15 +19011,12 @@ void host_gpu_forget_region(std::uint64_t lo, std::uint64_t hi) {
     std::lock_guard<GpuMutex> lock(g.mu);
     if (!g.ok || hi <= lo) return;
     std::uint64_t n = 0, bytes = 0;
-    for (int k = 0; k < 2; ++k) {
-        std::map<std::uint64_t, RtImage>& m = k ? g_snapshots : g_rts;
-        for (auto it = m.lower_bound(lo); it != m.end() && it->first < hi;) {
-            ++n;
-            bytes += it->second.memory.size;
-            cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
-            retire_target_locked(it, k == 1);
-            it = rt_unlink_locked(m, it);
-        }
+    for (auto it = g_rts.lower_bound(lo); it != g_rts.end() && it->first < hi;) {
+        ++n;
+        bytes += it->second.memory.size;
+        cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
+        retire_target_locked(it);
+        it = rt_unlink_locked(it);
     }
     if (n) ++g_rt_gen;  // (as with every other one gone: what was looked up among them is looked up again)
     // And the texture images made from that memory, the shader-written ones
@@ -19156,41 +19082,6 @@ thread_local RecordedState t_part_recorded;
 void run_forget_recorded_locked() { g_recorded = RecordedState{}; }
 
 namespace {
-
-// BBHOST_ARENA_MONITOR=1: which GPU reads land in the game's command-arena
-// chunks. Storage-buffer
-// constants, index buffers and indirect arguments are read when the GPU
-// executes the draw, so a chunk freed when the CP walks its retirement could be
-// rewritten under a queued draw. Counts per kind, the first examples, and a
-// summary every 200,000 bindings.
-enum ArenaReadKind { kArenaConstants, kArenaIndex, kArenaIndirect, kArenaKinds };
-
-void note_arena_read(ArenaReadKind kind, std::uint64_t va, std::uint64_t bytes) {
-    static const bool on = hle_gnm_arena_monitor();
-    if (!on) return;
-    static std::atomic<std::uint64_t> total[kArenaKinds]{}, hits[kArenaKinds]{}, hit_bytes[kArenaKinds]{};
-    static std::atomic<std::uint64_t> checked{0};
-    static const char* const names[kArenaKinds] = {"constants", "index buffer", "indirect args"};
-    total[kind].fetch_add(1);
-    std::uint64_t chunk = 0;
-    if (hle_gx_arena_overlap(va, bytes, &chunk)) {
-        hits[kind].fetch_add(1);
-        hit_bytes[kind].fetch_add(bytes);
-        static std::atomic<int> logs{0};
-        if (logs.fetch_add(1) < 24) {
-            host_log("render: arena read: %s at 0x%llx (%llu bytes) in chunk 0x%llx", names[kind], static_cast<unsigned long long>(va),
-                     static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(chunk));
-        }
-    }
-    if (checked.fetch_add(1) % 200000 == 199999) {
-        host_log("render: arena reads: constants %llu of %llu (%llu KiB), index buffers %llu of %llu (%llu KiB), indirect %llu of %llu",
-                 static_cast<unsigned long long>(hits[kArenaConstants].load()), static_cast<unsigned long long>(total[kArenaConstants].load()),
-                 static_cast<unsigned long long>(hit_bytes[kArenaConstants].load() / 1024),
-                 static_cast<unsigned long long>(hits[kArenaIndex].load()), static_cast<unsigned long long>(total[kArenaIndex].load()),
-                 static_cast<unsigned long long>(hit_bytes[kArenaIndex].load() / 1024),
-                 static_cast<unsigned long long>(hits[kArenaIndirect].load()), static_cast<unsigned long long>(total[kArenaIndirect].load()));
-    }
-}
 
 // YEBIS's constant windows (host_gpu_draw_window): given at a draw's token,
 // before the draw, on the command processor's thread. The CPU writes each into
@@ -19935,7 +19826,7 @@ void report() {
 // draw to the stage's translation (the draw path's lean choice).
 // A uniform candidate left without its uniform form (the lean variant then gives way to the translation): why, for the
 // first ones - the first byte's place on the step, the binding's buffer (where it lies: guest memory imported, the
-// sink, or a copy - the ring, a version, the pool's arena) and its range against the stage's dwords.
+// zeros of one that is not bound, or a copy - the ring, a version, the pool's arena) and its range against the stage's dwords.
 __attribute__((noinline)) void note_uniform_misfit_binding(const gcn::TranslateResult& meta, std::uint32_t i, const VkDescriptorBufferInfo& in,
                                                            std::uint32_t bias_dw, VkDeviceSize first, VkDeviceSize bytes, VkDeviceSize end) {
     static std::atomic<int> told{0};
@@ -19944,7 +19835,7 @@ __attribute__((noinline)) void note_uniform_misfit_binding(const gcn::TranslateR
     // (The imports are the submitting thread's to look up: one of the pool's draws says so.)
     const bool ahead = list_draw();
     const bool imported = !ahead && imported_bytes_locked(in.buffer, in.offset, std::min<VkDeviceSize>(in.range == VK_WHOLE_SIZE ? bytes : in.range, bytes), &va) != nullptr;
-    const char* where = in.buffer == g.sink.buffer ? "the sink" : ahead ? "not looked up (a draw made ahead)"
+    const char* where = null_buffer(in.buffer) ? "not bound (zeros)" : ahead ? "not looked up (a draw made ahead)"
                         : imported ? "guest memory, imported, at guest" : "a copy (no guest address here)";
     char range[24] = "whole", at[24] = "";
     if (in.range != VK_WHOLE_SIZE) std::snprintf(range, sizeof(range), "%llu", static_cast<unsigned long long>(in.range));
@@ -19977,8 +19868,9 @@ __attribute__((noinline)) void note_uniform_short(const gcn::TranslateResult& me
                  meta.buffers[i].max_dw, range_dw);
     if (named.size() >= 32) all.store(true, std::memory_order_relaxed);
 }
+// `padded`: the buffers bound where zeros follow the V#'s range as far as the stage reads.
 void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StageParams& params, const VkDescriptorBufferInfo* infos,
-                           std::uint32_t uniform, VkDescriptorBufferInfo* uniform_infos, std::uint32_t* uniform_ok) {
+                           std::uint32_t uniform, std::uint32_t padded, VkDescriptorBufferInfo* uniform_infos, std::uint32_t* uniform_ok) {
     const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), gcn::kMaxBuffers));  // the params' arrays
     for (std::uint32_t m = uniform & params.cb_valid & ((1u << n) - 1u); m; m &= m - 1) {
         const std::uint32_t i = static_cast<std::uint32_t>(__builtin_ctz(m));
@@ -19991,8 +19883,9 @@ void resolve_uniform_forms(const gcn::TranslateResult& meta, const gcn::StagePar
             note_uniform_misfit_binding(meta, i, in, params.cb_bias_dw[i], first, bytes, end);
             continue;
         }
-        // Read with no range check in the shader: only where the V# holds every dword the stage reads.
-        if (params.cb_stride[i] < meta.buffers[i].max_dw && !gcn::cb_uniform_range_check()) {
+        // Read with no range check in the shader: only where the V# holds every dword the stage reads, or zeros follow what it
+        // holds. One that is not bound holds none and reads 0 everywhere, as the zeros bound for it do.
+        if (params.cb_stride[i] < meta.buffers[i].max_dw && in.buffer != g.zeros.buffer && !((padded >> i) & 1) && !gcn::cb_uniform_range_check()) {
             note_uniform_short(meta, i, params.cb_stride[i]);
             continue;
         }
@@ -20004,20 +19897,28 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                            std::vector<VkDescriptorBufferInfo>& infos, const GxStageRecords* gx = nullptr, bool exact = false,
                            std::uint32_t* records = nullptr, std::uint64_t* bases = nullptr, std::uint32_t uniform = 0,
                            VkDescriptorBufferInfo* uniform_infos = nullptr, std::uint32_t* uniform_ok = nullptr,
-                           std::uint64_t* uniform_bases = nullptr) {
+                           std::uint64_t* uniform_bases = nullptr, draw_runs::Source* sources = nullptr) {
     const std::size_t infos_first = infos.size();
+    // `sources` (draw_runs::kMostBuffers of them): where the CPU has the bytes each buffer is bound with, for a draw that may
+    // leave out what of its mesh is off the screen. A buffer nothing is said of is one whose bytes it cannot have.
+    const auto source = [&](std::size_t i, draw_runs::Source::Kind kind, VkDeviceSize bytes, std::uint32_t home, std::uint64_t base) {
+        if (sources && i < draw_runs::kMostBuffers) sources[i] = {kind, static_cast<std::uint32_t>(std::min<VkDeviceSize>(bytes, ~0u)), home, base};
+    };
+    std::uint32_t padded = 0;  // the uniform candidates copied with zeros after a V# shorter than what the stage reads
     struct UniformForms {  // (filled once the loop is done - also past a `continue`)
         const gcn::TranslateResult& meta;
         const gcn::StageParams& params;
         std::vector<VkDescriptorBufferInfo>& infos;
         std::size_t first;
         std::uint32_t uniform;
+        const std::uint32_t& padded;
         VkDescriptorBufferInfo* out;
         std::uint32_t* ok;
         ~UniformForms() {
-            if (uniform && out && ok && infos.size() == first + meta.buffers.size()) resolve_uniform_forms(meta, params, infos.data() + first, uniform, out, ok);
+            if (uniform && out && ok && infos.size() == first + meta.buffers.size())
+                resolve_uniform_forms(meta, params, infos.data() + first, uniform, padded, out, ok);
         }
-    } uniform_forms{meta, params, infos, infos_first, uniform, uniform_infos, uniform_ok};
+    } uniform_forms{meta, params, infos, infos_first, uniform, padded, uniform_infos, uniform_ok};
     if (uniform_ok) *uniform_ok = 0;
     // Why V#s end up on the page-table path, logged every 200,000 resolves.
     enum { kBound, kNoBase, kUnaligned, kUnmapped, kTooLong, kOutcomes };
@@ -20046,6 +19947,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
     for (std::size_t i = 0; i < meta.buffers.size(); ++i) {
         const gcn::BufferBinding& b = meta.buffers[i];
         VkDescriptorBufferInfo info{g.dummy_ssbo, 0, VK_WHOLE_SIZE};
+        source(i, draw_runs::Source::kUnknown, 0, 0, 0);
         if (b.unread) {  // nothing is reached through it (gs_es_unread_ring): the stand-in, which the layout asks for
             infos.push_back(info);
             params.cb_valid |= 1u << i;
@@ -20104,10 +20006,17 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         const std::uint64_t base = resolved ? static_cast<std::uint64_t>(words[0]) | (hi << 32) : 0;
         if (bases) bases[i] = base;
         if (uniform_one && uniform_bases) uniform_bases[i] = base;
+        // A buffer of fewer bytes than the stage reads (16 of 20: the pixel stages bb10e440 and 1c3953c6 were compiled with a
+        // longer block than the game binds). What lies past its V#'s range reads 0 on the console. A storage buffer's lift
+        // checks the range; a uniform buffer's does not, so such a buffer is copied - its own copy, shared with no other
+        // binding - with zeros after its bytes. (None is bound from a home or where a GPU write is still to land over a whole
+        // tour of the game: one that is keeps its storage binding.)
+        const VkDeviceSize real = uniform_one ? std::min<VkDeviceSize>(bytes, VkDeviceSize{params.cb_stride[i]} * 4) : bytes;
+        const bool cut_short = real < bytes;
         // The run batching: the copy an earlier draw of this run took of the buffer (CbRunEntry). Its compare mode
         // resolves the binding as before and checks it against that copy (`run_at`).
         std::uint64_t run_at = ~0ull;
-        if (run_share && !b.pointer && !b.written && base && !(base & 3) && shape && bytes && bytes <= (1u << 20) &&
+        if (run_share && !b.pointer && !b.written && base && !(base & 3) && shape && bytes && bytes <= (1u << 20) && !cut_short &&
             (exact || g.ssbo_max_range >= kCbRingBytes) && !t_snapshot_cbs && t_draw_windows.empty() && !glitch_watching_draw()) {
             const CbRunEntry& e = cb_run_for(base);
             const SnapMemo& m = snap_memo_for(base);
@@ -20211,7 +20120,10 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                 }
                 return false;
             }();
-            if (bound) continue;
+            if (bound) {
+                source(i, draw_runs::Source::kHome, bytes, home_handle, base);  // (with the copy still pending in it, if there is one)
+                continue;
+            }
         }
         int outcome = !base ? kNoBase : (base & 3) || !shape ? kUnaligned : kUnmapped;
         // Past the longest binding the range takes the page table: no one buffer need hold it.
@@ -20332,15 +20244,16 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             }
         }
         if (g_import_audit && base) audit_range(base, bytes, loc.buffer && loc.avail >= bytes ? kUseBound : kUsePageTable);
-        if (resolved && !base && bytes <= g.sink.size) {  // a null V#'s stride does not matter: every read lands in the sink page
+        if (resolved && !base && bytes <= g.zeros.size) {  // a null V#'s stride does not matter: every read is of a zero
             // A null table (no slots bound) or a null V# (an unbound constant
             // buffer, which vertex shaders without an inlined fetch shader now
-            // bind) reads the sink page through the page table, so reading the
-            // sink buffer is the same.
-            put_place(info, g.sink.buffer, 0, bytes);
+            // bind) has no records: a read gives 0, a store is lost - in the page
+            // table's sink, where a walk would have taken it.
+            put_place(info, b.written ? g.sink.buffer : g.zeros.buffer, 0, bytes);
             params.cb_valid |= 1u << i;
             params.cb_bias_dw[i] = 0;
             outcome = kBound;
+            if (!b.written) source(i, draw_runs::Source::kZero, bytes, 0, 0);
         } else if (loc.buffer || copy_only) {
             // (copy_only: no import - the snapshot below copies the guest bytes;
             // the base's place in an alignment step is the binding's would-be bias.)
@@ -20453,8 +20366,9 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             // integrated GPU - is copied into the ring as a realigned one is (the bytes as the draw records them, bound at
             // bias 0 on the ring's 256-byte step), where a copy may be taken: not a YEBIS window, no GPU write pending, not
             // a GPU-written version. The rest - memory a GPU write is still to land on, a window, a version - keep their
-            // place, and their draw takes the pipeline's storage lean variant (GfxPipeline::lean_storage_variant).
-            if (!realign && uniform_one && g.ubo_align > 4 && (binding_off & (g.ubo_align - 1)) != 0 && !in_window &&
+            // place, and their draw takes the pipeline's storage lean variant (GfxPipeline::lean_storage_variant). So with one
+            // that is cut short.
+            if (!realign && uniform_one && (cut_short || (g.ubo_align > 4 && (binding_off & (g.ubo_align - 1)) != 0)) && !in_window &&
                 version == kCopyVersionNone && (in_heap || !gpu_pending())) {
                 realign = true;
                 if (host_tooling()) bump(g_uniform_realigned);
@@ -20533,7 +20447,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                 // buffer anyway: the snapshot is bound where it is.
                 const bool whole_ring = !exact && snapshot && g.ssbo_max_range >= kScratch;
                 const bool list = t_run_draw && t_run_draw->list;
-                if (dedupe && snapshot && (whole_ring || exact) && scratch.map && !list) {
+                if (dedupe && snapshot && (whole_ring || exact) && scratch.map && !list && !cut_short) {
                     memo = draw_ctx() ? &draw_ctx()->cb_memo_for(base) : &snap_memo_for(base);
                     bool share = memo->base == base && memo->serial == g.record_serial && memo->lap == scratch_lap && memo->bytes >= bytes;
                     // A run part's draw (BBHOST_RUN_COMMIT) binds the copy the
@@ -20581,6 +20495,19 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         if (draw_ctx()) list_resolve::count(list_resolve::kCtxCbShared);
                     }
                 }
+                // The buffer's bytes into its copy, `n` of them (run on to the end of a line: below) - of one cut short its
+                // own, then zeros.
+                const auto copy_in = [&](std::uint8_t* to, VkDeviceSize n) {
+                    const void* const from = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base));
+                    if (!cut_short) {
+                        std::memcpy(to, from, n);
+                        return;
+                    }
+                    std::memcpy(to, from, real);
+                    std::memset(to + real, 0, n - real);
+                    padded |= 1u << i;
+                    if (host_tooling()) bump(g_uniform_padded);
+                };
                 if (list && scratch.map && outcome != kBound) {
                     // Stage 4b.1b's list mode (out of line: the pool's draws only): into the
                     // list arena (list_cb_take), bound as the ring is; false: the draw stops.
@@ -20592,7 +20519,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         VkDeviceSize copy_bytes = bytes;
                         if (g_wc_whole_lines) {
                             const VkDeviceSize lines = (bytes + 63) & ~VkDeviceSize{63};
-                            if (((base + bytes - 1) >> 12) == ((base + lines - 1) >> 12)) copy_bytes = lines;
+                            if (cut_short || ((base + bytes - 1) >> 12) == ((base + lines - 1) >> 12)) copy_bytes = lines;
                         }
                         VkDeviceSize at = 0;
                         // A buffer copied again for a draw of the same frame (its GX
@@ -20609,8 +20536,10 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         ListNotes& ln = *t_run_draw->list;
                         list_cb_memo::Entry& am = memo_tab[((base >> 4) ^ (base >> 13)) & 511];
                         const list_cb_memo::Share share =
-                            list_cb_memo::shares(am, base, bytes, copy_bytes, ln.call_flip,
-                                                 [](std::uint32_t seg) { return g_list_arena.segs.lap[seg].load(std::memory_order_acquire); });
+                            cut_short ? list_cb_memo::Share::kNo
+                                      : list_cb_memo::shares(am, base, bytes, copy_bytes, ln.call_flip, [](std::uint32_t seg) {
+                                            return g_list_arena.segs.lap[seg].load(std::memory_order_acquire);
+                                        });
                         if (share == list_cb_memo::Share::kChanged) bump(g_list_arena.changed);
                         if (share == list_cb_memo::Share::kYes && list_cb_keep(am.seg, am.lap, am.at + am.bytes, ln)) {
                             at = am.at;
@@ -20620,9 +20549,8 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                                 run_part_stop(kRunStopRing);
                                 return false;
                             }
-                            std::memcpy(static_cast<std::uint8_t*>(g_list_arena.ring->map) + g_list_arena.base + at,
-                                        reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), copy_bytes);
-                            am = list_cb_memo::make(base, copy_bytes, bytes, ln.call_flip, t_list_cb.lap, t_list_cb.seg, at);
+                            copy_in(static_cast<std::uint8_t*>(g_list_arena.ring->map) + g_list_arena.base + at, copy_bytes);
+                            if (!cut_short) am = list_cb_memo::make(base, copy_bytes, bytes, ln.call_flip, t_list_cb.lap, t_list_cb.seg, at);
                         }
                         const bool whole = whole_ring;
                         const VkDeviceSize in_ring = g_list_arena.base + at;  // (the arena lies in the ring's buffer)
@@ -20646,7 +20574,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     VkDeviceSize copy_bytes = bytes;
                     if (g_wc_whole_lines) {
                         const VkDeviceSize lines = (bytes + 63) & ~VkDeviceSize{63};
-                        if (((base + bytes - 1) >> 12) == ((base + lines - 1) >> 12)) copy_bytes = lines;
+                        if (cut_short || ((base + bytes - 1) >> 12) == ((base + lines - 1) >> 12)) copy_bytes = lines;
                     }
                     // The ring's next `n` bytes, round it when it runs out.
                     // A run part's draw (BBHOST_RUN_COMMIT): under the parts'
@@ -20711,10 +20639,9 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         at = take(copy_bytes);
                         staged_note(kStagedCb, at, copy_bytes);
                     }
-                    std::memcpy(static_cast<std::uint8_t*>(scratch.map) + at,
-                                reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), copy_bytes);
+                    copy_in(static_cast<std::uint8_t*>(scratch.map) + at, copy_bytes);
                     // (A snapshot's range holds no copy-back: the lookup above said so.)
-                    if (!snapshot && !known) copy_versions_overlay_locked(base, bytes, static_cast<std::uint8_t*>(scratch.map) + at);
+                    if (!snapshot && !known && real) copy_versions_overlay_locked(base, real, static_cast<std::uint8_t*>(scratch.map) + at);
                     // A snapshot binds the whole ring and is found by its
                     // dword bias: one descriptor for all of them. Bound at its
                     // own offset, every snapshot was a descriptor set never
@@ -20791,7 +20718,6 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                     std::snprintf(tag, sizeof(tag), "c:%s", t_draw_pipeline ? t_draw_pipeline : "constants");
                     vb_race_note_locked(tag, base, bytes);
                 }
-                note_arena_read(kArenaConstants, base, bytes);
                 // The draw writes this memory as it runs: no mirror copy made in
                 // this recording serves it as vertex or index data before that.
                 // (A live twin takes the stores: guest memory is not written.)
@@ -20827,6 +20753,9 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
             }
         }
         if (!run_part()) ++outcomes[outcome];
+        // GX's renamed copies, its ring's tables and the middleware's known memory hold these bytes until the GPU is done with
+        // them. (Of other memory the recording's first copy may be what is bound, and the copies' ring is not one to read.)
+        if (outcome == kBound && base && !b.written && !b.pointer && (known || in_heap)) source(i, draw_runs::Source::kMemory, real, 0, base);
         if (run_digest_on()) {
             // One in the GX ring (a table GX built, placed apart by a part and
             // in order) by its bytes.
@@ -20859,7 +20788,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         }
         if (cb_census::on()) {
             const int source = info.buffer == g.dummy_ssbo                ? cb_census::kDummy
-                               : info.buffer == g.sink.buffer              ? cb_census::kSink
+                               : null_buffer(info.buffer)                  ? cb_census::kSink
                                : info.buffer == g_cb_ring && g_cb_ring     ? cb_census::kRingCopy
                                : in_heap                                   ? cb_census::kHeap
                                : version != kCopyVersionNone               ? cb_census::kVersion
@@ -21472,6 +21401,7 @@ bool plan_vertex_input(const std::vector<std::uint32_t>& fetch_words, std::uint6
                 p.elements.push_back(ve);
                 // (bound after its buffer's end, the copy holds what the draw recorded and guest memory may be another's)
                 p.served[e] = ended_el[e] ? kServedUnknown : kServedHandle;
+                p.handle[e] = h;
                 bump(g_vtx_by_handle[0]);
                 placed[e] = {gxvk_plan_buffer(va), va, stride, fmt, va};
                 p.el_va[e] = va;
@@ -22362,7 +22292,9 @@ __attribute__((noinline)) void uniform_compare(const gcn::TranslateResult& meta,
             g_ucmp_not.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        if (std::memcmp(g_cb_ring_map + u.offset, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), n) == 0) {
+        // (One cut short: zeros after its bytes, as far as the stage reads.)
+        const bool rest_zero = std::all_of(g_cb_ring_map + u.offset + n, g_cb_ring_map + u.offset + bytes, [](std::uint8_t c) { return c == 0; });
+        if (rest_zero && std::memcmp(g_cb_ring_map + u.offset, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(base)), n) == 0) {
             g_ucmp_same.fetch_add(1, std::memory_order_relaxed);
         } else if (g_ucmp_differ.fetch_add(1, std::memory_order_relaxed) < 8) {
             host_log("render: uniform compare: %s buffer %zu at 0x%llx: the ring's copy differs from the guest's bytes (flip %llu)",
@@ -22445,13 +22377,16 @@ namespace {
 // The clear's view's resource generation for its target lookup, counted when
 // not known (rt_take_generation).
 std::uint32_t clear_gen(const GpuClearView& c) {
-    if (!c.gen) ++g_draw_gen_none[4];
+    if (!c.gen) count_no_generation(kAskClear, c.depth ? static_cast<std::uint64_t>(c.z_read_base) << 8 : static_cast<std::uint64_t>(c.color[0]) << 8);
     return c.gen;
 }
 // What a clear token resolves to: the image a draw binding the view would
 // draw into, found exactly as the draw finds it (target_image, from the same
-// words), and the layers the view covers. `create` false only looks.
-RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint32_t* first, std::uint32_t* count) {
+// words), and the layers the view covers. `create` false only looks; true
+// makes it, with `least_layers` at least (a cube's faces cleared one by one
+// before it had an image: made with all of them, not grown a face at a time).
+RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint32_t* first, std::uint32_t* count,
+                                  std::uint32_t least_layers = 0) {
     if (!c.depth) {
         const std::uint32_t* w = c.color;
         const CbInfo info = CbInfo::from(w[4]);
@@ -22471,10 +22406,10 @@ RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint3
         *first = slice_start;
         *count = layers - slice_start;
         if (!create) {
-            RtImage* r = pick_rt(base);
+            RtImage* r = find_render_target(base);
             return r && !r->depth ? r : nullptr;
         }
-        return target_image(9, base, fmt, pitch, padded_h, 0, 0, false, layers,
+        return target_image(9, base, fmt, pitch, padded_h, 0, 0, false, std::max(layers, least_layers),
                             static_cast<std::uint64_t>(pitch) * padded_h * format_bytes_per_pixel(fmt), c.extent, clear_gen(c), kAskClear);
     }
     const VkFormat df = db_format(c.z_info, c.stencil_info);
@@ -22491,7 +22426,8 @@ RtImage* clear_view_target_locked(const GpuClearView& c, bool create, std::uint3
         return it != g_rts.end() && it->second.depth ? &it->second : nullptr;
     }
     const std::size_t bpp = df == VK_FORMAT_D16_UNORM ? 2 : 4;
-    RtImage* r = target_image(9, dbase, df, w, h, 0, 0, true, layers, static_cast<std::uint64_t>(w) * h * bpp, c.extent, clear_gen(c), kAskClear);
+    RtImage* r = target_image(9, dbase, df, w, h, 0, 0, true, std::max(layers, least_layers), static_cast<std::uint64_t>(w) * h * bpp, c.extent,
+                              clear_gen(c), kAskClear);
     if (r) {
         // What a draw binding the view learns about its HTILE, so fills of
         // that HTILE from anywhere else still find the target.
@@ -22715,17 +22651,20 @@ bool lazy_clears() {
     }();
     return on;
 }
+bool clear_parts_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_GX_CLEAR_PARTS");
+        return lazy_clears() && !(e && e[0] == '0');
+    }();
+    return on;
+}
 // A clear token's clear of a part of a depth target's first layer (GpuClearView::rect), owed as one of all of it is and
 // joined with the parts owed before it that are cleared to the same: the clear is of all of the image once they are
 // (host/clear_parts.h: the shadow atlas' four quadrants, which its first pass then takes as its load op). False where
 // nothing is to be owed (BBHOST_GX_CLEAR_PARTS=0, or no lazy clears): the caller makes it now.
 std::uint64_t g_vc_parts = 0, g_vc_parts_joined = 0;  // parts owed, and times they came to be all of an image; under g.mu
 bool clear_part_owed_locked(RtImage& r, const DepthClearPlanes& p, const std::uint16_t at[4]) {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_GX_CLEAR_PARTS");
-        return lazy_clears() && !(e && e[0] == '0');
-    }();
-    if (!on) return false;
+    if (!clear_parts_on()) return false;
     VkImageAspectFlags aspects = p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0;
     if (p.stencil && r.format != VK_FORMAT_D32_SFLOAT && r.format != VK_FORMAT_D16_UNORM) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
     // What of it lies in the image, as clear_depth_rect_locked takes it.
@@ -22871,53 +22810,32 @@ bool host_gpu_clear_view_resolvable(const GpuClearView& c, const char** why) {
     return true;
 }
 
-bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* out) {
-    std::lock_guard<GpuMutex> lk(g.mu);
-    if (!g.ok) return false;
-    const copy_census::As census_as(copy_census::kTouchClear);
+namespace {
+// A clear by address, as the fill path makes one: a fill of the view's slices
+// (the textures there take it; a target made there later starts with it), or
+// for a depth view the depth clear its first draw makes. What every clear with
+// no image went by (BBHOST_KEPT_CLEARS=0), and one still does whose resource
+// is then written by address (kept_clears_by_address_locked).
+bool clear_by_address_locked(const GpuClearView& c, std::uint32_t first, std::uint32_t count) {
+    if (!c.depth) {
+        const std::uint32_t slice_px = ((c.color[2] & 0x3fffff) + 1) * 64;
+        const VkFormat fmt = cb_format(CbInfo::from(c.color[4]));
+        const std::uint64_t slice_bytes = static_cast<std::uint64_t>(slice_px) * format_bytes_per_pixel(fmt);
+        const std::uint64_t base = static_cast<std::uint64_t>(c.color[0]) << 8;
+        render_handle_fill_locked(base + slice_bytes * first, slice_bytes * std::max(1u, count), c.rgba, 0, 0);
+    } else {
+        const DepthClearPlanes p = depth_clear_planes(c);
+        const auto scaled = static_cast<std::uint32_t>(std::floor(p.depth_value * 16383.0f));
+        g_pending_htile[static_cast<std::uint64_t>(c.z_read_base) << 8] = PendingHtile{scaled << 18, p.stencil_value};
+        ++g_pending_htile_gen;
+    }
+    return true;
+}
+
+// A clear on the image its view names, layers [first, first + count): owed to
+// it until its next use (lazy clears), or made now.
+bool clear_view_run_locked(const GpuClearView& c, RtImage* r, std::uint32_t first, std::uint32_t count) {
     const int kind = clear_view_kind(c);
-    std::uint32_t first = 0, count = 0;
-    const std::size_t before = g_rts.size();
-    // Only an image that is already there is cleared: a view no draw has
-    // bound yet keeps its clear the fill path's way (below) - the textures
-    // over its memory take it and it waits there for the first draw that
-    // makes the image - instead of an image made now, which samplers would
-    // then read in place of those textures. (Views the game clears and
-    // never draws into stay that way: two 64x64 depth views ~200 times a
-    // second in the world.)
-    RtImage* r = clear_view_target_locked(c, false, &first, &count);
-    if (r && apply) r = clear_view_target_locked(c, true, &first, &count);
-    if (out) {
-        out->image = r;
-        out->first_layer = first;
-        out->layers = count;
-        out->created = apply && g_rts.size() > before;
-    }
-    if (!apply) return r != nullptr;
-    if (!r) {
-        // No image for the view yet: the fill path's way, by address - a fill
-        // of the view's slices (the textures there take it; a target made
-        // there later starts with it), or for a depth view the depth clear
-        // its first draw makes.
-        ++g_cv_none[kind];
-        if (!c.depth) {
-            const std::uint32_t pitch = ((c.color[1] & 0x7ff) + 1) * 8;
-            const std::uint32_t slice_px = ((c.color[2] & 0x3fffff) + 1) * 64;
-            const VkFormat fmt = cb_format(CbInfo::from(c.color[4]));
-            const std::uint64_t slice_bytes = static_cast<std::uint64_t>(slice_px) * format_bytes_per_pixel(fmt);
-            const std::uint64_t base = static_cast<std::uint64_t>(c.color[0]) << 8;
-            (void)pitch;
-            render_handle_fill_locked(base + slice_bytes * first, slice_bytes * std::max(1u, count), c.rgba, 0, 0);
-        } else {
-            const DepthClearPlanes p = depth_clear_planes(c);
-            const auto scaled = static_cast<std::uint32_t>(std::floor(p.depth_value * 16383.0f));
-            g_pending_htile[static_cast<std::uint64_t>(c.z_read_base) << 8] = PendingHtile{scaled << 18, p.stencil_value};
-            ++g_pending_htile_gen;
-        }
-        return true;
-    }
-    ++g_cv_run[kind];
-    if (g_rts.size() > before) ++g_cv_made[kind];
     const bool part = c.depth && c.rect[2] && c.rect[3];  // of the view (GpuClearView::rect)
     {
         const std::size_t bpp = r->depth ? (r->format == VK_FORMAT_D16_UNORM ? 2 : 4) : rt_bytes_per_pixel(*r);
@@ -23055,6 +22973,192 @@ bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* 
     return true;
 }
 
+// ---- kept clears (host/kept_clears.h) ----
+bool kept_clears_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_KEPT_CLEARS");
+        return !(e && e[0] == '0') && res_identity_on();  // (a resource's end is told by its generation)
+    }();
+    return on;
+}
+
+// The planes a target's format holds, as a clear's Part has them.
+std::uint32_t planes_of(VkFormat f) {
+    return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT ? 3 : 1;
+}
+
+// Where a clear's view begins in memory - its image's base, as a draw that
+// binds the view finds it (clear_view_target_locked) - and what of that image
+// it covers.
+std::uint64_t clear_view_base(const GpuClearView& c) {
+    if (c.depth) return static_cast<std::uint64_t>(c.z_read_base) << 8;
+    const bool linear_general = ((c.color[4] >> 7) & 1) != 0;
+    return (static_cast<std::uint64_t>(c.color[0]) << 8) | (linear_general ? (c.color[3] & 0xff) : 0u);
+}
+std::uint32_t clear_view_layers(const GpuClearView& c) { return (((c.depth ? c.depth_view : c.color[3]) >> 13) & 0x7ff) + 1; }
+kept_clears::Part clear_view_part(const GpuClearView& c, std::uint32_t first, std::uint32_t count) {
+    kept_clears::Part p;
+    p.first = first;
+    p.count = count;
+    if (!c.depth) {
+        p.image = {c.color[1], c.color[2], c.color[4], c.extent, 0};
+        p.bytes = (static_cast<std::uint64_t>(c.color[2] & 0x3fffff) + 1) * 64 * format_bytes_per_pixel(cb_format(CbInfo::from(c.color[4]))) *
+                  clear_view_layers(c);
+        return p;
+    }
+    p.image = {c.z_info, c.stencil_info, c.depth_size, c.extent, 1};
+    const VkFormat df = db_format(c.z_info, c.stencil_info);
+    const DepthClearPlanes planes = depth_clear_planes(c);
+    p.planes = ((planes.depth ? 1u : 0u) | (planes.stencil ? 2u : 0u)) & planes_of(df);
+    p.bytes = static_cast<std::uint64_t>((c.depth_size & 0x7ff) + 1) * 8 * (((c.depth_size >> 11) & 0x7ff) + 1) * 8 * (df == VK_FORMAT_D16_UNORM ? 2 : 4) *
+              clear_view_layers(c);
+    if (c.rect[2] && c.rect[3]) {  // of layer 0 (clear_depth_rect_locked)
+        std::copy(std::begin(c.rect), std::end(c.rect), p.rect.begin());
+        p.first = 0;
+        p.count = 1;
+    }
+    return p;
+}
+
+// Past these a clear makes its image at once: one resource's clears that never
+// cover each other (parts at ever new places), and places whose resources'
+// ends are never told.
+constexpr std::size_t kKeptMostThere = 64, kKeptMostPlaces = 4096;
+
+// A clear whose view has no image: kept with its resource.
+bool keep_clear_locked(const GpuClearView& c, std::uint32_t first, std::uint32_t count) {
+    const std::uint64_t base = clear_view_base(c);
+    const std::uint32_t gen = c.gen ? c.gen : static_cast<std::uint32_t>(rt_resource_gen(base, 1));
+    const kept_clears::Part part = clear_view_part(c, first, count);
+    if (!part.planes) return true;  // of a plane its format does not have: nothing to clear
+    ++g_kept_n.kept;
+    if (g_kept.add(base, gen, part, c, g_kept_n.covered)) {
+        ++g_kept_n.resources;
+        // What the memos of its views remember - the texture's own image, or none - is not what a view of it finds
+        // from here on (texture_view_uncached).
+        bump_view_epoch();
+        tex_event(base, part.bytes, "a clear of 0x%llx (generation %u) kept: no image yet", static_cast<unsigned long long>(base), gen);
+    }
+    if (g_kept.count(base, gen) > kKeptMostThere || g_kept.places() > kKeptMostPlaces) kept_clears_make_locked(base, gen, kKeptMany);
+    return true;
+}
+}  // namespace
+
+namespace gpu {
+bool kept_clears_make_locked(std::uint64_t base, std::uint32_t gen, int use) {
+    if (!g_kept.any(base)) return false;
+    if (!gen) gen = static_cast<std::uint32_t>(rt_resource_gen(base, 1));
+    const std::vector<kept_clears::Table<GpuClearView>::Kept> kept = g_kept.take(base, gen);  // (first: the look-ups below come here again)
+    if (kept.empty()) return false;
+    const copy_census::As census_as(copy_census::kTouchClear);
+    // The look-ups are the clears', not the attachments of the draw that asks.
+    const bool attachments = t_elide_lookup, memo_hit = g_target_memo_hit;
+    t_elide_lookup = false;
+    std::uint32_t layers = 1;
+    for (const auto& k : kept) layers = std::max(layers, clear_view_layers(k.clear));
+    RtImage* r = nullptr;
+    std::size_t ran = 0;
+    for (const auto& k : kept) {
+        const GpuClearView& c = k.clear;
+        std::uint32_t first = 0, count = 0;
+        r = clear_view_target_locked(c, true, &first, &count, layers);
+        if (!r) {
+            ++g_kept_n.no_image;
+            continue;
+        }
+        if (!ran && c.depth && !(k.part.whole_slices() && !k.part.first && k.part.count >= r->layers && k.part.planes == planes_of(r->format))) {
+            // What none of them reaches of a new depth image starts at the first one's values, as the fill path's clear
+            // of its first draw had it (a new colour image starts at zero, rt_image).
+            const DepthClearPlanes p = depth_clear_planes(c);
+            clear_depth_layers_locked(*r, true, true, p.depth_value, p.stencil_value, 0, r->layers);
+        }
+        clear_view_run_locked(c, r, first, count);
+        ++ran;
+    }
+    r = find_render_target(base);
+    if (ran && r) {
+        g_kept_n.ran[use] += ran;
+        ++g_kept_n.images[use];
+        // A sampled view and a copy take an image as it is; a draw's pass takes the clear as its load op.
+        if (r->view_clear && (use == kKeptTexture || use == kKeptCopy)) view_clear_apply_locked(*r, use == kKeptTexture ? kVcwTexture : kVcwCopy);
+        static const char* const kUse[kKeptUses] = {"a draw", "a texture", "a copy", "more clears than are kept"};
+        tex_event(base, rt_size_bytes(*r), "0x%llx %ux%u x%u format %d made for %s: %zu clears kept for generation %u run on it",
+                  static_cast<unsigned long long>(base), r->width, r->height, r->layers, static_cast<int>(r->format), kUse[use], ran, gen);
+        static int logs = 0;  // under g.mu
+        if (logs++ < 16) {
+            host_log("render: %s target 0x%llx %ux%u x%u format %d first used by %s: %zu clears kept for generation %u run on its new image",
+                     r->depth ? "depth" : "colour", static_cast<unsigned long long>(base), r->width, r->height, r->layers,
+                     static_cast<int>(r->format), kUse[use], ran, gen);
+        }
+    }
+    t_elide_lookup = attachments;
+    g_target_memo_hit = memo_hit;
+    return ran != 0;
+}
+
+void kept_clears_by_address_locked(std::uint64_t va, std::uint64_t bytes, int why, std::uint32_t gen) {
+    for (const std::uint64_t base : g_kept.places(va, bytes)) {
+        for (const auto& k : g_kept.take(base, gen ? gen : static_cast<std::uint32_t>(rt_resource_gen(base, 1)))) {
+            std::uint32_t first = 0, count = 0;
+            clear_view_target_locked(k.clear, false, &first, &count);
+            ++g_kept_n.by_address[why];
+            clear_by_address_locked(k.clear, first, count);
+        }
+    }
+}
+
+void kept_clears_written_locked(std::uint64_t base, int why) {
+    if (!g_kept.places()) return;
+    GxResourceInfo r;
+    const bool known = gx_resource_at(base, 1, &r) && r.type >= 2;
+    kept_clears_by_address_locked(known ? r.memory : base, known ? r.bytes : 1, why);
+}
+
+void kept_clears_before_copy_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, std::uint32_t dst_gen, std::uint32_t src_gen) {
+    if (!g_kept.places()) return;
+    for (const std::uint64_t base : g_kept.places(src, bytes)) kept_clears_make_locked(base, src_gen, kKeptCopy);
+    if (g_kept.places(dst, bytes).empty()) return;
+    if (!dst_gen) dst_gen = static_cast<std::uint32_t>(rt_resource_gen(dst, 1));
+    g_kept_n.copied_over += g_kept.overwrite(dst, bytes, dst_gen);
+    kept_clears_by_address_locked(dst, bytes, kKeptCopyPart, dst_gen);
+}
+}  // namespace gpu
+
+namespace {
+bool clear_view_locked(const GpuClearView& c, bool apply, GpuClearViewResult* out) {
+    const copy_census::As census_as(copy_census::kTouchClear);
+    const int kind = clear_view_kind(c);
+    std::uint32_t first = 0, count = 0;
+    const std::size_t before = g_rts.size();
+    // Only an image that is already there is cleared. A resource nothing has
+    // used yet keeps the clear, and its first use makes the image by it
+    // (keep_clear_locked): what is cleared and never used - most of YEBIS's
+    // targets, once each; two 64x64 depth views ~200 times a second in the
+    // world - gets none.
+    RtImage* r = clear_view_target_locked(c, false, &first, &count);
+    if (r && apply) r = clear_view_target_locked(c, true, &first, &count);
+    if (out) {
+        out->image = r;
+        out->first_layer = first;
+        out->layers = count;
+        out->created = apply && g_rts.size() > before;
+    }
+    if (!apply) return r != nullptr;
+    if (!r) {
+        ++g_cv_none[kind];
+        return kept_clears_on() && count ? keep_clear_locked(c, first, count) : clear_by_address_locked(c, first, count);
+    }
+    ++g_cv_run[kind];
+    if (g_rts.size() > before) ++g_cv_made[kind];
+    return clear_view_run_locked(c, r, first, count);
+}
+}  // namespace
+
+bool host_gpu_clear_view(const GpuClearView& c, bool apply, GpuClearViewResult* out) {
+    std::lock_guard<GpuMutex> lk(g.mu);
+    return g.ok && clear_view_locked(c, apply, out);
+}
+
 void host_gpu_clear_view_check_begin(const GpuClearView& c, const GpuClearViewResult& expect) {
     std::lock_guard<GpuMutex> lk(g.mu);
     if (g_ccheck.active) ccheck_count(kCoNoFill, "another clear token came first");
@@ -23075,7 +23179,7 @@ std::string host_gpu_clear_view_report() {
     for (int k = 0; k < kCvKinds; ++k) {
         if (!g_cv_run[k] && !g_cv_none[k]) continue;
         char buf[200];
-        std::snprintf(buf, sizeof(buf), " %s %llu (images made %llu, no image yet so by address %llu, one aspect only %llu);", kClearViewKindName[k],
+        std::snprintf(buf, sizeof(buf), " %s %llu (images made %llu, no image yet %llu, one aspect only %llu);", kClearViewKindName[k],
                       static_cast<unsigned long long>(g_cv_run[k]), static_cast<unsigned long long>(g_cv_made[k]),
                       static_cast<unsigned long long>(g_cv_none[k]), static_cast<unsigned long long>(g_cv_aspects[k]));
         out += buf;
@@ -23088,6 +23192,21 @@ std::string host_gpu_clear_view_report() {
             row += " " + std::string(kClearCheckName[o]) + " " + std::to_string(g_ccheck_counts[k][o]) + ",";
         }
         if (!row.empty()) checks += " [" + std::string(kClearViewKindName[k]) + ":" + row + "]";
+    }
+    if (g_kept_n.kept || g_kept_n.no_image) {
+        const auto n = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        const KeptCounts& k = g_kept_n;
+        const std::uint64_t ran = std::accumulate(std::begin(k.ran), std::end(k.ran), std::uint64_t{0});
+        const std::uint64_t moved = std::accumulate(std::begin(k.by_address), std::end(k.by_address), std::uint64_t{0});
+        const std::uint64_t still = g_kept.clears(), told = k.covered + ran + k.copied_over + k.gone + moved + k.no_image + still;
+        host_log("render: clears with no image yet: %llu kept for %llu resources: covered by a later one %llu; run at the first use %llu, "
+                 "making %llu images for a draw, %llu for a texture, %llu for a copy, %llu for more clears than are kept; under a copy of the "
+                 "whole image %llu; gone with their resource %llu; sent by address %llu (a store %llu, an upload %llu, a fill %llu, a copy "
+                 "into part %llu); no image to be had %llu; still kept %llu at %zu places%s",
+                 n(k.kept), n(k.resources), n(k.covered), n(ran), n(k.images[kKeptDraw]), n(k.images[kKeptTexture]), n(k.images[kKeptCopy]),
+                 n(k.images[kKeptMany]), n(k.copied_over), n(k.gone), n(moved), n(k.by_address[kKeptStore]), n(k.by_address[kKeptUpload]),
+                 n(k.by_address[kKeptFill]), n(k.by_address[kKeptCopyPart]), n(k.no_image), n(still), g_kept.places(),
+                 told == k.kept ? "" : (" - AND " + std::to_string(static_cast<std::int64_t>(k.kept - told)) + " NOT ACCOUNTED FOR").c_str());
     }
     if (g_cv_run[kCvDsvHtile] || g_cv_run[kCvDsv]) {
         host_log("render: depth clear tokens as GX leaves them (HTILE's fill whatever the flags): %llu cleared the stencil with the depth "
@@ -24940,17 +25059,6 @@ bool tess_prepare_locked(const GpuDraw& d, TessDraw& t) {
             plan_gx ? (static_cast<std::uint64_t>(plan_gx->vs_pgm[1] & 0xff) << 40) | (static_cast<std::uint64_t>(plan_gx->vs_pgm[0]) << 8) : 0;
         CachedProgram* ds = program_at(ds_va);
         if (ds) {
-            static const bool zpass_trace = [] {
-                const char* e = std::getenv("BBHOST_ZPASS_TRACE");
-                return e && e[0] == '1';
-            }();
-            if (zpass_trace) {
-                static std::atomic<int> dlogs{0};
-                if (dlogs.fetch_add(1) < 60) {
-                    host_log("zpass: patches from %s at draw %llu (%u patches)", ds->name.c_str(),
-                             static_cast<unsigned long long>(hle_gnm_draw_count()), t.count);
-                }
-            }
             static std::set<std::string> seen;
             if (seen.size() < 64 && seen.insert(ds->name).second) {
                 host_log("render: tessellated patches from domain shader %s at 0x%llx, %u cells a side", ds->name.c_str(),
@@ -25410,12 +25518,11 @@ bool host_gpu_draw(const GpuDraw& d) {
     return tess_draw_one(d, t);
 }
 
-// A draw target's resource generation for its lookup (rt_take_generation),
-// counted by what the draw is when not known.
-std::uint32_t target_gen(const GpuDraw& d, std::uint32_t gen) {
-    if (gen) return gen;
-    ++g_draw_gen_none[target_asker(d)];
-    return 0;
+// The resource generation of a draw's target at `base` for its lookup
+// (rt_take_generation), counted by what the draw is when not known.
+std::uint32_t target_gen(const GpuDraw& d, std::uint32_t gen, std::uint64_t base) {
+    if (!gen) count_no_generation(target_asker(d), base);
+    return gen;
 }
 
 namespace {
@@ -25540,7 +25647,7 @@ void draw_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, DrawT
         const std::uint32_t slice_start = linear_general ? 0 : std::min(c[3] & 0x7ff, layers - 1);
         s.color[t] = target_image(t, base, fmt, pitch, padded_h, scissor_right, scissor_bottom, false, layers,
                                   static_cast<std::uint64_t>(pitch) * padded_h * format_bytes_per_pixel(fmt), in.color_extent[t],
-                                  target_gen(d, in.color_gen[t]), kAskGx, &d);
+                                  target_gen(d, in.color_gen[t], base), kAskGx, &d);
         out.looked[t] = s.color[t];
         out.reached |= 1u << t;
         textures_census_target(0, in.color_gen[t] != 0, g_target_memo_hit);
@@ -25620,7 +25727,7 @@ void draw_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, DrawT
                 const std::uint32_t layers = ((in.depth_view >> 13) & 0x7ff) + 1;
                 const std::size_t bpp = df == VK_FORMAT_D16_UNORM ? 2 : 4;
                 s.depth = target_image(8, dbase, df, w, h, scissor_right, scissor_bottom, true, layers,
-                                       static_cast<std::uint64_t>(w) * h * bpp, in.depth_extent, target_gen(d, in.depth_gen), kAskGx, &d);
+                                       static_cast<std::uint64_t>(w) * h * bpp, in.depth_extent, target_gen(d, in.depth_gen, dbase), kAskGx, &d);
                 out.looked[8] = s.depth;
                 out.reached |= 1u << 8;
                 textures_census_target(1, in.depth_gen != 0, g_target_memo_hit);
@@ -26124,8 +26231,9 @@ void run_targets(const GpuDraw& d, const GpuDrawInputs& in, DrawState& s, std::u
     if (why == kBatchTargetsShared && !batch_compare()) {
         for (int t = 0; t < 9; ++t) {
             if (!((m.out.reached >> t) & 1)) continue;
-            const std::uint32_t gen = target_gen(d, t < 8 ? in.color_gen[t] : in.depth_gen);
-            if (RtImage* rt = m.out.looked[t]) target_hit(*rt, gen);
+            RtImage* const rt = m.out.looked[t];
+            const std::uint32_t gen = target_gen(d, t < 8 ? in.color_gen[t] : in.depth_gen, rt ? rt->base : 0);
+            if (rt) target_hit(*rt, gen);
             textures_census_target(t < 8 ? 0 : 1, (t < 8 ? in.color_gen[t] : in.depth_gen) != 0, m.out.looked[t] != nullptr);
             if (t < 8) {
                 s.blend[t] = in.blend[t];
@@ -27338,7 +27446,7 @@ int shadow_blur_refusal_locked(const DrawState& s, const GpuDraw& d, const Verte
     }
     if (!stages[0].images.empty() || stages[1].images.size() != 1 || stages[1].samplers.size() != 1) return kSbImage;
     const StageImages::Image& im = stages[1].images[0];
-    RtImage* const from = im.resolved && im.view ? rt_at_locked(image_base(im)) : nullptr;
+    RtImage* const from = im.resolved && im.view ? find_render_target(image_base(im)) : nullptr;
     if (!from || from == target || from->depth || from->layers != 1 || from->format != target->format || from->width != target->width ||
         from->height != target->height) {
         return kSbImage;
@@ -27488,8 +27596,8 @@ static void shadow_blur_compare(const GpuDraw& d) {
     RtImage *drawn = nullptr, *whole = nullptr;
     {
         std::lock_guard<GpuMutex> lock(g.mu);
-        RtImage* const first = rt_at_locked(g_blur.first);
-        RtImage* const second = rt_at_locked(g_blur.second);
+        RtImage* const first = find_render_target(g_blur.first);
+        RtImage* const second = find_render_target(g_blur.second);
         if (first && second) {
             drawn = back ? first : second;
             whole = post_tiles_whole_locked(back ? 1 : 0, *drawn);
@@ -27618,7 +27726,7 @@ const char* glow_pass_of_locked(const DrawState& s, const GpuDraw& d, const GfxP
     const auto eight = [](VkFormat f) { return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_R8G8B8A8_UNORM; };
     if (stages[1].images.size() != 1 || stages[1].samplers.size() != 1 || !stages[0].images.empty()) return "its images";
     const StageImages::Image& im = stages[1].images[0];
-    const RtImage* const source = im.resolved && im.view ? rt_at_locked(image_base(im)) : nullptr;
+    const RtImage* const source = im.resolved && im.view ? find_render_target(image_base(im)) : nullptr;
     if (!source) return "its image is no target's";
     p.from = source->base;
     p.from_w = source->width;
@@ -27712,7 +27820,7 @@ bool glow_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& p
                    : g.oob.address                          ? kGrDiagnostics  // it reads the draws' word the regions' address goes in
                                                             : -1;
         if (w.unsorted < 0) {
-            RtImage* const source = rt_at_locked(p.from);
+            RtImage* const source = find_render_target(p.from);
             target_direct_locked(*source, false);
             if (!glow_regions_sort_locked(stages[1].images[0].view, p.from_w, p.from_h, a.reach)) w.unsorted = kGrSort;
         }
@@ -27746,7 +27854,7 @@ static void glow_compare(const GpuDraw& d) {
     RtImage *drawn = nullptr, *whole = nullptr;
     {
         std::lock_guard<GpuMutex> lock(g.mu);
-        drawn = rt_at_locked(at);
+        drawn = find_render_target(at);
         if (drawn) whole = post_tiles_whole_locked(2, *drawn);
         if (!whole) ++g_glow.not_compared;
     }
@@ -28224,7 +28332,7 @@ static void merge_compare_first(const GpuDraw& d) {
     if (!t_elide_drawn) return;  // it was not drawn
     {
         std::lock_guard<GpuMutex> lock(g.mu);
-        RtImage* const drawn = rt_at_locked(at);
+        RtImage* const drawn = find_render_target(at);
         RtImage* const whole = drawn ? post_tiles_whole_locked(3, *drawn) : nullptr;
         if (!whole || !record_target_copy_raw_locked(*drawn, *whole, drawn->width, drawn->height)) {
             ++m.not_compared;
@@ -28237,7 +28345,7 @@ static void merge_compare_first(const GpuDraw& d) {
     t_merge_hold = false;
     if (ok) return;
     std::lock_guard<GpuMutex> lock(g.mu);
-    RtImage* const drawn = rt_at_locked(at);
+    RtImage* const drawn = find_render_target(at);
     RtImage* const whole = drawn ? post_tiles_whole_locked(3, *drawn) : nullptr;
     if (whole) record_target_copy_raw_locked(*whole, *drawn, drawn->width, drawn->height);
     ++m.not_compared;
@@ -28251,7 +28359,7 @@ static void merge_compare(const GpuDraw& d) {
     RtImage *drawn = nullptr, *whole = nullptr;
     {
         std::lock_guard<GpuMutex> lock(g.mu);
-        drawn = rt_at_locked(at);
+        drawn = find_render_target(at);
         if (drawn) whole = post_tiles_whole_locked(3, *drawn);
         if (!whole) ++m.not_compared;
     }
@@ -28290,6 +28398,93 @@ std::string host_gpu_merge_draws_report() {
     if (h.released) out += std::string(" (the last ahead of: ") + h.last_before + ")";
     return out;
 }
+
+// ---- what of a world mesh is off the screen, left out of its draw (host/draw_runs.h) ----
+namespace {
+
+// Whether the draw is one to ask for: into the G-buffer, one instance of a list of enough triangles, and its vertex stage the
+// game's own and the last before the rasterizer. (Not with an edited shader: a mod's vertex stage may move a mesh as it likes,
+// and its pixel stage may count triangles. Not with a plugin's look, which moves the vertices after the stage has placed them.)
+bool runs_asked(const DrawState& s, const GpuDraw& d) {
+    return s.color[3] && s.depth && (s.depth_control & 6) == 6 && d.index_va && !d.indirect_va && d.instance_count == 1 &&
+           d.index_count >= 3 * mesh_table::kLeast && s.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && !s.rect && s.vte_cntl == 0x43f && !s.gs &&
+           !s.tess_hw && !t_tess && !hlsl_salted(s) && !look_twin(s.snap_cells);
+}
+
+// At the splice of a draw whose mesh was cut: whether the buffer it rested on still holds the bytes it was cut by.
+bool cut_holds(const draw_runs::Cut::Home& h) { return homes_bytes_hold(h.handle, h.number) || draw_runs::mutant() == 2; }
+
+// The recipes of the vertex stage of `bound`, the variant of `pl` the draw is drawn with. Its constant buffers are numbered
+// as `pl`'s are, each at the binding the variant's layout gives it (as they are pushed, draw_impl).
+recipe_table::Stage* runs_stage_of(GfxPipeline& bound, const GfxPipeline& pl) {
+    std::atomic_ref<recipe_table::Stage*> kept(bound.runs_stage);
+    if (recipe_table::Stage* const there = kept.load(std::memory_order_acquire)) return there;
+    const std::vector<gcn::BufferBinding>& buffers = pl.vs.meta().buffers;
+    std::vector<std::uint32_t> bindings(buffers.size());
+    for (std::size_t k = 0; k < buffers.size(); ++k)
+        bindings[k] = bound.uniform_layout ? gcn::cb_binding_in_layout(buffers, bound.cb_uniform[0], k, gcn::Stage::Vertex) : buffers[k].binding;
+    // (Its words by themselves: what a pipeline's stage names may be another module by the time they are asked for.)
+    const std::shared_ptr<const gcn::TranslateResult> shared = bound.vs.shared;
+    recipe_table::Words words;
+    if (shared) words = [shared] { return hlsl_arithmetic_of(shared->spirv); };
+    else words = [own = bound.vs.own.spirv] { return hlsl_arithmetic_of(own); };
+    recipe_table::Stage* const made = recipe_table::make(std::move(words), std::move(bindings));
+    recipe_table::Stage* there = nullptr;
+    if (kept.compare_exchange_strong(there, made, std::memory_order_acq_rel)) return made;
+    recipe_table::drop(made);
+    return there;
+}
+
+// The call of a draw that asked, cut down to the runs of its mesh that may be on the screen; as it was where that cannot be
+// told. The ranges are this thread's until its next one. `notes`: the pool's draw's, for its splice.
+__attribute__((noinline)) void cut_draw(DrawCall& call, const GpuDraw& d, const GfxPipeline& pl, GfxPipeline& bound, const VertexInputPlan& vi,
+                                        const gcn::StageParams& params, const draw_runs::Source* sources, std::uint32_t index_handle,
+                                        ListNotes* notes, std::uint32_t depth_control) {
+    if (!bound.vs.lifted || bound.vs.reads_no_buffers || bound.tess_hw || bound.tess_native || bound.gs_native || bound.gs_as_vs) return;
+    vertex_affine::Shape shape;
+    static_assert(sizeof(shape.vertex_formats) == sizeof(params.vertex_formats) && sizeof(shape.cb_stride) == sizeof(params.cb_stride) &&
+                  sizeof(shape.cb_w3) == sizeof(params.cb_w3));
+    std::memcpy(shape.vertex_formats, params.vertex_formats, sizeof(shape.vertex_formats));
+    std::memcpy(shape.cb_stride, params.cb_stride, sizeof(shape.cb_stride));
+    std::memcpy(shape.cb_w3, params.cb_w3, sizeof(shape.cb_w3));
+    draw_runs::Element elements[draw_runs::kMostElements];
+    for (std::size_t e = 0; e < vi.elements.size() && e < vi.attributes.size() && e < draw_runs::kMostElements; ++e) {
+        if (vi.served[e] != kServedHandle || vi.elements[e].location != e) continue;
+        const gxvk::BufferEntry* const b = gxvk::entry_at(gxvk::handle_index(vi.handle[e]));
+        if (!b || vi.el_va[e] < b->memory || vi.el_va[e] - b->memory >= b->bytes) continue;
+        elements[e] = {b, static_cast<std::uint32_t>(vi.el_va[e] - b->memory), vi.bindings[vi.attributes[e].binding].stride,
+                       static_cast<std::uint8_t>((vi.elements[e].w3 >> 15) & 0xf), vi.elements[e].packed != 0};
+    }
+    gxvk::BufferEntry* const indices = gxvk::entry_at(gxvk::handle_index(index_handle));
+    if (!indices || d.index_va < indices->memory || d.index_va - indices->memory >= indices->bytes) return;
+    draw_runs::Draw r;
+    r.stage = runs_stage_of(bound, pl);
+    r.shape = &shape;
+    r.constants = sources;
+    r.elements = elements;
+    r.indices = indices;
+    r.at = static_cast<std::uint32_t>(d.index_va - indices->memory);
+    r.count = call.count;
+    r.wide = d.index_type == 1;
+    r.base = call.vertex_offset;
+    static thread_local draw_runs::Cut cut;
+    if (!draw_runs::cut(r, cut)) return;
+    call.cut = true;
+    call.nranges = static_cast<std::uint32_t>(cut.ranges.size());
+    call.ranges = cut.ranges.data();
+    if (g.mesh_runs == 2) {
+        call.who = &bound.name;
+        const std::uint32_t test = depth_control >> 4 & 7;  // DB_DEPTH_CONTROL's ZFUNC: 1 less, 3 or equal, 4 greater, 6 or equal
+        call.nearest = test == 1 || test == 3 ? 0.0f : test == 4 || test == 6 ? 1.0f : -1.0f;
+    }
+    if (notes) {
+        static_assert(sizeof(notes->cut_home) == sizeof(cut.home));
+        notes->ncut_homes = cut.homes;
+        std::memcpy(notes->cut_home, cut.home, sizeof(cut.home));
+    }
+}
+
+}  // namespace
 
 static bool draw_impl(const GpuDraw& d) {
     g_draw_dummies = 0;  // the draw record takes the count of this draw's
@@ -30216,6 +30411,11 @@ static bool draw_impl(const GpuDraw& d) {
 
     int reused_way[2] = {-1, -1};
     std::uint32_t stage_named[2] = {0, 0};  // user-data dwords each stage built from GX
+    // What of a world mesh is off the screen is left out (host/draw_runs.h): asked of the draw below, with what its vertex
+    // stage's constant buffers are bound with; null: the draw does not ask. And the buffer its indices are bound from.
+    static thread_local draw_runs::Source t_run_sources[draw_runs::kMostBuffers];
+    draw_runs::Source* run_sources = g.mesh_runs && use_vertex_input && !(part && !run->list) && runs_asked(s, d) ? t_run_sources : nullptr;
+    std::uint32_t run_indices = 0;
     bool camera_draw = false;  // its vertex stage reads the camera's view block (the upscaler's jitter)
     for (int st = 0; st < 2; ++st) {
         const gcn::TranslateResult& meta = st == 0 ? pl.vs.meta() : pl.ps.meta();
@@ -30546,7 +30746,7 @@ static bool draw_impl(const GpuDraw& d) {
         }
         resolve_stage_buffers(meta, params.user_sgpr, params, buffer_infos, onepass_given ? nullptr : gx_stage[st], cb_exact_bindings(), nullptr,
                               gate || camera || velo || census_cb ? gate_bases : nullptr, cb_uniform_cand[st], cb_uniform_infos[st],
-                              &cb_uniform_ok[st], cb_uniform_bases[st]);
+                              &cb_uniform_ok[st], cb_uniform_bases[st], st == 0 ? run_sources : nullptr);
         cb_census::t_stage = cb_census::kOther;
         if (census_cb) {
             t_census_cbs[st] = static_cast<std::uint32_t>(std::min<std::size_t>(meta.buffers.size(), 8));
@@ -31193,6 +31393,7 @@ static bool draw_impl(const GpuDraw& d) {
         // rewrite the stage's params and storage buffers in place (the draw's
         // sets are not bound yet).
         g_skip_rebuilds.fetch_add(1, std::memory_order_relaxed);
+        run_sources = nullptr;  // (its buffers are resolved again: drawn whole)
         std::vector<VkWriteDescriptorSet> rewrites;
         std::vector<VkDescriptorImageInfo> rewrite_infos;
         rewrite_infos.reserve(2 * image_writes + 4);
@@ -32594,6 +32795,7 @@ static bool draw_impl(const GpuDraw& d) {
                 if (gxvk_buffers_bind_mode()) {
                     loc = hl;
                     by_handle = true;
+                    run_indices = index_handle;
                 }
             }
         }
@@ -32704,7 +32906,6 @@ static bool draw_impl(const GpuDraw& d) {
                              : version == kCopyVersionInside                      ? slow_diag::kIdxVersion
                              : index_why == kLocServed || index_why == kLocTwin ? slow_diag::kIdxMirror
                                                                                   : slow_diag::kIdxHost;
-        note_arena_read(kArenaIndex, d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2));
         if (gxvk::census())
             gxvk::census_binding(gxvk::kUseIndex, d.gx_objects ? d.gx_objects->ib_obj : 0, d.index_va, index_bytes, t_gxvk_call_seq, g.flushes);
         if (glitch_watching_draw()) glitch_watch_read_locked(d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2), 1);
@@ -32810,7 +33011,6 @@ static bool draw_impl(const GpuDraw& d) {
             rs.index_type = VK_INDEX_TYPE_UINT32;
         }
         if (g_import_audit) audit_range(d.indirect_va, 16, kUseIndex);
-        note_arena_read(kArenaIndirect, d.indirect_va, 16);
         note_indirect_locked(d.indirect_va, 1, false);
         DrawCall call;
         const std::uint32_t per = (pl.gs_strip ? 1u : pl.gs_vertices / 4) * particle_unit_indices(key);  // a particle's indices
@@ -32852,7 +33052,6 @@ static bool draw_impl(const GpuDraw& d) {
             draw_failed(kFailIndirectArgs);
             return false;
         }
-        note_arena_read(kArenaIndirect, d.indirect_va, d.index_va ? 20 : 16);
         note_indirect_locked(d.indirect_va, d.index_va ? 2 : 1, false);
         DrawCall call;
         call.kind = d.index_va ? DrawCall::kIndexedIndirect : DrawCall::kIndirect;
@@ -32874,6 +33073,9 @@ static bool draw_impl(const GpuDraw& d) {
         glitch_draw_locked(call);
         occlusion_draw_locked(call, count_vk, bind_vk);
         if (digest) run_digest_call(call);
+        if (run_sources && run_indices && !call.query_pool && !call.query_pipeline && !keep_back && !for_both && !stage_params[0].lds_address)
+            cut_draw(call, d, pl, *bind_pl, vertex_input, stage_params[0], run_sources, run_indices, run && run->list ? run->list : nullptr,
+                     s.depth_control);
         t_elide_drawn = true;
         put_call(call);
         if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);
@@ -34208,8 +34410,8 @@ struct SpliceCensus {
     std::atomic<std::uint64_t> split[list_resolve::kSplits + 1] = {};
 };
 SpliceCensus g_splice_census;
-const char* const kSplitName[list_resolve::kSplits + 1] = {"targets", "wait",  "label",      "copy",     "dispatch",  "query",      "other draw",
-                                                           "cp write", "predication", "constant engine", "call", "packet draw", "submission", "none"};
+const char* const kSplitName[list_resolve::kSplits + 1] = {"targets", "wait", "label", "copy", "dispatch", "query", "other draw", "call",
+                                                           "submission", "none"};
 // A count only the command processor adds to.
 void arr_bump(std::atomic<std::uint64_t>& a) { a.store(a.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
 void commit_times_flush(CommitTimes& t) {
@@ -34929,7 +35131,12 @@ bool host_gpu_splice(std::uint64_t id) {
         alloc_params_slot_locked(n.params.p[k], out);
         offsets[k] = static_cast<std::uint32_t>(out.offset);
     }
-    recorder_splice_list_packet(n.packet_index, id, offsets, n.params.n);
+    // Its mesh was cut by what buffers held as it was committed: whole, where one of them has been written since.
+    bool whole = false;
+    for (std::uint32_t k = 0; k < n.ncut_homes && !whole; ++k) whole = !cut_holds(n.cut_home[k]);
+    if (n.ncut_homes) bump(g_cut_spliced);
+    if (whole) bump(g_cut_whole);
+    recorder_splice_list_packet(n.packet_index, id, offsets, n.params.n, whole);
     if (n.place.any) frame_place_note_locked(n.place);
     call_frame_note(n.call_frame, 1);
     // Staged rings: what of its segments' laps this draw reads and has not gone across goes with this recording.
@@ -35366,6 +35573,11 @@ struct Segment {
     };
     std::vector<Set> sets;
     std::vector<std::uint32_t> homes;
+    struct CutHome {
+        std::uint32_t member;
+        draw_runs::Cut::Home home;
+    };
+    std::vector<CutHome> cut_homes;  // the homes the members whose mesh was cut rest on (ListNotes::cut_home), member by member
     std::vector<std::pair<std::uint32_t, std::uint64_t>> cb_segs, pr_segs;  // the list arena's and the params region's segments, laps
     std::vector<std::uint64_t> cb_ends;  // how far into each of cb_segs the members' copies reach (staged rings)
     std::vector<ListNotes::Fill> fills;  // the members' dynamic buffers' ranges, filled at the splice (vertex data as recorded)
@@ -35673,6 +35885,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     sg.views.clear();
     sg.sets.clear();
     sg.homes.clear();
+    sg.cut_homes.clear();
     sg.cb_segs.clear();
     sg.cb_ends.clear();
     sg.gx_segs.clear();
@@ -35722,6 +35935,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         for (std::uint32_t i = 0; i < ln.nhomes; ++i) {
             if (!seen.find_or_put((4ull << 60) | ln.home[i], v)) sg.homes.push_back(ln.home[i]);
         }
+        for (std::uint32_t i = 0; i < ln.ncut_homes; ++i) sg.cut_homes.push_back({k, ln.cut_home[i]});
         for (std::uint32_t i = 0; i < ln.nsegs; ++i) {
             bool noted = false;
             for (std::size_t j = 0; j < sg.cb_segs.size(); ++j) {
@@ -36024,7 +36238,17 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     // Replayed by the recorder into the command buffer itself, chained.
     static thread_local std::uint64_t index[kSegMost];
     for (std::uint32_t k = 0; k < sg.count; ++k) index[k] = sg.ids[k] & (kListCommits - 1);
-    recorder_splice_list_run(index, sg.ids, sg.dyn, sg.count);
+    // (As host_gpu_splice: a member whose mesh was cut by bytes that are others by now is drawn whole.)
+    static thread_local bool whole[kSegMost];
+    std::fill_n(whole, sg.count, false);
+    for (std::size_t j = 0; j < sg.cut_homes.size(); ++j) {
+        const Segment::CutHome& c = sg.cut_homes[j];
+        if (!j || sg.cut_homes[j - 1].member != c.member) bump(g_cut_spliced);
+        if (whole[c.member] || cut_holds(c.home)) continue;
+        whole[c.member] = true;
+        bump(g_cut_whole);
+    }
+    recorder_splice_list_run(index, sg.ids, sg.dyn, whole, sg.count);
     // Staged rings: what of each segment's lap the members read and has not gone across goes with this recording.
     for (std::size_t j = 0; j < sg.cb_segs.size(); ++j)
         staged_note_arena(g_list_arena.base, ListCbArena::kSegment, sg.cb_segs[j].first, sg.cb_segs[j].second, sg.cb_ends[j]);
@@ -36329,6 +36553,307 @@ const char* host_gpu_capture_ext() {
     return png ? ".png" : ".ppm";
 }
 
+namespace {
+// Clears kept with a resource that has no image yet (host/kept_clears.h), on
+// the real device: random clears of a view nothing has drawn into - whole, of
+// some layers, of one plane, of a rectangle, of the four quarters one after
+// another (one clear of them all: host/clear_parts.h), a few or more than are
+// kept - each painted on a picture here as well; then the first use, by a draw,
+// a texture or a copy. The image it makes must hold the picture wherever a clear
+// reached. And it must differ from the same clears painted wrong (Wrong),
+// which says that the comparison would see such a fault.
+void kept_clears_selftest_locked() {
+    if (!kept_clears_on()) {
+        host_log("kept clears test: off (BBHOST_KEPT_CLEARS=0, or no resource identity): nothing tested");
+        return;
+    }
+    constexpr std::uint64_t kBase = 0x7e10000000ull;  // outside the guest's windows
+    constexpr std::uint32_t kSide = 64, kTexels = kSide * kSide, kMostLayers = 6, kRounds = 240;
+    constexpr std::uint64_t kBytes = kTexels * 4;
+    enum Wrong { kRight, kOtherOrder, kWiderRects, kBothPlanes, kEveryLayer, kWithoutLast, kWrongs };
+    std::uint64_t seed = 20261224;
+    const auto lot = [&](std::uint32_t n) {  // 0 to n - 1
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint32_t>(seed >> 33) % n;
+    };
+    const auto view_token = [&](bool depth, bool stencil, std::uint32_t first, std::uint32_t last, std::uint32_t gen) {
+        GpuClearView c;
+        c.depth = depth;
+        c.extent = (kSide << 16) | kSide;
+        c.gen = gen;
+        if (depth) {
+            c.z_info = 3;
+            c.stencil_info = stencil ? 1 : 0;
+            c.z_read_base = static_cast<std::uint32_t>(kBase >> 8);
+            c.depth_size = (kSide / 8 - 1) | ((kSide / 8 - 1) << 11);
+            c.depth_view = first | (last << 13);
+        } else {
+            c.color[0] = static_cast<std::uint32_t>(kBase >> 8);
+            c.color[1] = kSide / 8 - 1;
+            c.color[2] = kTexels / 64 - 1;
+            c.color[3] = first | (last << 13);
+            c.color[4] = 10u << 2;  // 8_8_8_8 UNORM
+        }
+        return c;
+    };
+    struct Picture {
+        std::vector<std::uint32_t> texel = std::vector<std::uint32_t>(kTexels * kMostLayers);  // RGBA8, or the depth's bits
+        std::vector<std::uint8_t> stencil = std::vector<std::uint8_t>(kTexels * kMostLayers), reached = stencil;  // 1 the texel, 2 its stencil
+    };
+    const auto paint = [&](Picture& p, const std::vector<GpuClearView>& clears, int wrong) {
+        std::fill(p.texel.begin(), p.texel.end(), 0u);
+        std::fill(p.stencil.begin(), p.stencil.end(), std::uint8_t{0});
+        std::fill(p.reached.begin(), p.reached.end(), std::uint8_t{0});
+        const std::size_t n = clears.size() - (wrong == kWithoutLast);
+        for (std::size_t i = 0; i < n; ++i) {
+            const GpuClearView& c = clears[wrong == kOtherOrder ? n - 1 - i : i];
+            const std::uint32_t view = c.depth ? c.depth_view : c.color[3];
+            std::uint32_t first = view & 0x7ff, end = ((view >> 13) & 0x7ff) + 1, x0 = 0, y0 = 0, x1 = kSide, y1 = kSide;
+            if (c.rect[2]) {
+                first = 0, end = 1, x0 = c.rect[0], y0 = c.rect[1], x1 = x0 + c.rect[2], y1 = y0 + c.rect[3];
+                if (wrong == kWiderRects) x1 = std::min(x1 + 1, kSide);
+            }
+            if (wrong == kEveryLayer) first = 0, end = kMostLayers;
+            std::uint32_t texel = 0, stencil = c.htile && !c.tile_stencil_off ? c.om_stencil : c.stencil;
+            bool sets = !c.depth || c.htile || (c.flags & 1), sets_stencil = c.depth && ((c.htile && !c.tile_stencil_off) || (c.flags & 2));
+            if (c.depth) {
+                std::memcpy(&texel, c.htile ? &c.om_depth : &c.depth_value, 4);
+                if (wrong == kBothPlanes) sets = sets_stencil = true;
+            } else {
+                for (int k = 0; k < 4; ++k) texel |= static_cast<std::uint32_t>(std::lround(c.rgba[k] * 255.0f)) << (8 * k);
+            }
+            for (std::uint32_t layer = first; layer < end; ++layer) {
+                for (std::uint32_t y = y0; y < y1; ++y) {
+                    for (std::uint32_t x = x0; x < x1; ++x) {
+                        const std::size_t at = static_cast<std::size_t>(layer) * kTexels + y * kSide + x;
+                        if (sets) p.texel[at] = texel, p.reached[at] |= 1;
+                        if (sets_stencil) p.stencil[at] = static_cast<std::uint8_t>(stencil), p.reached[at] |= 2;
+                    }
+                }
+            }
+        }
+    };
+    // Every layer of an image: its texels, then its stencil's bytes. Clears still owed to it are made first.
+    const auto read_back = [&](RtImage& r, Picture& p) {
+        const std::uint32_t layers = std::min(r.layers, kMostLayers);
+        const bool has_stencil = r.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+        DevBuffer staging;
+        if (!create_dev_buffer(staging, kTexels * 5 * kMostLayers, true)) return false;
+        if (r.view_clear) view_clear_apply_locked(r, kVcwReadback);
+        begin_recording_locked();
+        render_end_pass_locked();
+        rt_set_layout_locked(r, VK_IMAGE_LAYOUT_GENERAL);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {static_cast<VkImageAspectFlags>(r.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 0, layers};
+        region.imageExtent = {kSide, kSide, 1};
+        vkCmdCopyImageToBuffer(g_cmd(), r.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &region);
+        region.bufferOffset = kTexels * 4 * kMostLayers;
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (has_stencil) vkCmdCopyImageToBuffer(g_cmd(), r.image, VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &region);
+        flush_locked();
+        const auto* bytes = static_cast<const std::uint8_t*>(staging.map);
+        std::memcpy(p.texel.data(), bytes, kTexels * 4 * layers);
+        if (has_stencil) std::memcpy(p.stencil.data(), bytes + region.bufferOffset, kTexels * layers);
+        vkDestroyBuffer(g.device, staging.buffer, nullptr);
+        vkFreeMemory(g.device, staging.memory, nullptr);
+        return true;
+    };
+    // The texels and stencil bytes of `image` that are not `want`'s, of those `reached`; `held` those that are.
+    const auto differing = [&](const Picture& image, const Picture& want, const std::vector<std::uint8_t>& reached, bool depth, bool stencil,
+                               std::uint32_t layers, std::uint64_t* held) {
+        std::uint64_t n = 0;
+        for (std::size_t at = 0; at < static_cast<std::size_t>(layers) * kTexels; ++at) {
+            if (reached[at] & 1) {
+                bool same = image.texel[at] == want.texel[at];
+                for (int k = 0; !depth && !same && k < 4; ++k) {  // (a clear's rounding may differ by one)
+                    if (std::abs(static_cast<int>((image.texel[at] >> (8 * k)) & 0xff) - static_cast<int>((want.texel[at] >> (8 * k)) & 0xff)) > 1) break;
+                    same = k == 3;
+                }
+                ++(same ? *held : n);
+            }
+            if (stencil && (reached[at] & 2)) ++(image.stencil[at] == want.stencil[at] ? *held : n);
+        }
+        return n;
+    };
+    const auto drop = [&] {
+        if (auto it = g_rts.find(kBase); it != g_rts.end()) {
+            cache_rw::Write rts_cw(cache_rw::kTargets);
+            destroy_rt_image(it->second);
+            rt_unlink_locked(it);
+        }
+        if (g_pending_clears.erase(kBase)) ++g_pending_gen;
+        ++g_rt_gen;
+        bump_view_epoch();
+    };
+    const auto as_a_draw = [&](bool depth, bool stencil, std::uint32_t layers, std::uint32_t gen) {
+        const VkFormat f = depth ? db_format(3, stencil ? 1 : 0) : VK_FORMAT_R8G8B8A8_UNORM;
+        return target_image(depth ? 8 : 0, kBase, f, kSide, kSide, 0, 0, depth, layers, kBytes, (kSide << 16) | kSide, gen);
+    };
+    Picture want, wrong, image;
+    std::uint64_t held = 0, bad = 0, clears_run = 0, lost = 0, told[kWrongs] = {}, uses[3] = {}, at_once = 0, owed = 0, unused = 0;
+    const std::uint64_t joined_before = g_vc_parts_joined;
+    int logs = 0;
+    drop();
+    for (std::uint32_t round = 0; round < kRounds; ++round) {
+        const bool depth = lot(3) != 0, stencil = depth && lot(4) != 0, many = depth && lot(10) == 0;
+        const std::uint32_t layers = lot(2) ? 1 : 1 + lot(kMostLayers);
+        const int use = static_cast<int>(lot(3));                         // a draw, a texture, a copy
+        const std::uint32_t gen = use == 1 ? 0 : 0x7fff0000u + round;     // (the T# below names no resource)
+        std::vector<GpuClearView> clears(many ? 70 + lot(40) : 1 + lot(10));
+        for (GpuClearView& c : clears) {
+            const std::uint32_t last = lot(layers), first = lot(last + 1);
+            c = view_token(depth, stencil, first, last, gen);
+            for (float& v : c.rgba) v = static_cast<float>(lot(256)) / 255.0f;
+            c.flags = 1 + lot(3);
+            c.depth_value = static_cast<float>(lot(1025)) / 1024.0f;
+            c.om_depth = static_cast<float>(lot(1025)) / 1024.0f;
+            c.stencil = lot(256);
+            c.om_stencil = lot(256);
+            if (depth && (many || lot(3) == 0)) {
+                for (int k = 0; k < 2; ++k) c.rect[k] = static_cast<std::uint16_t>(lot(kSide));
+                for (int k = 2; k < 4; ++k) c.rect[k] = static_cast<std::uint16_t>(1 + lot(many ? std::min(4u, kSide - c.rect[k - 2]) : kSide - c.rect[k - 2]));
+            } else if (depth && lot(4) == 0) {
+                c.htile = true;
+                c.tile_stencil_off = lot(2) != 0;
+            }
+            clear_view_locked(c, true, nullptr);
+        }
+        if (depth && !many && lot(4) == 0) {
+            GpuClearView c = view_token(depth, stencil, 0, 0, gen);
+            c.flags = 1 + 2 * lot(2);
+            c.depth_value = static_cast<float>(lot(1025)) / 1024.0f;
+            c.stencil = lot(256);
+            const std::uint32_t from = lot(4), step = 1 + 2 * lot(2);  // (any of them first, either way round)
+            for (std::uint32_t k = 0; k < 4; ++k) {
+                const std::uint32_t q = (from + k * step) & 3;
+                c.rect[0] = static_cast<std::uint16_t>((q & 1) * kSide / 2);
+                c.rect[1] = static_cast<std::uint16_t>((q >> 1) * kSide / 2);
+                c.rect[2] = c.rect[3] = kSide / 2;
+                clears.push_back(c);
+                clear_view_locked(c, true, nullptr);
+            }
+        }
+        clears_run += clears.size();
+        at_once += find_render_target(kBase) != nullptr;
+        const bool kept = g_kept.any(kBase) || find_render_target(kBase);
+        if (use == 0) {
+            const RtImage* r = as_a_draw(depth, stencil, layers, gen);
+            owed += r && r->view_clear;
+        } else if (use == 1) {
+            const std::uint32_t t[8] = {static_cast<std::uint32_t>(kBase >> 8), static_cast<std::uint32_t>(kBase >> 40) | (depth ? 4u << 20 | 7u << 26 : 10u << 20),
+                                        (kSide - 1) | ((kSide - 1) << 14), 0xfacu | (9u << 28), (kSide - 1) << 13, 0, 0, 0};
+            bool dims_ok = false, arrayed = false;
+            std::uint32_t dim = 0;
+            // (only where there is an image to be had: what is no target is read from memory, and there is none here)
+            if (kept) lost += texture_view(t, false, dims_ok, dim, arrayed) == VK_NULL_HANDLE;
+        } else {
+            kept_clears_before_copy_locked(kBase + (1u << 24), kBase, kBytes, 0, gen);
+        }
+        ++uses[use];
+        RtImage* r = find_render_target(kBase);
+        paint(want, clears, kRight);
+        // The layers any of them reaches: what the image has to hold. (Their views may name more: a clear by rectangle is of layer
+        // 0 alone, one of a plane the format does not have of nothing, and one a later clear covers is not kept.)
+        std::uint32_t reached = 0;
+        for (std::size_t at = 0; at < want.reached.size(); ++at)
+            if (want.reached[at] & (stencil || !depth ? 3 : 1)) reached = static_cast<std::uint32_t>(at / kTexels) + 1;
+        if (!r && !reached) {
+            ++unused;  // of a plane the format does not have, all of them
+            continue;
+        }
+        if (!r || g_kept.count(kBase, gen) || r->layers < reached || (use && (!r->initialised || r->view_clear)) || !read_back(*r, image)) {
+            ++lost;
+            if (logs++ < 6) {
+                host_log("kept clears test: round %u: %zu clears of a %s view (%u layers), then use %d: %s", round, clears.size(),
+                         depth ? "depth" : "colour", layers, use, !r ? "no image" : "an image with clears left or layers short");
+            }
+            drop();
+            g_kept.drop(kBase, 1, gen);
+            continue;
+        }
+        const std::uint64_t n = differing(image, want, want.reached, depth, stencil, r->layers, &held);
+        bad += n;
+        if (n && logs++ < 6) {
+            host_log("kept clears test: round %u: %zu clears of a %s view (%u layers), then use %d: %llu texels wrong", round, clears.size(),
+                     depth ? "depth" : "colour", layers, use, static_cast<unsigned long long>(n));
+        }
+        std::uint64_t other = 0;
+        for (int w = kRight + 1; w < kWrongs; ++w) {
+            paint(wrong, clears, w);
+            told[w] += differing(image, wrong, want.reached, depth, stencil, r->layers, &other) != 0;
+        }
+        drop();
+    }
+    const bool sees = std::all_of(told + 1, told + kWrongs, [](std::uint64_t n) { return n >= 10; });
+    const std::uint64_t joined = g_vc_parts_joined - joined_before;
+    host_log("kept clears test: four quarters of a depth target %llu times one clear of it%s", static_cast<unsigned long long>(joined),
+             joined >= 10 || !clear_parts_on() ? "" : " - FAIL");
+    host_log("kept clears test: %u rounds, %llu clears, first used by a draw %llu times (the clear still owed at %llu), a texture %llu, a copy %llu, "
+             "%llu with an image before (more clears than are kept), %llu with nothing to clear: %llu texels as painted, %llu not, %llu images "
+             "missing; painted wrong it is told apart in %llu rounds (the other order), %llu (wider rectangles), %llu (both planes), %llu (every "
+             "layer), %llu (without the last) - %s",
+             kRounds, static_cast<unsigned long long>(clears_run), static_cast<unsigned long long>(uses[0]), static_cast<unsigned long long>(owed),
+             static_cast<unsigned long long>(uses[1]), static_cast<unsigned long long>(uses[2]), static_cast<unsigned long long>(at_once),
+             static_cast<unsigned long long>(unused), static_cast<unsigned long long>(held), static_cast<unsigned long long>(bad),
+             static_cast<unsigned long long>(lost), static_cast<unsigned long long>(told[kOtherOrder]), static_cast<unsigned long long>(told[kWiderRects]),
+             static_cast<unsigned long long>(told[kBothPlanes]), static_cast<unsigned long long>(told[kEveryLayer]),
+             static_cast<unsigned long long>(told[kWithoutLast]), !bad && !lost && sees && at_once && owed && held > 1000000 ? "PASS" : "FAIL");
+
+    // One clear to red, then what is not a first use of its resource. `red`, `blue`: the texels of the image a draw then finds.
+    constexpr std::uint32_t kGen = 0x7ffe0001u, kOther = 0x7ffe0002u;
+    std::uint64_t red = 0, blue = 0;
+    const auto red_kept = [&](std::uint32_t gen) {
+        red = blue = 0;
+        GpuClearView c = view_token(false, false, 0, 0, gen);
+        c.rgba[0] = c.rgba[3] = 1.0f;
+        clear_view_locked(c, true, nullptr);
+        return g_kept.count(kBase, gen) == 1 && !find_render_target(kBase);
+    };
+    const auto drawn = [&](std::uint32_t gen) {
+        red = blue = 0;
+        RtImage* r = as_a_draw(false, false, 1, gen);
+        if (!r || !read_back(*r, image)) return false;
+        for (std::size_t at = 0; at < kTexels; ++at) {
+            red += image.texel[at] == 0xff0000ffu;
+            blue += image.texel[at] == 0xffff0000u;
+        }
+        return true;
+    };
+    const auto told_as = [&](const char* what, bool pass) {
+        host_log("kept clears test: %s: %llu of %u texels red, %llu blue - %s", what, static_cast<unsigned long long>(red), kTexels,
+                 static_cast<unsigned long long>(blue), pass ? "PASS" : "FAIL");
+        for (const std::uint32_t gen : {0u, kGen, kOther}) g_kept.drop(kBase, 1, gen);  // (none left where it passed)
+        drop();
+    };
+    GpuClearView none = view_token(true, false, 0, 0, kGen);
+    none.flags = 2;
+    clear_view_locked(none, true, nullptr);
+    bool ok = !g_kept.any(kBase) && !find_render_target(kBase);
+    told_as("the stencil of a view without one: nothing to keep", ok);
+    ok = red_kept(kGen) && drawn(kOther) && !red && g_kept.count(kBase, kGen) == 1;
+    render_retire_generation_locked(kBase, kBytes, kGen, 0, false);
+    told_as("another resource's first draw does not take it, and it goes with its own", ok && !g_kept.any(kBase) && find_render_target(kBase));
+    ok = red_kept(kGen);
+    kept_clears_before_copy_locked(kBase, kBase + (1u << 24), kBytes, kGen, 0);
+    ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && drawn(kGen);
+    told_as("a copy over the whole of it leaves none", ok && !red);
+    ok = red_kept(kGen);
+    kept_clears_before_copy_locked(kBase, kBase + (1u << 24), kBytes / 2, kGen, 0);
+    ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && drawn(kGen);
+    told_as("a copy over half of it: by address, for the next target", ok && red == kTexels);
+    // (What goes by address asks the registry whose the memory is: it knows no resource here, so these two clears are none's.)
+    ok = red_kept(0);
+    const float to_blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    render_handle_fill_locked(kBase, kBytes, to_blue, 0, 0);
+    ok = ok && !g_kept.any(kBase) && drawn(0);
+    told_as("a fill by address after it covers it", ok && blue == kTexels);
+    ok = red_kept(0);
+    kept_clears_written_locked(kBase, kKeptStore);
+    ok = ok && !g_kept.any(kBase) && !find_render_target(kBase) && drawn(0);
+    told_as("a shader's store: by address, for the next target", ok && red == kTexels);
+}
+}  // namespace
+
 // BBHOST_RT_REFILL_TEST=1 (video.cpp, once): the blood layers' lost clear on
 // the real device, at an address no guest resource uses. A 128x128 sRGB
 // target takes a fill of a 256x256 RGBA8 target's bytes, then a 256x256 UNORM
@@ -36367,7 +36892,7 @@ void host_gpu_refill_selftest() {
         if (auto it = g_rts.find(kBase); it != g_rts.end()) {
             cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
             destroy_rt_image(it->second);
-            rt_unlink_locked(g_rts, it);
+            rt_unlink_locked(it);
             ++g_rt_gen;
             bump_view_epoch();
         }
@@ -36424,7 +36949,7 @@ void host_gpu_refill_selftest() {
         old->fill_last = false;
         render_handle_fill_locked(kInside, 256 * 256 * 4, magenta, 0, 0);
         RtImage* fresh = rt_image(kInside, VK_FORMAT_R8G8B8A8_SRGB, 256, 256, false);
-        old = pick_rt(kBase);
+        old = find_render_target(kBase);
         if (!fresh || !old) {
             host_log("refill test: lost a target");
         } else {
@@ -36438,13 +36963,14 @@ void host_gpu_refill_selftest() {
             if (auto it = g_rts.find(b); it != g_rts.end()) {
                 cache_rw::Write rts_cw(cache_rw::kTargets);  // stage 4b.1b's readers never meet a target let go or overwritten
                 destroy_rt_image(it->second);
-                rt_unlink_locked(g_rts, it);
+                rt_unlink_locked(it);
             }
             if (g_pending_clears.erase(b)) ++g_pending_gen;
         }
         ++g_rt_gen;
         bump_view_epoch();
     }
+    kept_clears_selftest_locked();
 }
 
 // BBHOST_DUMP_ALL=1 also writes every colour target as build/rt-<base>.ppm.
@@ -36585,7 +37111,7 @@ void host_gpu_watch_display(std::uint64_t display_va) {
         f.format = rt->format;
         f.width = rt->width;
         f.height = rt->height;
-        f.snapshot = g_rts.find(display_va) == g_rts.end();
+        f.snapshot = rt->snapshot;
         f.depth = rt->depth;
         f.mutable_format = rt->mutable_format;
         f.layers = rt->layers;

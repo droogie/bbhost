@@ -454,7 +454,7 @@ bool native_stage_json(CaptureSession& s, const char* tag, const gcn::TranslateR
         }
         const VkDeviceSize bytes = std::min<VkDeviceSize>({nb.bytes, want, VkDeviceSize{16} << 20});
         std::uint64_t va = 0;
-        if (nb.buffer == g.sink.buffer) {
+        if (null_buffer(nb.buffer)) {
             const std::vector<std::uint8_t> zeros(bytes, 0);
             s.blob(name, zeros.data(), zeros.size());
             j.set("kind", "sink");
@@ -721,7 +721,7 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
         ReadBack read_back[gcn::kMaxBuffers];
         for (std::size_t i = 0; i < meta.buffers.size() && i < gcn::kMaxBuffers && i < cs.buffers.size(); ++i) {
             const VkDescriptorBufferInfo& info = cs.buffers[i];
-            if (!((cs.params.cb_valid >> i) & 1u) || !info.buffer || info.buffer == g.dummy_ssbo || info.buffer == g.sink.buffer ||
+            if (!((cs.params.cb_valid >> i) & 1u) || !info.buffer || info.buffer == g.dummy_ssbo || null_buffer(info.buffer) ||
                 info.range == VK_WHOLE_SIZE) {
                 continue;
             }
@@ -874,8 +874,8 @@ CapturePtr capture_begin_locked(CaptureDraw&& in) {
                 bj.set("layout_binding", gcn::cb_binding_in_layout(meta.buffers, cs.cb_uniform, i, stage));
                 if ((cs.cb_uniform >> i) & 1) bj.set("uniform", true);
             }
-            if (info.buffer == g.sink.buffer) {
-                // A null table: the page table's sink page, never written.
+            if (null_buffer(info.buffer)) {
+                // A null table or V#: zeros.
                 bj.set("kind", "sink");
                 const std::vector<std::uint8_t> zeros(info.range, 0);
                 s.blob(name, zeros.data(), zeros.size());

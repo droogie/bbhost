@@ -117,21 +117,10 @@ std::uint64_t hle_gnm_walked_floor();
 // hle_gnm_submitted_total counts them (1 the first); 0 on any other thread.
 std::uint64_t hle_gnm_cp_job_seq();
 std::string hle_gnm_flush_reasons();
-// BBHOST_ARENA_MONITOR=1: per-flip scan of the game's command-arena markers
-// (logs `arena: LOW`). The report carries the arena-wait counts whenever the
-// wait has run, and the per-arena states under the monitor ("" otherwise).
-void hle_gnm_arena_flip();
-std::string hle_gnm_arena_report();
+std::string hle_gnm_arena_report();  // the command arena's acquires that waited; empty when none did
 // Replaces the game's command-arena acquire (guest 0x2ad3b80, runtime.cpp):
 // the same scan, but a failed one waits for the GPU to free a chunk.
 GUEST_ABI int hle_gx_arena_acquire(std::uint64_t* allocator, std::uint64_t* out);
-// Whether [va, va + bytes) lies in a command arena the host acquire has seen;
-// `chunk_base` (optional) gets the chunk holding va.
-bool hle_gx_arena_overlap(std::uint64_t va, std::uint64_t bytes, std::uint64_t* chunk_base);
-bool hle_gx_arena_marker(std::uint64_t va);  // the last word of a chunk in a known arena
-bool hle_gx_arena_covers_marker(std::uint64_t va, std::uint64_t bytes);  // a range covering any chunk's marker
-bool hle_gnm_arena_monitor();  // BBHOST_ARENA_MONITOR=1
-bool hle_gnm_arena_early_free();  // BBHOST_ARENA_EARLY_FREE=1
 // The buttons the last scePadRead handed the game (system.cpp).
 std::uint32_t hle_pad_delivered_buttons();
 // How long ago (seconds) Cross or Circle last went down in what the game was
@@ -358,9 +347,8 @@ void hle_gx_copy_token(std::uint64_t id);
 constexpr std::uint32_t kGxYebisMagic = 0x42595242u;  // "BRYB"
 // GX's pipeline drain as a barrier token (decomp/gx/drain_token.cpp): a
 // two-dword NOP {kGxBarrierMagic} where gx_command_buffer_wait_for_eop wrote
-// its label, end-of-pipe event and wait. The command processor takes it as
-// that wait: what it writes to memory itself after it goes behind the work
-// before it, on the GPU's timeline.
+// its label, end-of-pipe event and wait. Nothing has to wait there: the
+// renderer orders its own work. The command processor counts it.
 constexpr std::uint32_t kGxBarrierMagic = 0x52424242u;  // "BBBR"
 // An occlusion query's begin or end as one token (decomp/gx/query_token.cpp):
 // {kGxQueryMagic, block | kind, block >> 32}, kind 0 a begin (the block reset,

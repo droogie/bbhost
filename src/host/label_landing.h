@@ -1,26 +1,23 @@
-// The command processor's labels written by the host once their submission
-// has run (BBHOST_LABEL_LANDING=1, the default), instead of as
-// GPU fills into imported guest memory at the end of the submission's command
-// buffer (BBHOST_LABEL_LANDING=0).
+// The command processor's labels, written by the host once their submission
+// has run.
 //
 // A label - EVENT_WRITE_EOP, EVENT_WRITE_EOS, RELEASE_MEM: four or eight
 // bytes that say "the work before this is done" - is read by the CPU (the
 // game's waits, the command-arena acquire, GX's Map and its heap's release)
 // and by the command processor's own WAIT_REG_MEM, which passes on the value
 // recorded for it (gnm_exec.cpp's PendingLabels) without reading memory. No
-// GPU work reads one. Written on the GPU, a label needed its guest memory
-// imported and its fills ordered by hand (flush_deferred_writes_locked: a
-// barrier between fills that overlap, the command-arena chunk's retirement
-// after the labels written into the chunk before it). Written here, each
-// submission's labels go into guest memory in the order the command processor
-// made them, after the submission's work and before any later submission's
-// labels: the order is the queue's, and no import is needed.
+// GPU work reads one. Each submission's labels go into guest memory in the
+// order the command processor made them, after the submission's work and
+// before any later submission's labels: the order is the queue's, and no
+// import is needed. (Written by the GPU, as fills at the end of the command
+// buffer until v0.3.0, a label needed its memory imported and its fills
+// ordered by hand, and one the GPU came to late went into a command buffer
+// the game had begun again.)
 //
-// What counts as done changes with it: a submission is "completed" for the
-// rest of bbhost (host_gpu_submissions_completed, a slot's retirement, a wait
-// for the GPU) once its labels are in memory, so whoever reads memory or
-// writes it on the CPU after such a wait finds the labels there first, as
-// after a GPU fill.
+// A submission is "completed" for the rest of bbhost
+// (host_gpu_submissions_completed, a slot's retirement, a wait for the GPU)
+// once its labels are in memory, so whoever reads memory or writes it on the
+// CPU after such a wait finds the labels there first.
 #pragma once
 
 #include <chrono>
@@ -68,7 +65,6 @@ struct Hooks {
     bool (*reused)(std::uint64_t va, std::uint32_t bytes, std::uint64_t epoch, Reused* out) = nullptr;
 };
 
-bool on();                       // BBHOST_LABEL_LANDING (default 1)
 // BBHOST_LABEL_WAIT: a wait for the GPU's timeline made inside the driver
 // (block, the default but on Windows) or by reading the value and sleeping
 // between reads (poll) - the landing thread's, and a GX catch-up's
@@ -121,11 +117,9 @@ void set_before_land(void (*f)(std::uint64_t completed));
 // Until landed() > seen or the timeout; true when it is.
 bool wait_landed_past(std::uint64_t seen, std::chrono::microseconds timeout);
 std::string report();
-// The writes Hooks::reused found, counted (BBHOST_LABEL_REUSED_DROP).
+// The writes Hooks::reused found, counted: not stored, unless
+// BBHOST_LABEL_REUSED_DROP=0.
 std::string reuse_report();
-// BBHOST_LABEL_REUSED_DROP: such a write is not stored - here, nor as a fill
-// (gpu.cpp, with BBHOST_LABEL_LANDING=0).
-bool drop_reused();
 
 // The last kRecent landings, kept for a diagnostic that finds memory a
 // packet was read from written over (hle/gnm_exec.cpp: a WAIT_REG_MEM no

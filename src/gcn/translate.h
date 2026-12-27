@@ -420,8 +420,8 @@ struct TranslateOptions {
     // hull draws). With this every access is checked against its window
     // (tess_window), or against StageParams::lds_bytes without one, and the
     // window's patch is held inside lds_bytes: past the end a read is 0 and
-    // a write is dropped, as on the hardware. The host turns it off with
-    // BBHOST_TESS_LDS_BOUND=0.
+    // a write is dropped, as on the hardware. The host leaves it on for every
+    // tessellation stage (render.cpp kTessLdsBound).
     bool tess_lds_bound = true;
     bool tess_quads = true;            // VGT_TF_PARAM type 2; triangles otherwise
     int tess_spacing = 0;              // 0 integer, 1 fractional-odd, 2 fractional-even

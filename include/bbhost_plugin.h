@@ -1,4 +1,4 @@
-/* bbhost plugin API, version 31.
+/* bbhost plugin API, version 32.
  *
  * A plugin is a shared library (.so on Linux, .dll on Windows) in
  * <exe dir>/plugins or <data>/plugins. The host loads every one at start and
@@ -14,8 +14,12 @@
  * plugins get the engine's layouts, symbols and typed params from
  * include/bbhost/ (bbhost/sdk.hpp is the entry point).
  *
- * Both return 0 to stay loaded; anything else unloads the plugin with a log
- * line. Everything is plain C with the platform's default calling
+ * Both return 0 to stay loaded. With anything else the plugin is out, with a
+ * log line, and the game goes on as without it: what it has registered,
+ * replaced or changed in the image until then goes with it. Only what a call
+ * sets without the plugin's name stays (draw_style, scene_filter,
+ * set_time_scale and their like): make those calls when the start can no
+ * longer fail. Everything is plain C with the platform's default calling
  * convention, except a function handed to register_hle: the game calls it
  * with the PS4's SysV ABI, so it must carry BB_GUEST_ABI (Clang and GCC on
  * Windows; MSVC cannot express it, so register_hle is not for MSVC-built
@@ -38,7 +42,7 @@
 extern "C" {
 #endif
 
-#define BB_PLUGIN_API_VERSION 31
+#define BB_PLUGIN_API_VERSION 32
 
 #if defined(_WIN32)
 #define BB_PLUGIN_EXPORT __declspec(dllexport)
@@ -593,6 +597,86 @@ typedef struct BbDrawEdit {
     BbDrawSwap swap[BB_DRAW_SWAPS];
 } BbDrawEdit;
 typedef void (*BbDrawFn)(const BbDraw* draw, BbDrawEdit* edit, void* user);
+/* Version 32: a point of the game's frame, as an on_task callback sees it.
+ * The host appends fields: check `size` for one newer than your build. */
+#define BB_TASK_BEFORE 0u /* before the group's first task */
+#define BB_TASK_AFTER 1u  /* after its last one */
+typedef struct BbTask {
+    uint32_t size;     /* the bytes filled */
+    uint32_t when;     /* BB_TASK_* */
+    const char* group; /* the group, by the game's name for it */
+    float step;        /* the seconds this frame moves the game by: what the game hands each of its tasks */
+    uint32_t reserved;
+} BbTask;
+typedef void (*BbTaskFn)(const BbTask* task, void* user);
+/* Version 32: a line of an event script (EMEVD) that a plugin carries out or
+ * answers: event_instruction, event_condition. The host appends fields: check
+ * `size` for one newer than your build. */
+#define BB_EVENT_NEXT 0u    /* on to the event's next line */
+#define BB_EVENT_AGAIN 1u   /* the event waits here: this line again in the next frame */
+#define BB_EVENT_END 2u     /* the event ends */
+#define BB_EVENT_RESTART 3u /* the event starts over from its first line, in the next frame */
+typedef struct BbEventCall {
+    uint32_t size;      /* the bytes filled */
+    int32_t bank, id;   /* the instruction, bank[id] as the script writes it */
+    uint32_t map;       /* the script's: a byte each for the four numbers of a map's name, m24_01_00_00 being
+                           0x18010000. A byte of 0xff stands for them all: 0x18ffffff is an area's script
+                           (m24.emevd), 0xffffffff common.emevd */
+    int32_t event;      /* the event the line is in, */
+    int32_t slot;       /* which of its copies this is (-1 in events 0 and 50, which the game starts itself), */
+    int32_t line;       /* and the line's place in it, from 0 */
+    uint32_t args_size;
+    const void* args;   /* the line's arguments, args_size bytes, as the script lays them out: bb_event_i32() and
+                           its like read them. NULL without any. Gone after the call */
+    uint32_t calls;     /* how often it was called before while the event waited at it: 0 the first time */
+    float waited;       /* the game's seconds since that first time */
+    float step;         /* the seconds this frame moves the game by (0 as a condition is made) */
+    uint32_t then;      /* an instruction's answer, BB_EVENT_*: NEXT unless it says otherwise */
+    uint32_t skip;      /* with BB_EVENT_NEXT: how many lines to leave out */
+    uint32_t reserved;
+} BbEventCall;
+typedef void (*BbEventInstructionFn)(BbEventCall* call, void* user);
+typedef int (*BbEventConditionFn)(const BbEventCall* call, void* user); /* non-zero: it holds */
+
+/* An argument of a script's line, `at` bytes in; 0 where the line has none. */
+static inline uint32_t bb_event_bits(const BbEventCall* call, uint32_t at, uint32_t bytes) {
+    uint32_t v = 0, i;
+    if (at > call->args_size || bytes > call->args_size - at) return 0;
+    for (i = 0; i < bytes; ++i) v |= (uint32_t)((const uint8_t*)call->args)[at + i] << (8 * i);
+    return v;
+}
+static inline uint8_t bb_event_u8(const BbEventCall* call, uint32_t at) { return (uint8_t)bb_event_bits(call, at, 1); }
+static inline int8_t bb_event_i8(const BbEventCall* call, uint32_t at) { return (int8_t)bb_event_bits(call, at, 1); }
+static inline int16_t bb_event_i16(const BbEventCall* call, uint32_t at) { return (int16_t)bb_event_bits(call, at, 2); }
+static inline int32_t bb_event_i32(const BbEventCall* call, uint32_t at) { return (int32_t)bb_event_bits(call, at, 4); }
+static inline float bb_event_f32(const BbEventCall* call, uint32_t at) {
+    union { uint32_t u; float f; } v;
+    v.u = bb_event_bits(call, at, 4);
+    return v.f;
+}
+
+/* Version 32: a function or a command of a talk script (ESD) that a plugin
+ * answers: talk_function, talk_command. */
+#define BB_TALK_FLOAT 1u
+#define BB_TALK_INT 2u
+#define BB_TALK_TEXT 3u
+typedef struct BbTalkValue {
+    uint32_t type;        /* BB_TALK_* */
+    int32_t i;            /* a number as a whole one, */
+    float f;              /* and with its fraction: both are filled for either type */
+    uint32_t reserved;
+    const uint16_t* text; /* BB_TALK_TEXT: UTF-16, ended by 0; NULL for a number */
+} BbTalkValue;
+typedef struct BbTalkCall {
+    uint32_t size;
+    int32_t id;          /* the function or the command, as the script writes it */
+    int32_t entity;      /* the entity id of the character who talks */
+    uint32_t count;      /* the arguments */
+    const BbTalkValue* args; /* gone after the call */
+    BbTalkValue result;  /* a function's answer, a number: BB_TALK_INT 0 unless it says otherwise. Not looked at
+                            after a command */
+} BbTalkCall;
+typedef void (*BbTalkFn)(BbTalkCall* call, void* user);
 /* Version 31: the state descriptions draw_state reads and draw_state_make
  * takes - the engine's own, in Direct3D 11's terms, 0-based. Blend factors:
  * ZERO 0, ONE 1, SRC_COLOR 2, INV_SRC_COLOR 3, SRC_ALPHA 4, INV_SRC_ALPHA 5,
@@ -1410,6 +1494,75 @@ typedef struct BbHostApi {
      * time one is wanted), never per draw. 0 for a bad kind or size, or a full
      * table. Any thread. */
     uint32_t (*draw_state_make)(uint32_t kind, const void* desc, size_t size);
+    /* Version 32: the main loop's points. A frame of the game is one list of
+     * 76 task groups, run in the same order every frame on the game's main
+     * thread: the files, the pad, the menus, the map with its characters and
+     * event scripts, damage, physics, the camera, sound, cloth, the drawing
+     * (docs/plugins.md has the list, bbhost/engine/sprj/task.hpp the names).
+     * fn(task, user) is called before the tasks of `group` or after them
+     * (`when`, BB_TASK_*), once a frame, whether or not the group has any task
+     * in it. `group` is the game's name ("TaskLineIdx_InGame_MoveMapStep") or
+     * its last part ("MoveMapStep"); `name` the plugin's BbPluginInfo name.
+     *
+     * From bb_plugin_image on, any thread. Everything on_frame may do, fn may
+     * do. The same fn and user again for a point change nothing; fn NULL takes
+     * the one with that user away from it, and once that returns it is not
+     * running and is not called again (from inside a callback: not called
+     * again). Not called while the plugin is off. One that throws is caught
+     * where the host can and not called until it is registered again. What
+     * the callbacks take stands in the log's performance lines as "plugins'
+     * callbacks". 0 on success; 1 for a group there is not, or another bad
+     * argument; 2 when this run has the game's own version of the list
+     * (another eboot than 1.09's, BBHOST_DECOMP=0). */
+    int (*on_task)(const char* name, const char* group, uint32_t when, BbTaskFn fn, void* user);
+    /* Version 32: lines of the scripts that are the plugin's. A modder's event
+     * script (event/<map>.emevd) can hold instructions the game does not have,
+     * and a talk script (script/talk/<map>.talkesdbnd) such functions and
+     * commands: the game skips the first and the last and gets 0 from the
+     * second. These four give one a meaning: fn is called on the game's main
+     * thread where the script has it, and everything on_frame may do, fn may
+     * do.
+     *
+     *   event_instruction  fn does the line's work, and says in call->then how
+     *                      the event goes on: to the next line, to one further
+     *                      down (call->skip), here again in the next frame
+     *                      (call->calls and call->waited count that), over, or
+     *                      from its start.
+     *   event_condition    fn answers whether it holds, once as the event comes
+     *                      to it and then every frame while it is waited for.
+     *                      The line's first argument is a byte: the condition's
+     *                      group, as with the game's own (0 waits here; 1 to 15
+     *                      all must hold; -1 to -15 one of them).
+     *   talk_function      fn gives a number for the expression it stands in.
+     *   talk_command       fn does what the script asks as a state begins, goes
+     *                      on or ends.
+     *
+     * What a callback has the game's own functions do to the event it is asked
+     * for - end it, start it over - happens once it has returned, as if it had
+     * answered BB_EVENT_END or BB_EVENT_RESTART.
+     *
+     * `name` is the plugin's BbPluginInfo name, and the plugin must say that
+     * it changes the game (BB_PLUGIN_GAMEPLAY): its worlds are then its own
+     * online. Banks from 3000 on are free for instructions and conditions,
+     * which share their numbers; talk functions from 63 and commands from 88.
+     * A number belongs to one plugin. A line nobody has claimed, or whose
+     * plugin is off, does what it does in the game: nothing, once in the log.
+     * An event that already waits for a condition nobody answers any more
+     * waits on, until the number is claimed again or the plugin is back on.
+     *
+     * From bb_plugin_image on, any thread. The same number again replaces the
+     * plugin's fn; fn NULL gives it back, and once that returns it is not
+     * running and is not called again (from inside a callback: not called
+     * again). One that throws is caught where the host can and not called
+     * until it is claimed again. 0 on success; 1 for a number that is the
+     * game's, a plugin without the flag, or another bad argument; 2 when this
+     * run has the game's own interpreter (another eboot than 1.09's,
+     * BBHOST_DECOMP=0); 3 when another plugin has the number (the log says
+     * which). */
+    int (*event_instruction)(const char* name, int32_t bank, int32_t id, BbEventInstructionFn fn, void* user);
+    int (*event_condition)(const char* name, int32_t bank, int32_t id, BbEventConditionFn fn, void* user);
+    int (*talk_function)(const char* name, int32_t id, BbTalkFn fn, void* user);
+    int (*talk_command)(const char* name, int32_t id, BbTalkFn fn, void* user);
 } BbHostApi;
 
 #define BB_SNAP_PIXELS 0xffffffffu /* version 18: scene_snap's grid the 3D's own pixels */

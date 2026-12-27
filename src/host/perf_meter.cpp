@@ -4,6 +4,7 @@
 
 #include "core/host_clock.h"
 #include "core/portable.h"
+#include "decomp/tasks/runner.h"
 #include "engine/loading.h"
 #include "engine/world_chr.h"
 #include "hle/modules.h"
@@ -304,12 +305,19 @@ struct Extra {
     double stopped_ms = 0;  // Windows: the main thread suspended for samples
 };
 
+// The main loop by task group: the busiest four of a window, for its line's end.
+std::string tasks_text(const TaskLoopTotals& from, const TaskLoopTotals& to) {
+    const std::string s = task_loop_most(from, to, 4);
+    return s.empty() ? s : "; the main loop's tasks a frame, ms: " + s;
+}
+
 struct Summary {
     double secs = 0;
     bottleneck::Window sum{};  // the fields summed (median_ms: unused)
     double seconds[kStages] = {};
     std::vector<double> intervals;
     Extra extra{};
+    TaskLoopTotals tasks_from{}, tasks_to{};
     std::uint32_t block = 0;
     bool block_known = false;
 };
@@ -433,9 +441,9 @@ void flush_summary_locked(const char* tag) {
     char stopped[80] = "";
     if (s.extra.stopped_ms > 0) std::snprintf(stopped, sizeof(stopped), ", the main thread stopped %.2f ms/s for it", s.extra.stopped_ms / s.secs);
     host_log("%s: %.0f s%s: %.1f fps (1%% low %.1f); %s; seconds by limit: %s; loads %s; main loop a frame %.2f ms: %s; held back by the "
-             "command processor %.1f%%; long frames %.0f ms%s%s",
+             "command processor %.1f%%; long frames %.0f ms%s%s%s",
              tag, s.secs, block_name(s.block_known, s.block).c_str(), v.fps, low, verdict_head(v).c_str(), by.c_str(), loads_text(v).c_str(),
-             v.frame_ms, frame_text(w).c_str(), v.backlog * 100.0, w.long_ms, meter, stopped);
+             v.frame_ms, frame_text(w).c_str(), v.backlog * 100.0, w.long_ms, meter, stopped, tasks_text(s.tasks_from, s.tasks_to).c_str());
     s = Summary{};
 }
 
@@ -492,15 +500,15 @@ void set_glance(const bottleneck::Window& w, const bottleneck::Verdict& v) {
     g_glance_set = true;
 }
 
-void log_second(const bottleneck::Window& w, const bottleneck::Verdict& v, const std::string& at, const Extra& x) {
+void log_second(const bottleneck::Window& w, const bottleneck::Verdict& v, const std::string& at, const Extra& x, const std::string& tasks) {
     char gx[96] = "";
     if (x.gx_workers_ms >= 0 && x.gx_workers > 0) {
         std::snprintf(gx, sizeof(gx), "; GX workers %d at %.0f%% in all", x.gx_workers, x.gx_workers_ms / w.secs / 10.0);
     }
     host_log("perf: %.2f s%s: %s; %.1f fps %.2f ms; loads %s; main loop a frame: %s; held back by the command processor %.1f%%; "
-             "long frames %.0f ms%s",
+             "long frames %.0f ms%s%s",
              w.secs, at.c_str(), verdict_head(v).c_str(), v.fps, v.frame_ms, loads_text(v).c_str(), frame_text(w).c_str(), v.backlog * 100.0,
-             w.long_ms, gx);
+             w.long_ms, gx, tasks.c_str());
 }
 
 Snap take_snap(MainSamples& main) {
@@ -549,6 +557,8 @@ void meter_thread() {
     }();
 #endif
     Snap prev = take_snap(main);
+    TaskLoopTotals tasks_prev, tasks_now;
+    task_loop_totals(&tasks_prev);
     std::uint64_t last_flip_ns = 0;
     std::uint64_t loading_ticks = 0, ticks = 0;
 #if !defined(_WIN32)
@@ -682,7 +692,8 @@ void meter_thread() {
         set_glance(w, v);
         std::uint32_t block = 0;
         const bool block_known = world_player_block(&block);
-        if (detail) log_second(w, v, block_name(block_known, block), x);
+        task_loop_totals(&tasks_now);  // the main loop by task group; all zero with the game's own list
+        if (detail) log_second(w, v, block_name(block_known, block), x, tasks_text(tasks_prev, tasks_now));
         {
             std::lock_guard<std::mutex> lk(g_summary_mu);
             Summary& s = g_summary;
@@ -698,12 +709,15 @@ void meter_thread() {
             } else if (moved && g_summary.secs == 0) {
                 g_summary.block_known = false;
             }
+            if (g_summary.secs == 0) g_summary.tasks_from = tasks_prev;
+            g_summary.tasks_to = tasks_now;
             add_window(g_summary, w, v, iv, x);
             g_run_seconds[static_cast<int>(v.limit)] += secs;
             g_run_secs += secs;
             if (g_summary.secs >= g_summary_period_s) flush_summary_locked("perf summary");
         }
         prev = now;
+        tasks_prev = tasks_now;
         ticks = loading_ticks = 0;
         next = std::chrono::steady_clock::now();
     }

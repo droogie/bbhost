@@ -15,8 +15,8 @@
 //   - it takes no CPU write through the guest's view (core/write_watch, as the
 //     texture cache does, checked once per recording): a write marks it dirty
 //     and the next draw that reads it copies it again;
-//   - the command processor writes nothing over it (DMA, WRITE_DATA: on the
-//     CPU, through record() in gnm_exec.cpp): the same;
+//   - the command processor writes nothing over it on the CPU (record() in
+//     gnm_exec.cpp): the same;
 //   - the GPU writes nothing over it (copy and fill dispatches, copy tokens):
 //     that write lands later in the command stream than any copy made now
 //     could, so such a page is never mirrored again.
@@ -245,10 +245,9 @@ std::uint32_t window_pages() {
 }
 std::uint64_t window_bytes() { return static_cast<std::uint64_t>(window_pages()) * kPageBytes; }
 // What a submission that reads pages just bound waits for: a timeline that
-// counts the binds; without timeline semaphores a binary one a slot.
+// counts the binds.
 VkSemaphore g_bind_tl = VK_NULL_HANDLE;
 std::uint64_t g_bind_value = 0;
-VkSemaphore g_bind_sem[kSlots] = {};
 
 // Without sparse binding a mirror was a whole chunk: 1 GiB of video memory for
 // the first vertex range a draw read in it. Over an area's places the game's
@@ -3213,16 +3212,15 @@ BindSignal shadow_bind_sparse_locked() {
         ++n;
     }
     if (!n) return {};
-    const bool counted = g.timeline != VK_NULL_HANDLE;
-    VkSemaphore& sem = counted ? g_bind_tl : g_bind_sem[g.slot];
-    if (!sem) {
+    if (!g_bind_tl) {
         VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
         st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        if (counted) sci.pNext = &st;
-        if (vkCreateSemaphore(g.device, &sci, nullptr, &sem) != VK_SUCCESS) sem = VK_NULL_HANDLE;
+        sci.pNext = &st;
+        if (vkCreateSemaphore(g.device, &sci, nullptr, &g_bind_tl) != VK_SUCCESS) g_bind_tl = VK_NULL_HANDLE;
     }
-    const BindSignal done{sem, sem && counted ? g_bind_value + 1 : 0};
+    const VkSemaphore sem = g_bind_tl;
+    const BindSignal done{sem, sem ? g_bind_value + 1 : 0};
     VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     ti.signalSemaphoreValueCount = 1;
     ti.pSignalSemaphoreValues = &done.value;

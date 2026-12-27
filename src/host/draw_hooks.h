@@ -127,10 +127,6 @@ void cp_token(std::uint8_t edited, bool unfed, bool spliced);
 void count_swapped(Source s);
 void count_refused(const Note* plugin, Refused why);
 
-// The plugin whose on_draw this thread is inside (the crash reports name
-// it), or null. Safe in a signal handler on the same thread.
-const char* in_call();
-
 // Who names a program by the address its code starts at: its stable name as
 // the HLSL dump and edited shaders name it ("GXGuiShader_Tex.ppo@6d921b0b",
 // gpu.cpp: its footer's GX name and its bundle's entry), "" when not known.

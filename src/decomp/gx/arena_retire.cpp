@@ -10,13 +10,13 @@
 // hle_gx_arena_acquire at load) takes the first marker reading 0 with a
 // compare-and-swap to 1. Its callers: GX's command-buffer flush (ours,
 // decomp/gx/draw.cpp), gx_context_finish_recording (0x2aafd30) and
-// gx_context_retire_chunk_list (0x2ab0630). With the labels left to the GPU
-// (BBHOST_LABEL_LANDING=0) these markers are 8-byte fills into the game's
-// imported memory at the end of every submission that retires a chunk.
+// gx_context_retire_chunk_list (0x2ab0630).
 //
-// Nothing on the GPU reads a marker, and on the CPU only the acquire, which is
-// ours. So by default (BBHOST_GX_ARENA_COMPLETIONS=1) ours writes a token in the
-// label's place, a NOP {kGxArenaRetireMagic, marker low, marker high}; the
+// Nothing on the GPU reads a marker, nor anything else in a chunk (0 of 14.6
+// million constant buffers, 2.2 million index buffers and 2,500 indirect draws,
+// counted while a switch did), and on the CPU only the acquire, which is ours. So
+// by default (BBHOST_GX_ARENA_COMPLETIONS=1) ours writes a token in the label's
+// place, a NOP {kGxArenaRetireMagic, marker low, marker high}; the
 // command processor queues the marker's 0 with the submission the work before
 // it is recorded into, and the acquire, before it scans, stores the 0 of every
 // marker whose submission has run - after that submission's labels are in
@@ -25,8 +25,7 @@
 // order kept it before. =2 writes both, the token first, the room asked for
 // both at once, for the command processor to check the token's submission
 // against the label's; =0 writes the game's label. The
-// tokens only where the acquire that stores their 0 is ours and the early free
-// (BBHOST_ARENA_EARLY_FREE, which frees a chunk at its label) is off.
+// tokens only where the acquire that stores their 0 is ours.
 //
 // The game's function otherwise: the marker - the chunk's start plus its size
 // in qwords (the allocator's +0x8) times eight, less eight - set to 2, and the
@@ -114,14 +113,11 @@ constexpr std::uint8_t kEntry[] = {0x49, 0x89, 0xf1, 0x48, 0x8b, 0x4f, 0x08, 0x4
 
 }  // namespace
 
-void decomp_gx_arena_retire_settle(int requested, bool acquire_ours, bool early_free) {
+void decomp_gx_arena_retire_settle(int requested, bool acquire_ours) {
     g_requested = requested;
     int mode = requested == 1 || requested == 2 ? requested : 0;
     if (mode && !acquire_ours) {
         g_why_not = "the command-arena acquire is the game's (BBHOST_ARENA_WAIT=0), and nothing would store the tokens' 0";
-        mode = 0;
-    } else if (mode && early_free) {
-        g_why_not = "BBHOST_ARENA_EARLY_FREE frees a chunk at its retirement's label";
         mode = 0;
     }
     decomp_gx::g_retire_mode = static_cast<std::uint8_t>(mode);

@@ -21,6 +21,8 @@ public:
         return chunks_[i / kChunk].load(std::memory_order_acquire) + i % kChunk;
     }
     std::size_t size() const { return n_.load(std::memory_order_acquire); }
+    // The same entry to change, while nobody else reads it.
+    T* own(std::size_t i) { return const_cast<T*>(at(i)); }
 
     // `v` after the last entry. False when the list is full.
     bool push(const T& v) {

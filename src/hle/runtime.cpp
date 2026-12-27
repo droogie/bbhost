@@ -32,6 +32,7 @@
 #include "engine/event_flags.h"
 #include "engine/player_data.h"
 #include "engine/world_chr.h"
+#include "engine/chr_rate.h"
 #include "engine/playlog.h"
 #include "engine/sos_signs.h"
 #include "engine/change_appearance.h"
@@ -419,6 +420,8 @@ void hle_patch_guest(ElfImage* image) {
     event_flags_install(image);
     player_data_install(image);
     world_chr_install(image);
+    // How often the distant characters move (engine/chr_rate.h).
+    chr_rate_install(image);
     // How often the play log goes to the private server (engine/playlog.h).
     playlog_install(image);
     // How long a touched summon sign may take (engine/sos_signs.h).
@@ -485,8 +488,7 @@ void hle_patch_guest(ElfImage* image) {
     // After the acquire's patch: GX's command-arena chunk retirements as host
     // completions only where that acquire, which stores their 0, is ours
     // (decomp/gx/arena_retire.cpp).
-    decomp_gx_arena_retire_settle(host_completions::requested_mode(host_completions::kArenaRetire), acquire_ours,
-                                  hle_gnm_arena_early_free());
+    decomp_gx_arena_retire_settle(host_completions::requested_mode(host_completions::kArenaRetire), acquire_ours);
 
     // BBHOST_BP_TESS=1: int3 at the Scaleform shape tessellator (guest VA
     // 0x4b71b0) so we can read arg3, the mesh packing Matrix2x4.

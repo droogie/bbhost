@@ -258,14 +258,15 @@ Region* containing(u64 va, std::size_t bytes) {
     return best;
 }
 
-// What the command processor acts on (gnm_exec.cpp execute_packet), with
-// every draw and dispatch a token and no register file kept: our tokens, the
-// labels, the waits, predication, the indirect buffers, data written inline
-// or moved by DMA, the occlusion counters' dumps, the constant engine, and
-// draw and dispatch packets were there any. Not: data and markers (NOPs of no
-// token), the register, base and index-state packets only packet draws and
-// fallback dispatches read, and what it has no case for (cache actions,
-// context control, and the like).
+// What a list carries: what the command processor acts on (gnm_exec.cpp
+// execute_packet) - our tokens, the labels, the waits, the indirect buffers -
+// and what would do something on the console that nothing here does, so that
+// one of those is counted there, and logged, rather than lost: predication,
+// data written inline or moved by DMA, the occlusion counters' dumps, the
+// constant engine, a draw or a dispatch packet. Not: data and markers (NOPs of
+// no token), the register, base and index-state packets, which only draw and
+// dispatch packets read, and what does nothing to memory or a picture (cache
+// actions, context control, and the like).
 bool carried(u32 op, const u32* body, std::size_t n) {
     switch (op) {
         case 0x10:

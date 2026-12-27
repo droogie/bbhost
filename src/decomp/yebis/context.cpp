@@ -22,8 +22,8 @@
 // (gnm_embed_data), has an end-of-pipe or end-of-shader event write 1 into
 // it and the GPU wait until it reads 1. Ours writes a barrier token there
 // instead, as decomp/gx/drain_token.cpp does for GX's own drains: the
-// renderer orders its own work, and the command processor takes the token as
-// the wait it was. YEBIS cycles two command buffers and starts one again
+// renderer orders its own work, and nothing is left for the command processor
+// to wait with. YEBIS cycles two command buffers and starts one again
 // without waiting for the GPU (yebis_gnm_next_buffer, 0x15fae90), so a GPU
 // running behind used to land the old round's labels on the new round's
 // packets; with no label in the buffer there is nothing to land. The flush

@@ -13,6 +13,7 @@
 #include "host/gpu.h"
 #include "host/clear_parts.h"
 #include "host/copy_elide.h"
+#include "host/draw_runs.h"
 #include "host/frame_rules.h"
 #include "host/list_resolve.h"
 #include "host/moving_meshes.h"
@@ -394,9 +395,9 @@ struct Gpu {
     float max_lod_bias = 15.0f;               // maxSamplerLodBias
     bool mirror_clamp = false;                // samplerMirrorClampToEdge, enabled
     bool in_transfer = false;                 // a coalesced run of guest-memory transfers is open
-    // Fence writes held back to the end of the command buffer (see
-    // host_gpu_mem_write): recording them inline broke the render pass and
-    // drained the pipeline hundreds of times a frame.
+    // The labels made so far in the recording under way
+    // (host_gpu_mem_write_serial): the host writes them once its submission has
+    // run (label_landing.h).
     struct SmallWrite {
         std::uint64_t va;
         std::uint32_t bytes;
@@ -471,8 +472,7 @@ struct Gpu {
     // The game's submissions' timeline (Vulkan 1.2 timeline semaphore): each
     // signals its serial + 1 (Gpu::flushes), so how far the GPU got is one
     // counter read without the renderer's lock, and a wait for a frame is a
-    // sleep in the driver, not a poll (host_gpu_wait_completed). Null without
-    // timelineSemaphore, or with BBHOST_TIMELINE=0: the slots' fences, polled.
+    // sleep in the driver, not a poll (host_gpu_wait_completed).
     VkSemaphore timeline = VK_NULL_HANDLE;
     // The presenter's own-queue copies' timeline (host_gpu_present_reads_locked):
     // each signals the value it registered. Made with `timeline`.
@@ -547,11 +547,6 @@ struct Gpu {
         std::vector<ImageMemory> dead_ranges;  // image-heap ranges, released once this slot retired
         std::vector<std::pair<VkDescriptorPool, VkDescriptorSet>> dead_sets;  // cached sets let go (render.cpp set cache)
         std::vector<VkImageView> dead_views;
-        // The command processor's writes this submission fills on the GPU
-        // (BBHOST_LABEL_LANDING=0), tagged: checked once it retired for one
-        // the GPU wrote over memory the game had written again since
-        // (note_fill_reused, fills_retired_locked).
-        std::vector<SmallWrite> fill_checks;
         // BBHOST_GLITCH=1 (glitch.cpp): an occlusion query around each draw,
         // and the draw record each one belongs to, read once the slot's fence
         // has signalled.
@@ -639,6 +634,11 @@ struct Gpu {
     // (fragmentShadingRateWithShaderSampleMask).
     bool vrs = false, vrs_depth_writes = false, vrs_sample_mask = false;
     PFN_vkCmdSetFragmentShadingRateKHR cmd_set_shading_rate = nullptr;
+    // The world's meshes drawn without their runs of triangles outside the view (host/mesh_runs.h; BBHOST_MESH_RUNS): 0 as
+    // the game draws them, 1 so, 2 so and checked. `cmd_draw_multi_indexed`: VK_EXT_multi_draw's, null where the device has
+    // it not (a draw a range).
+    int mesh_runs = 0;
+    PFN_vkCmdDrawMultiIndexedEXT cmd_draw_multi_indexed = nullptr;
     // VK_EXT_depth_clip_control (BBHOST_GL_CLIP_SPACE=0 turns it off): a draw
     // in GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear) clips z
     // at -w as the PS4 does, not at 0 (GfxFixedState::gl_clip_space).
@@ -727,6 +727,7 @@ struct Gpu {
     std::uint64_t mirror_size = 0;
     DmemChunk dmem[gcn::kDmemChunks];
     DevBuffer l1, sink, sink_l2;
+    DevBuffer zeros;  // 64 KiB of zeros, never written after the start: what a constant buffer that is not bound reads (null_buffer)
     DevBuffer oob;  // BBHOST_OOB_COUNT=1: gcn::set_oob_count's counters (gcn::kOobSlots x kOobKinds dwords)
     std::map<std::uint32_t, DevBuffer> l2;          // by va >> 32
     std::map<std::uint64_t, Chunk> anon_imports;    // by va: imported flexible mappings
@@ -784,6 +785,8 @@ struct Gpu {
     std::atomic<std::uint64_t> phase_ns[kPhaseCount] = {};
 };
 extern Gpu g;
+// What a constant buffer that is not bound (a null V#) is given: zeros, or the page tables' sink where the shader stores to it.
+inline bool null_buffer(VkBuffer b) { return b == g.zeros.buffer || b == g.sink.buffer; }
 
 // Why host_gpu_draw returned without drawing (Gpu::draw_fail_why).
 enum DrawFail : int {
@@ -933,9 +936,6 @@ bool init_locked();
 // Closes an open run of guest-memory transfers (see transfer_begin_locked).
 // Must run before any work that reads what those transfers wrote.
 void transfer_flush_locked();
-// Records the fence writes host_gpu_mem_write held back, at the end of the
-// command buffer they belong to.
-void flush_deferred_writes_locked();
 void flush_locked();       // submits and waits for every submission in flight
 void submit_locked();      // submits the current command buffer; waits only for the slot it moves to
 // Waits for submission `serial` and every one before it (those still in
@@ -1123,7 +1123,7 @@ struct VramKind {
 struct VramCensus {
     // render.cpp: colour and depth targets (g_rts), the display buffers' size
     // apart; of all three, those no draw, fill or copy has written for 10 s
-    // (rt_idle); copy snapshots (g_snapshots), likewise.
+    // (rt_idle); copies' snapshots (RtImage::snapshot), likewise.
     VramKind rt_colour, rt_depth, rt_display, rt_idle, snapshots, snap_idle, rt_host;
     // textures.cpp: surfaces a shader or a copy wrote (and those not written
     // for 10 s), textures made ahead and never bound, textures no bind looked
@@ -1703,6 +1703,10 @@ struct ListNotes {
     std::uint32_t view_target = 0;    // bit k: view k is a render target's (no texture surface): it may be a managed depth view
     std::uint32_t nhomes = 0;
     std::uint32_t home[kMost] = {};   // constant buffers' homes it binds by handle (none with a copy pending)
+    // The homes whose bytes said which of its mesh's triangles are left out, with the numbers those bytes had (host/draw_runs.h):
+    // where one has another at the splice, the draw is drawn whole.
+    std::uint32_t ncut_homes = 0;
+    draw_runs::Cut::Home cut_home[draw_runs::kMostHomes] = {};
     std::uint32_t nsegs = 0;
     std::uint32_t seg[6] = {};        // the list arena's segments its constant-buffer (and S5: vertex) copies went into
     std::uint64_t seg_lap[6] = {};
@@ -1780,6 +1784,7 @@ struct ListNotes {
         set_key[0] = set_key[1] = 0;
         set[0] = set[1] = VK_NULL_HANDLE;
         nhomes = nsegs = ngx = 0;
+        ncut_homes = 0;
         arena_bytes = 0;
         place.clear();
         full = false;
@@ -2233,6 +2238,12 @@ struct RtImage {
     bool depth = false;
     bool storage = false;      // created with STORAGE usage (a depth snapshot: depth_copy_record_locked writes it)
     bool initialised = false;  // layout moved to GENERAL
+    // Made for a copy's destination, and no draw or clear has bound it yet: a
+    // colour image of the copied texels whatever the game's texture there is
+    // (a depth plane's copy is R32_SFLOAT). The first that binds it in its own
+    // shape makes it a target like any other; in another it is replaced as a
+    // target is (rt_image).
+    bool snapshot = false;
     // Depth targets: the HTILE metadata buffer (DB_HTILE_DATA_BASE). The
     // engine clears depth by filling HTILE; the next draw that binds the
     // target then clears the image to DB_DEPTH_CLEAR / DB_STENCIL_CLEAR.
@@ -2370,9 +2381,10 @@ void textures_drop_rt_regions_locked(std::uint64_t base);
 std::string image_reuse_report_locked();
 // The draws' and clears' target lookups by their views' resource generations (render.cpp rt_take_generation).
 std::string draw_gen_report_locked();
+// The image at `base` - a target's, or a copy's snapshot (RtImage::snapshot) - or null.
 RtImage* find_render_target(std::uint64_t base);
-// The colour or depth target of lowest base in (after, below), or null (g_rts
-// only: textures.cpp's mip chains of targets).
+// The colour or depth target of lowest base in (after, below), or null (no
+// copy's snapshot: textures.cpp's mip chains of targets).
 RtImage* next_render_target_locked(std::uint64_t after, std::uint64_t below);
 // RtImage::last_write's number as the draw at hand began its target lookups: a
 // target numbered above it is one that draw writes (render.cpp; in order only).
@@ -2529,7 +2541,6 @@ void copy_elide_bound_locked(std::uint64_t base);
 void copy_elide_flush_locked();                             // every pending copy made now
 std::string copy_elide_report_locked();
 void copy_elide_decide();                                   // BBHOST_COPY_ELIDE, or the default (render.cpp): said once
-RtImage* rt_at_locked(std::uint64_t base);                  // g_rts' target at `base`, else g_snapshots' snapshot, else null
 extern thread_local bool t_elide_lookup;                    // draw_impl's target lookups are on (an attachment bound is a write)
 // The targets at `a` and `b` exchanged their images: their sampled views go with
 // them, and what the view memos keep of a T# at either base becomes the other image's (textures.cpp).
@@ -2613,11 +2624,32 @@ extern std::atomic<std::uint64_t> g_layout_fixed[4];
 // format first): its channel layout's other numeric kinds, which keep RADV's
 // delta colour compression (render.cpp).
 std::uint32_t rt_view_formats(VkFormat format, VkFormat* out);
-const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes);  // a drawn target over the range, or null
+const RtImage* rt_overlapping_locked(std::uint64_t va, std::size_t bytes);  // a drawn target over the range (no copy's snapshot), or null
 // Whether a clear or a fill is still owed over the range: a fill that met no image yet, left for the target or the
 // texture made there next (g_pending_clears), or a target's clear left for its next use (RtImage::view_clear). What
 // the range holds is then not its memory's.
 bool render_owed_clear_over_locked(std::uint64_t va, std::size_t bytes);
+
+// Clears kept with a resource that has no image yet (host/kept_clears.h, render.cpp): what is about to use the resource
+// asks for them first, and says what it is.
+enum KeptUse : int {
+    kKeptDraw,     // a draw binds it as an attachment: the last clear stays owed to its new image, for the pass's load op
+    kKeptTexture,  // a view of it is sampled
+    kKeptCopy,     // a copy reads it, or writes a region of it
+    kKeptMany,     // no use: it has more clears than are kept
+    kKeptUses
+};
+// The clears kept at `base` for the resource of generation `gen` (0: the one the registry has there now) run on the image
+// their own views make. False when there were none.
+bool kept_clears_make_locked(std::uint64_t base, std::uint32_t gen, int use);
+// A copy of [src, src + bytes) to `dst` comes, by address: the source's kept clears run, the destination's go under it.
+void kept_clears_before_copy_locked(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, std::uint32_t dst_gen, std::uint32_t src_gen);
+// What writes a resource with kept clears past its target's image - a shader's store or an upload's rows, into the
+// texture's own image (textures.cpp), which a target made there would hide; a fill by address; a copy into part of its
+// memory: its clears go the fill path's way first, by address, as every clear with no image did. The game does none of it.
+enum KeptByAddress : int { kKeptStore, kKeptUpload, kKeptFill, kKeptCopyPart, kKeptByAddresses };
+void kept_clears_written_locked(std::uint64_t base, int why);  // the whole resource's at `base`
+void kept_clears_by_address_locked(std::uint64_t va, std::uint64_t bytes, int why, std::uint32_t gen = 0);  // `gen`'s in a range (0: as above)
 
 // Ring of recent draws (render.cpp writes one per draw, under g.mu): printed
 // with a frame dump and a hang, and read by the glitch hunt (glitch.cpp).
@@ -2754,11 +2786,11 @@ std::string glitch_report();
 
 // ---- occlusion queries (occlusion.cpp) ----
 // The depth blocks' sample counters behind ZPASS_DONE dumps, from Vulkan
-// occlusion queries, written into guest memory on the GPU's timeline; a
-// SET_PREDICATION is counted and its draws drawn (the game sets none).
+// occlusion queries, written into guest memory behind the submission that
+// drew what they count.
 // BBHOST_OCCLUSION=0: the old fake (every query reads visible).
 bool occlusion_on();
-void occlusion_device_features(VkPhysicalDeviceFeatures& enable, std::vector<const char*>& exts, void** chain);  // before vkCreateDevice
+void occlusion_device_features(VkPhysicalDeviceFeatures& enable);  // before vkCreateDevice
 void occlusion_device_ready_locked();     // after the slots are made
 void occlusion_begin_recording_locked();  // a recording's first commands
 void occlusion_draw_entry();              // host_gpu_draw's start: the draw counted as issued
@@ -2779,9 +2811,7 @@ bool occlusion_by_fragments();
 bool occlusion_draw_counted();
 // The counting stage's module (shaders/occlusion_count.frag) and its two specialization words (constant ids 0 and 1).
 VkShaderModule occlusion_count_stage(std::uint32_t sink[2]);
-void occlusion_submit_locked();  // before the submission's label writes
-// The command processor's labels are written by the host once their submission has run (label_landing.h).
-bool labels_landed_by_host();
+void occlusion_submit_locked();  // before the submission's labels are handed over
 std::string occlusion_report(bool totals);
 // BBHOST_GLITCH_WATCH=<pipeline prefix>[,...]: the guest ranges those
 // pipelines' draws bind are hashed when recorded and again once the GPU has
@@ -3200,8 +3230,9 @@ void homes_end_meeting_locked(std::uint64_t va, std::uint64_t bytes);
 // there (the copy as today); kHomeCopyRefused: one across a home's edge (that home copied back and ended; the copy as
 // today).
 enum { kHomeCopyNotHome = 0, kHomeCopyTaken = 1, kHomeCopyRefused = 2 };
+// `cpu`: the same bytes in memory the CPU reads well, for what is kept of the home here (host/home_bytes.h); null, none.
 int homes_copy_in_locked(std::uint64_t dst, std::uint64_t bytes, VkBuffer src, VkDeviceSize src_off, const void* src_map,
-                         bool into_open_batch = false);
+                         bool into_open_batch = false, const void* cpu = nullptr);
 // ...from the CPU bytes at `from` (a copy the captures missed), staged now.
 int homes_copy_in_staged_locked(std::uint64_t dst, std::uint64_t bytes, const void* from);
 // Settled homes (BBHOST_GXVK_HOMES_FLUSH=cpu, host/gxvk_homes_settle.h): a copy-back captured at `at` in ring piece `piece`
@@ -3211,9 +3242,9 @@ int homes_settle_in_locked(std::uint64_t dst, std::uint64_t bytes, std::uint32_t
 // ...at a submission's retire, `completed` submissions done - before that is published to the GX threads, which reuse a
 // captures' piece once the newest submission that read it has completed: the ready homes' captures copied in by the CPU.
 void homes_retired_locked(std::uint64_t completed);
-// ...the captures' ring as gpu.cpp made it (a capture binds by its buffer and device address), and whether it is to lie
-// in host-cached memory (the homes settled: the CPU reads it).
-void homes_ring_made(VkBuffer buffer, VkDeviceAddress address);
+// ...the captures' ring as gpu.cpp made it (a capture binds by its buffer and device address; `cached`: in host-cached
+// memory), and whether it is to lie in host-cached memory (the homes settled: the CPU reads it).
+void homes_ring_made(VkBuffer buffer, VkDeviceAddress address, bool cached);
 bool homes_ring_cached();
 // A binding by address against the copies into homes still to land (as copy_version_lookup_locked's answers).
 int homes_pending_lookup_locked(std::uint64_t base, std::uint64_t bytes, Located* out);
@@ -3503,8 +3534,10 @@ std::uint64_t textures_forget_region_locked(std::uint64_t lo, std::uint64_t hi);
 // (0: none, and the image goes): one made without data at the dead
 // resource's memory, or one covering the image [image_base, +image_bytes)
 // whole - the image the address rule kept. A texture made with data has
-// texels of its own (made ahead, or at its first bind).
-std::uint64_t gx_successor_gen(std::uint64_t dead_memory, std::uint64_t image_base, std::size_t image_bytes);
+// texels of its own (made ahead, or at its first bind). `depth`: the image's
+// kind, 1 a depth one, 0 a colour one; it goes only to a texture bound as
+// such (gx_bound_as_depth), the other's texels mean nothing to it. -1: to any.
+std::uint64_t gx_successor_gen(std::uint64_t dead_memory, std::uint64_t image_base, std::size_t image_bytes, int depth = -1);
 void textures_gx_written(std::uint64_t base, std::size_t bytes);  // a texture GX mapped (host_gpu_texture_written)
 void textures_submitted(int slot);                  // the recorded write-backs belong to this submission
 void textures_retired(int slot);                    // that submission completed: copy them to guest memory
@@ -3524,10 +3557,6 @@ bool render_blit_display_locked(VkCommandBuffer cmd, std::uint64_t display_va, V
 bool fsr_upscale_locked(VkCommandBuffer cmd, VkImage src, VkFormat src_format, std::uint32_t src_w, std::uint32_t src_h,
                         std::uint32_t src_x, std::uint32_t src_y, std::uint32_t sw, std::uint32_t sh, VkImage dst, VkRect2D area,
                         VkImageView dst_view = VK_NULL_HANDLE, unsigned use = 0);
-// A CP DMA fill that covers a render target: clear the image instead.
-bool render_clear_by_fill_locked(std::uint64_t va, std::size_t bytes, std::uint32_t value);
-// A render target whose memory a shader fills with one value: clear the image.
-bool render_clear_target_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]);
 // A fill of a depth target's HTILE buffer: the clear happens at the next draw,
 // to the depth the fill word encodes and the stencil clear value the register
 // file held at the fill (`depth_clear` is DB_DEPTH_CLEAR then, for the check).
@@ -3731,11 +3760,22 @@ struct DrawCall {
     // Counted by fragments (occlusion.cpp): the draw with this pipeline - its
     // own with the counting stage - bound, then query_restore bound again.
     VkPipeline query_pipeline = VK_NULL_HANDLE, query_restore = VK_NULL_HANDLE;
+    // An indexed draw cut down to what may be on the screen (host/draw_runs.h): these ranges of its index list, in order, and
+    // nothing at all where there is none.
+    bool cut = false;
+    std::uint32_t nranges = 0;
+    const mesh_runs::Range* ranges = nullptr;
+    const std::string* who = nullptr;  // checked (BBHOST_MESH_RUNS=2): its pipeline's name
+    float nearest = -1.0f;             // ... and the depth that passes its depth test whatever is there (-1: none does)
 };
 constexpr std::uint32_t kMaxVertexBindings = 16;
 void record_library_state(VkCommandBuffer cmd, const DrawLibraryState& s, bool has_depth_bounds);
 void record_stencil_words(VkCommandBuffer cmd, const std::uint32_t words[6]);
-void record_draw_call(VkCommandBuffer cmd, const DrawCall& call);
+void record_draw_call(VkCommandBuffer cmd, const DrawCall& call, const VkViewport* viewport = nullptr);  // (null: not known here)
+// BBHOST_MESH_RUNS=2 (draw_runs_check.cpp): what a cut call leaves out, drawn after it in a query that counts its samples; and
+// the report's line on all of them, empty before the first.
+void record_left_out(VkCommandBuffer cmd, const DrawCall& call, const VkViewport* viewport);
+std::string left_out_report();
 // Native+ HDR: the draw again with `second` bound, then `restore` (DrawCmds::second_draw).
 void record_second_draw(VkCommandBuffer cmd, VkPipeline second, VkPipeline restore, const DrawCall& call);
 
@@ -3877,14 +3917,15 @@ void recorder_publish_appended();
 void* recorder_list_packet(std::uint64_t index);
 bool recorder_list_packet_free(std::uint64_t index);
 std::string recorder_list_report();  // chained list packets replayed, and the binds they left out
-void recorder_splice_list_packet(std::uint64_t index, std::uint64_t id, const std::uint32_t* params_offsets, std::uint32_t nparams);
+// (`whole`: a draw cut down to what may be on the screen is drawn whole after all.)
+void recorder_splice_list_packet(std::uint64_t index, std::uint64_t id, const std::uint32_t* params_offsets, std::uint32_t nparams, bool whole);
 // Stage 4b.2 (render.cpp lists_segment, host_gpu_splice_segment): whether a
 // list packet is a plain draw a segment takes as it is; and its dynamic
 // offsets' count and values (its params blocks' indices).
 bool recorder_list_packet_plain(std::uint64_t index);
 bool recorder_packet_replayed(std::uint64_t number);  // the recorder replayed draw packet `number`
 std::uint32_t recorder_list_packet_dynamic(std::uint64_t index, std::uint32_t (&out)[2]);
-void recorder_splice_list_run(const std::uint64_t* indices, const std::uint64_t* ids, const std::uint32_t (*dyn)[2], std::uint32_t n);
+void recorder_splice_list_run(const std::uint64_t* indices, const std::uint64_t* ids, const std::uint32_t (*dyn)[2], const bool* whole, std::uint32_t n);
 // The draw draw_impl is resolving, its packet started now if it has none
 // (render.cpp): a region copy made while its images are prefetched goes in it
 // with the pass end before it. Null outside a draw, or when it records in place.

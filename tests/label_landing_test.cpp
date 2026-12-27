@@ -17,7 +17,6 @@
 // processor write (one with an epoch) into memory the game has written again
 // since (Hooks::reused) is counted and, with BBHOST_LABEL_REUSED_DROP, not
 // stored; a write without an epoch is not asked about.
-// Runs with BBHOST_LABEL_LANDING=1 (CMakeLists.txt).
 #include "host/label_landing.cpp"
 
 #include <cstdio>
@@ -110,7 +109,6 @@ bool landed_through(std::uint64_t n) {
 
 int main() {
     using namespace label_landing;
-    CHECK(on());
     Hooks h;
     h.completed = completed;
     h.submitted = submitted;

@@ -3837,6 +3837,24 @@ std::atomic<std::uint64_t> g_why[kWhys] = {};
 std::atomic<std::uint64_t> g_tex_by_id{0}, g_tex_by_words{0}, g_buf_known{0}, g_buf_unknown{0}, g_vtx_known{0}, g_vtx_unknown{0};
 std::atomic<std::uint64_t> g_rt_by_gen{0}, g_rt_no_gen{0}, g_ctx_blocks{0}, g_taken{0}, g_tex_differs{0};
 
+// A texture binding without an id: a slot the shader names with no view bound
+// there and its T# empty, which reads zeros (counted apart), else one that goes
+// by its T#'s words (the first few logged).
+std::atomic<std::uint64_t> g_tex_none{0};
+void note_tex_no_id(int stage, int slot, std::uint64_t view, const std::uint8_t* rec) {
+    std::uint32_t w[8];
+    std::memcpy(w, rec, sizeof(w));
+    if (!view && !(w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7])) {
+        g_tex_none.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (const std::uint64_t n = g_tex_by_words.fetch_add(1, std::memory_order_relaxed); n < 8) {
+        host_log("yebis: texture slot %d of the %s stage goes by its T#'s words %08x %08x %08x %08x: %s (flip %llu)", slot,
+                 stage ? "pixel" : "vertex", w[0], w[1], w[2], w[3], view ? "its view is not known, or has another T#" : "no view is bound there",
+                 static_cast<ull>(hle_video_flip_count()));
+    }
+}
+
 // A YEBIS shader object's table in GX's dialect, converted once: YEBIS's
 // shader objects are made at its start and kept, so a thread's few dozen
 // entries hold them; an entry is checked against the table it was made from.
@@ -3978,15 +3996,17 @@ Why stage(std::uint64_t ctx, std::uint64_t state, int k, int gnm, int d3d, std::
         s.obj_tex_set |= 1ull << t;
         // The view's id where the view bound there still holds this T#: stage 2's entry by id (texture_view_by_id).
         std::uint32_t id = 0;
-        if (const std::uint64_t view = rd64(srvs + 8ull * t)) {
+        const std::uint64_t view = rd64(srvs + 8ull * t);
+        if (view) {
             if (std::memcmp(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(view + kViewTsharp)), rec, 32) == 0) {
-                gx_yebis_view(view, &id, nullptr, nullptr);
+                gx_yebis_bound_view(view, 1, &id, nullptr, nullptr);
             } else {
                 g_tex_differs.fetch_add(1, std::memory_order_relaxed);
             }
         }
         s.obj_tex_id[t] = id;
-        (id ? g_tex_by_id : g_tex_by_words).fetch_add(1, std::memory_order_relaxed);
+        if (id) g_tex_by_id.fetch_add(1, std::memory_order_relaxed);
+        else note_tex_no_id(k, t, view, rec);
     }
     for (std::uint32_t m = smp; m; m &= m - 1) {
         const int t = __builtin_ctz(m);
@@ -4084,7 +4104,7 @@ Why build(std::uint64_t gnm_ctx, std::uint64_t state, std::uint32_t index_count,
         if (!rtv || !(in.color[t][0] || in.color[t][4])) continue;
         std::uint64_t gen = 0;
         std::uint32_t extent = 0;
-        gx_yebis_view(rtv, nullptr, &extent, &gen);
+        gx_yebis_bound_view(rtv, 2, nullptr, &extent, &gen);
         if (gen) {
             in.color_gen[t] = static_cast<std::uint32_t>(gen);
             if (extent) in.color_extent[t] = extent;
@@ -4096,7 +4116,7 @@ Why build(std::uint64_t gnm_ctx, std::uint64_t state, std::uint32_t index_count,
     if (const std::uint64_t dsv = rd64(ctx + kDsv)) {
         std::uint64_t gen = 0;
         std::uint32_t extent = 0;
-        gx_yebis_view(dsv, nullptr, &extent, &gen);
+        gx_yebis_bound_view(dsv, 3, nullptr, &extent, &gen);
         if (gen) {
             in.depth_gen = static_cast<std::uint32_t>(gen);
             if (extent) in.depth_extent = extent;
@@ -4124,13 +4144,13 @@ void report() {
     host_log("yebis: by identity (stage 7): %llu of %llu draws built as GX records (%llu drawn from them); not drawn (no records):%s",
              static_cast<ull>(g_why[kBuilt].load()), static_cast<ull>(total), static_cast<ull>(g_taken.load()),
              why.empty() ? " none" : why.c_str());
-    host_log("yebis:   texture bindings by a view's id %llu, by their T#'s words %llu (a view's T# not its record's %llu); constant buffers "
-             "as known memory %llu, not %llu; vertex records known %llu, not %llu; targets by generation %llu, without one %llu; context "
-             "blocks %llu",
+    host_log("yebis:   texture bindings by a view's id %llu, by their T#'s words %llu (a view's T# not its record's %llu), of no view, an empty "
+             "T#, %llu; constant buffers as known memory %llu, not %llu; vertex records known %llu, not %llu; targets by generation %llu, "
+             "without one %llu; context blocks %llu",
              static_cast<ull>(g_tex_by_id.load()), static_cast<ull>(g_tex_by_words.load()), static_cast<ull>(g_tex_differs.load()),
-             static_cast<ull>(g_buf_known.load()), static_cast<ull>(g_buf_unknown.load()), static_cast<ull>(g_vtx_known.load()),
-             static_cast<ull>(g_vtx_unknown.load()), static_cast<ull>(g_rt_by_gen.load()), static_cast<ull>(g_rt_no_gen.load()),
-             static_cast<ull>(g_ctx_blocks.load()));
+             static_cast<ull>(g_tex_none.load()), static_cast<ull>(g_buf_known.load()), static_cast<ull>(g_buf_unknown.load()),
+             static_cast<ull>(g_vtx_known.load()), static_cast<ull>(g_vtx_unknown.load()), static_cast<ull>(g_rt_by_gen.load()),
+             static_cast<ull>(g_rt_no_gen.load()), static_cast<ull>(g_ctx_blocks.load()));
 }
 }  // namespace yebis_obj
 
@@ -5589,6 +5609,23 @@ bool wrapper_complete_inputs(std::uint64_t cb, GpuDrawInputs& in, std::uint32_t*
     return true;
 }
 
+// The targets of a draw of the wrapper's own named by their resources, as GX's
+// and YEBIS's draws name theirs at the call: the wrapper has no view, but the
+// registry knows what lies at the memory its words name. The present draws into
+// the display's own buffers, which are no resource of GX's.
+std::atomic<std::uint64_t> g_wd_targets_named{0}, g_wd_targets_display{0}, g_wd_targets_unnamed{0};
+void wrapper_name_targets(GpuDrawInputs& in) {
+    const auto name = [](std::uint64_t base, std::uint32_t& gen) {
+        GxResourceInfo r;
+        if (gx_resource_at(base, 1, &r) && r.type >= 2) gen = static_cast<std::uint32_t>(r.gen);
+        (gen ? g_wd_targets_named : hle_video_is_display_buffer(base) ? g_wd_targets_display : g_wd_targets_unnamed)
+            .fetch_add(1, std::memory_order_relaxed);
+    };
+    for (int t = 0; t < 8; ++t)
+        if (in.color[t][0]) name(static_cast<std::uint64_t>(in.color[t][0]) << 8, in.color_gen[t]);
+    if (in.z_read_base) name(static_cast<std::uint64_t>(in.z_read_base) << 8, in.depth_gen);
+}
+
 // An emitter hook for a draw from a caller that is not a GX draw method (the
 // gamma pass, the present draw, whatever else emits through the wrapper): 0
 // not taken, 2 the token replaces the packet.
@@ -5641,6 +5678,7 @@ int wrapper_draw(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
     d.stage[0].named = w->set[2];
     d.stage[1].named = w->set[1];
     wrapper_fill_state(*w, in);
+    wrapper_name_targets(in);
     in.complete = true;
     d.obj = GxDrawObjects{};
     d.obj.geometry = true;
@@ -6325,6 +6363,8 @@ void report_wrapper_draws() {
              static_cast<ull>(g_sf_unwritten.load()), static_cast<ull>(g_wd_skipped_depth.load()), static_cast<ull>(g_wd_skipped_colour.load()),
              static_cast<ull>(g_wd_clear_tokens.load()), static_cast<ull>(g_wd_clear_no_htile.load()), static_cast<ull>(g_wd_clear_nothing.load()),
              static_cast<ull>(g_wd_clear_refused.load()), others.empty() ? " none" : others.c_str());
+    host_log("gx-wrapper: the targets of those draws: named by their resource %llu, the display's own buffers %llu, neither %llu",
+             static_cast<ull>(g_wd_targets_named.load()), static_cast<ull>(g_wd_targets_display.load()), static_cast<ull>(g_wd_targets_unnamed.load()));
 }
 
 // Per-shader compiles: the GX shader creators

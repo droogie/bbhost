@@ -1,15 +1,13 @@
 #pragma once
 // The frame's slot on the compositor's own refreshes (host/window.cpp, "The
-// frame's slot"; BBHOST_PRESENT_TARGET=0 turns it off).
+// display lock"; BBHOST_DISPLAY_LOCK=0 turns it off).
 //
-// Why. Where the cadence holds frames to slots (hle/present_cadence.h,
-// BBHOST_FLIP_CADENCE=1), each frame waited on our side until its slot's tick
-// and was presented then - its copy queued on the GPU behind whatever the
-// command processor had queued since: with frames queued ahead (the frame
-// bound, BBHOST_CP_FRAME_BACKLOG=2) and one GPU queue (a Steam Deck), behind
-// the next frame's work, which held the copy past its refresh. And the ticks
-// are the flip clock's, not the screen's refreshes: a slot sat at whatever
-// phase of the refresh the clock had.
+// Why. Held to its slot on our side, a frame waited until the slot's tick and
+// was presented then - its copy queued on the GPU behind whatever the command
+// processor had queued since: with frames queued ahead and one GPU queue (a
+// Steam Deck), behind the next frame's work, which held the copy past its
+// refresh. And the ticks are the flip clock's, not the screen's refreshes: a
+// slot sat at whatever phase of the refresh the clock had.
 //
 // How. Where the compositor takes a time for a present (VK_GOOGLE_display_
 // timing's desiredPresentTime; gamescope holds a finished frame while that

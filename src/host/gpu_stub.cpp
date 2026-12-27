@@ -54,15 +54,12 @@ void host_gpu_save_pipeline_cache() {}
 void host_gpu_save_pipeline_cache_at_exit() {}
 std::string host_gpu_compile_report() { return {}; }
 std::string host_gpu_profile_report() { return ""; }
-bool host_gpu_mem_write(std::uint64_t, const void*, std::size_t) { return false; }
+bool host_gpu_mem_write_serial(std::uint64_t, const void*, std::size_t, std::uint64_t*) { return false; }
 void host_gpu_set_write_tag(std::uint64_t, const std::uint32_t*) {}
 void host_render_worker_jobs(std::uint64_t out[4]) { out[0] = out[1] = out[2] = out[3] = 0; }
-bool host_gpu_mem_fill(std::uint64_t, std::uint32_t, std::size_t) { return false; }
-bool host_gpu_mem_copy(std::uint64_t, std::uint64_t, std::size_t) { return false; }
 bool host_gpu_gds_counters() { return false; }
 bool host_gpu_gds_subgroup() { return true; }
 bool host_gpu_counter_copy(std::uint64_t, std::uint64_t, std::size_t) { return false; }
-bool host_gpu_counter_fill(std::uint64_t, std::uint32_t, std::size_t) { return false; }
 void host_gpu_import_prefetch(std::uint64_t, std::uint64_t, std::uint8_t, std::uint8_t) {}
 bool host_gpu_memory_glance(GpuMemoryGlance&) { return false; }
 bool host_gpu_memory_census_refresh() { return false; }
@@ -83,7 +80,6 @@ void host_gpu_recorded_mapped_own(std::uint64_t, std::uint64_t) {}
 std::size_t host_gpu_copy_backs(const std::uint64_t*, const std::uint64_t*, const std::uint64_t*, std::size_t, const std::uint8_t*) { return 0; }
 bool host_gpu_draw_window(std::uint64_t, const void*, std::uint32_t) { return false; }
 std::uint64_t host_gpu_guest_copy_targets() { return 0; }
-bool host_gpu_clear_target(std::uint64_t, std::uint32_t, std::size_t) { return false; }
 bool host_gpu_clear_view(const GpuClearView&, bool, GpuClearViewResult*) { return false; }
 bool host_gpu_clear_view_resolvable(const GpuClearView&, const char** why) {
     *why = "no GPU";
@@ -133,8 +129,7 @@ void host_gpu_note_shader_created(int, const std::uint8_t*, std::size_t, std::ui
 void host_gpu_shadow_cp_write(std::uint64_t, std::size_t) {}
 std::string host_gpu_shadow_report() { return {}; }
 std::string host_gpu_recorder_report() { return {}; }
-bool host_gpu_zpass_dump(std::uint64_t) { return false; }
-void host_gpu_set_predication(std::uint64_t, unsigned, bool, bool) {}
+bool host_gpu_zpass_dump(std::uint64_t, bool) { return false; }
 std::string host_gpu_occlusion_report() { return {}; }
 std::string host_gpu_image_heap_report() { return {}; }
 void host_gpu_resources_report() {}

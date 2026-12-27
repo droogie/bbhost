@@ -40,7 +40,7 @@ once a minute, and one each time the player's map changes:
     perf summary: 41 s at m23_00: 108.0 fps (1% low 60.8); limit cp 95%, next main 56% (the game waits for the command processor);
     seconds by limit: cp 38 s, stall 3 s; loads main 56% gx 21% render 42% cp 95% record 24% gpu 46% present -;
     main loop a frame 9.26 ms: own 5.17 gx 1.96 waits 2.20 file 0.00 limiter 0.00 ms; held back by the command processor 49.7%;
-    long frames 151 ms; the meter 0.10% of a core
+    long frames 151 ms; the meter 0.10% of a core; the main loop's tasks a frame, ms: ...
 
 (Old Yharnam on an RTX 4070 at 1080p, uncapped: the command processor holds
 it, and the game waited for it half the time.)
@@ -58,8 +58,22 @@ it, and the game waited for it half the time.)
 - `held back by the command processor` is the share of the time the game
   waited for the command processor to catch up: above 5% the command
   processor, or a stage after it, is the limit.
+- `the main loop's tasks a frame, ms` names the four parts of the main loop
+  that took the most of it, by the game's own names for them: the loop is a
+  list of 76 task groups that every frame runs in the same order
+  ([the list](plugins.md#the-points-of-a-frame-v32), with what the groups
+  that matter do). Three entries are not groups: `plugins' callbacks` (what
+  plugins asked to be called for, `on_frame` and `on_task`), `between two
+  frames` (from the end of one walk over the list to the next) and `the list
+  itself`. Together with the groups they are the whole frame without the
+  frame cap's wait. A part's own waits are in its time and named beside it.
 
-At exit, `perf run:` gives the whole session's seconds by verdict.
+At exit, `perf run:` gives the whole session's seconds by verdict, and
+`decomp: the main loop by task group` its parts.
+
+A long frame's `stall:` line ends with the main loop's longest frame of that
+moment and the four parts that made it: `the main loop's longest frame
+134.2 ms: MoveMapStep 120.3, ...`.
 
 On screen, F9's **Performance meter** (off by default) shows the last
 second's verdict under the FPS counter, in two lines:

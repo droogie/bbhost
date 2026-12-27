@@ -114,10 +114,9 @@ GX-native draws: consecutive draws into the same targets (colour targets'
 bases, views, formats and resource generations; the depth target's when the
 draw tests or writes depth; a clear the draw asks for) with nothing between
 them that the command processor must do in order - a wait, a label, a copy,
-fill, upload or clear token, a dispatch, an occlusion query's token or dump,
-a YEBIS or Scaleform draw, a CP write, a call, the end of a submission. A GX
-pipeline drain's barrier token ends no run: it orders the command processor's
-own writes after the work before it, and no draw's resolution reads it.
+fill, upload or clear token, a dispatch, an occlusion query's token, a YEBIS
+or Scaleform draw, a call, the end of a submission. A GX pipeline drain's
+barrier token ends no run: the command processor does nothing at one.
 
 In the world (eleven 1,000-flip windows from the world's first full one):
 
@@ -800,7 +799,7 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
   binds the homes too, and by default at 60 and below as well (at a true 60
   they took 15-33 points of CPU less than the run commit, the frame the same).
   It stays on everywhere else (a card taken as one with
-  tight memory, `BBHOST_TIGHT_MEMORY=1` since v0.2.42; a card under 5,000 MiB free until v0.2.40, and since
+  tight memory until v0.3.0 and one under 5,000 MiB free until v0.2.40, and since
   with `BBHOST_GXVK_HOMES_SMALL=0`; an integrated GPU until v0.2.42, and since
   with `BBHOST_GXVK_HOMES_APU=0`). `BBHOST_RUN_COMMIT=on` turns it on anywhere, `=0`
   (or `off`) commits every draw in order, the draw path then taking the same

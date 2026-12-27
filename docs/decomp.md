@@ -13,15 +13,17 @@ the game runs.
 
 ## Where it stands
 
-The 1.09 executable has about 169,000 functions. In a default run today:
+The 1.09 executable has about 169,000 functions. In a default run (30 fps, no
+plugin; counted on 2026-12-25 from the running game's code against the eboot,
+with the functions added since):
 
 | | Functions |
 |---|---|
-| Rewritten as source, on the decomp list (`src/decomp/`) | 203 |
-| Replaced by bbhost code outside the list (written before the list existed) | 4, and the YEBIS resource builder bypassed |
-| Hooked at the entry or at call sites (GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus) | 109 |
-| **Taken over in all** | **316** |
-| With any code byte changed (including byte patches and redirected calls) | 337; 418 at 60 fps |
+| Rewritten as source, on the decomp list (`src/decomp/`) | 227, of which a default run places 224 |
+| Others whose first instructions lead into bbhost (hooks of GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus; four functions replaced before the list existed) | 166 |
+| **Rewritten or hooked at the entry** | **390** |
+| With a byte changed further in only (redirected calls, byte patches) | 116; 196 at 60 fps |
+| **With any code byte changed** | **506; 589 at 60 fps** |
 | The game's own code | everything else |
 
 The TLS rewrite also changes one instruction at each of 17,127 sites in about
@@ -46,13 +48,38 @@ ours (below, "How one is checked").
 | `GetEventFlagValue` | `0x17cfd80` | reads a run of flags as a number | 83,467 calls compared: 0 differences |
 | `SetEventFlagValue` | `0x17d0060` | writes a run of flags | 692 calls compared: 0 differences |
 | `SprjEmkEventIns::Update` | `0x16ecdc0` | the event-script interpreter's loop: an event's conditions updated, then its instructions run while its main condition group holds | 20,237 ticks of 1,500 random scripts against the game's own code: 0 differences; in a world session 202 events ended and 165 restarted with ours in place |
-| `emevd_dispatch_instruction` | `0x1bb93a0` | an instruction to its bank's function | every bank from -2 to 2100 and the extremes, 14,777 instructions: 0 differences; 14,052 dispatched in a world session, none the game has no function for |
+| `emevd_dispatch_instruction` | `0x1bb93a0` | an instruction to its bank's function | every bank from -2 to 2100 and the extremes, 14,777 instructions: 0 differences; 14,052 dispatched in a world session, none the game has no function for; the banks from 3000, which are the plugins', in a test of their own (below) |
 | `SprjEmkEventIns::EndOrRestart` | `0x16ed100` | an event's end (and its restart record) or restart, and its completion flag | the loop's test; 367 calls checked in a world session: 0 differences |
 | `SprjEmkConditionHolder::Update` | `0x16ec380` | every condition group's update, then the latch of satisfied groups into the event's state word | 3,000 random holders; 8,357,660 calls compared in a world session: 0 differences |
 | `SprjEmkConditionHolder::LatchGroupBits` | `0x16ec4a0` | the latch alone | 3,000 random holders; 413 calls compared: 0 differences |
 | `SprjEmkConditionHolder::QueryGroup` | `0x16ec5a0` | one group's state | 210,000 queries over random holders; 12,885,945 calls compared: 0 differences |
 | `SprjEmkConditionHolder::QueryMain` | `0x16ec660` | the main group's state | 3,000 random holders: 0 differences (not called in a world session) |
 | `SprjEmkConditionGroup::Query` | `0x16ebcf0` | a group's AND / OR | every group of 3,000 random holders: 0 differences (not called in a world session) |
+
+The game skips an instruction whose bank it does not have. With the loop and
+the dispatch as source, the banks from 3000 on are the plugins'
+([plugins](plugins.md#lines-of-the-scripts-v32)): one of them can act, leave
+lines out, keep the event at its line over many frames, end it or start it
+over, or be a condition in the game's own groups. Their test
+(`decomp_event_own_lines`) runs 4,000 random scripts twice, as the game has
+them under the game's interpreter and with a third of their lines a plugin's
+under ours - skips, ends, restarts, constant conditions, timers - and after
+each of 69,546 ticks both events are at the same line with the same condition
+groups and have done the same things in the same order. Scripts with numbers
+nobody has claimed do the same as under the game's interpreter to the byte
+(57,138 ticks), and 29,794 calls of lines that answer at random, with the
+event ended and started over from outside in between, each came at the line and
+with the count and the seconds a model of the rules gives. 37 of 37 deliberate
+mistakes caught.
+
+In the running game (Steam Deck, 60 fps, 2026-12-24) an event of eighteen
+lines added to Central Yharnam's script, fifteen of them a test plugin's, ran
+its three rounds: a wait of 2.0 s went on after 2.01, conditions of 1.5 and
+3.0 s held after 1.52 and 3.01, the three lines never to be reached were not,
+and it ended where the plugin ended it. The map's talk archive, with a command
+and a function of a plugin put into the first state of every group, brought
+both with their values. In v0.2.42, which has no such lines, the same scripts
+play on without them.
 
 The four flag functions (`flag_store.cpp`) are every read and write the game
 makes through its flag store - event scripts, Lua, talk scripts, the online
@@ -102,6 +129,7 @@ so `ShopLineupParam` stays the shop surface.
 | Function | Address | What it does | Checked |
 |---|---|---|---|
 | the EzState evaluator (`sub_2b73910`) | `0x2b73910` | evaluates every condition and command argument of the engine's state machines: the NPCs' talk scripts and the menus | every expression of the 271 talk scripts (42,016, each on six states) and 60,000 random expressions against the game's own code: 0 differences; in three world sessions 222,468 talk-script expressions compared, the environment's answers replayed: 0 differences |
+| the commands' way (`sub_243ffd0`) | `0x243ffd0` | where a talk's state machine hands over each command of a state, as it begins, goes on or ends. The game's 88 go on to the game's function; past them the game does nothing, and a plugin is asked | the game's own function run at numbers it does not have: nothing written; 60,000 random commands of the game's own class: each to the game or to the plugin, with the talker and the values (`decomp_talk_commands`) |
 
 An expression is bytecode - literals, arithmetic in double precision, calls to
 the game's talk functions, registers, strings - run on a stack of typed values.
@@ -110,8 +138,11 @@ exactly, else a float; the operand order NaN payloads follow; how the strings'
 reference counts move) and gives the game's own handlers the opcodes no script
 uses. The same interpreter runs the menus' state machines, so besides every
 talk-script expression the game ships, the test runs random ones over every
-opcode a script can use. The calls an expression makes pass through it: the
-base for talk functions and commands of a mod's own.
+opcode a script can use. The calls an expression makes pass through it: a
+function past the game's 63 (0 to 62) is a plugin's
+([plugins](plugins.md#lines-of-the-scripts-v32)). The test asks for those in
+120,000 random evaluations, against the game's evaluator with a stand-in that
+answers the same: 0 differences.
 
 ### Chalice dungeons (`src/decomp/chalice/`)
 
@@ -128,6 +159,20 @@ the altar's menu opens - from the game's random generator, seeded from the
 clock, so no glyph-like seed reproduces a roll in the game itself (glyphs are
 the online server's keywords). With the roll as source, a mod can pick any
 layout and any rites, or open every range.
+
+### Input (`src/decomp/input/`)
+
+| Function | Address | What it does | Checked |
+|---|---|---|---|
+| a pad's update | `0x1395be0` | once a frame for each of `FD4PadManager`'s four pads: the vibration's two strengths to the pad's motors, then the device's poll and the pad's action maps | 200,000 generated pads beside the game's code: 0 differences but for the weak motor's strength; 3 of 3 planted mistakes caught; a boss fight's hits followed to the motors |
+
+A shake's file carries a strength from 0 to 1 for each motor. The game gives
+the strong motor its strength in 255 steps and turns the weak one's into a
+pattern over eight updates - in as many of them as the strength has eighths a
+1 of 255, else a 0 - so by the frame, and on the scale both motors have hardly
+a movement. Ours gives the weak motor its strength in the same 255 steps, the
+same at any frame rate. `BBHOST_DECOMP_OFF=sub_1395be0` leaves the game's
+pattern.
 
 ### Camera (`src/decomp/camera/`)
 
@@ -180,7 +225,7 @@ the game's code turning it by the same counts as ours.
 | GX block-pool releases (`gx_block_pool_release_node_push` and three siblings) | `0x2aaa5a0`, `0x2aaa620`, `0x2aaa6a0`, `0x2aaa780` | hand a block of GX's upload heap back once the work that used it has run: the node pushed on the pool's list, its state 2, and a label of 4 aimed at the node after the work (or, for the last two with a shared label, the label's address as its state and no packet) | the game's push, state and return value - the state stored before the push, where the game's stores it after (a walk on another thread between the two read what the block's holder kept in the state word, the draw tables' bytes used, and a block holding one 4-byte table read as done); by default (`BBHOST_GX_HOST_COMPLETIONS=1`) a four-dword release token in place of the game's label (`=0`: the game's label through the game's end-of-pipe writer) - the command processor queues the node with its submission and the reclaim above stores the 4 once that submission has run, so no label is recorded, landed or filled (`=2` writes both and checks the token's submission against the label's); generated pools, nodes and command buffers against the game's own four, every mode, with mutants (`decomp_gx_block_release`) |
 | command-arena chunk retirement (`gx_command_arena_retire_chunk`) | `0x2ad3c80` | marks a command-arena chunk the context is done with as retired (its last qword 2) and has a label of 0 written onto that marker behind the work before, which frees it for the arena's acquire | the game's marker and return value; by default (`BBHOST_GX_ARENA_COMPLETIONS=1`) a four-dword retirement token in place of the game's label (`=0`: the game's label) - the command processor queues the marker with its submission and the acquire stores the 0 before it scans once that submission has run, after its labels are in memory (`=2` writes both and checks the token's submission against the label's); generated arenas, chunks and command buffers against the game's own, every mode, with mutants (`decomp_gx_arena_retire`) |
 | GX discard rename (`sub_2ad0d30`) | `0x2ad0d30` | hands a discard Map of a dynamic buffer a renamed copy from GX's upload heap | the game's own function, run again after the GPU catches up when it found no room (which used to fail the Map and light a frame with another frame's constants: the warm-light drop and effect pops under GPU load); `BBHOST_GX_RENAME_WAIT=0` keeps the failure |
-| pipeline drain (`gx_command_buffer_wait_for_eop`) | `0x2ab09e0` | makes the GPU wait for the work before (a label, an end-of-pipe event and a wait) | written as a barrier token for the command processor instead, which orders its own writes behind it; the same command buffer read and refilled the same way as the game's version, beside it on test buffers (`decomp_gx_drain_token`) |
+| pipeline drain (`gx_command_buffer_wait_for_eop`) | `0x2ab09e0` | makes the GPU wait for the work before (a label, an end-of-pipe event and a wait) | written as a barrier token instead, which the command processor counts - the renderer orders its own work, and nothing is left for one to wait with; the same command buffer read and refilled the same way as the game's version, beside it on test buffers (`decomp_gx_drain_token`) |
 | occlusion query (`gnm_write_occlusion_query`) | `0x1477660` | an occlusion query's begin or end: the block reset, a wait, the counter dumps | written as one query token instead, taken as the renderer's own query; checked in the game by the queries it makes |
 | the Gnm packet writers nothing reads (21, below) | `0x1472ed0`-`0x148b610` | each makes room for one packet, writes it and moves the write pointer | twenty written as nothing by default, `prepareFlip`'s reservation as the game's; writing the game's packet, 420,000 generated cases against the game's own code - every byte of both chunks, the write pointer, the return value and the refill's calls - 0 differences (`decomp_gx_dead_packets`); `BBHOST_DECOMP_COMPARE=1` checks every call the game makes: 7.6 million in a three-place session, 0 differences |
 | the Gnm label, wait, inline-data, predication, indirect-buffer and counter writers (12, below) | `0x1473b80`-`0x148b430` | each makes room for one packet - a label when the work before it is done, a wait, data written inline, predication on an occlusion result, the compute ring's call of a command buffer, the draw engine's side of the constant engine's counters - writes it and moves the write pointer | the game's packets, written the same; 240,000 generated cases against the game's own code - every byte of both chunks, the command buffer and its flags, the return value and the refill's calls - 0 differences (`decomp_gx_labels`); `BBHOST_DECOMP_COMPARE=1` checks every call the game makes: 1.3 million in a three-place session (four of the nine called), 0 differences |
@@ -194,7 +239,7 @@ the game's code turning it by the same counts as ours.
 | ExecuteCommandList(s) (`gx_execute_command_list`, `gx_context_execute_command_list`, `gx_execute_command_lists`, `gx_context_execute_command_lists`) | `0x25679a0`, `0x256a7d0`, `0x25679e0`, `0x256a980` | on the immediate context: the deferred passes a list's first targets owe run, the list's spans submitted (one list) or put into the context's own stream (the frame's batches of up to 72), the targets each list ended with taken as bound, the lists emptied and their pages freed | the same test (`decomp_gx_command_list`); in the game every frame's lists, segments and flip, at three places: frames right, 60 fps, CPU inside the run-to-run spread |
 | a segment to the GPU (`gx_command_buffer_close_segment`), and the frame's last with the flip (`gx_command_buffer_flip`, `gx_command_buffer_close_segment_and_flip`, `gx_submit_segment_and_flip`) | `0x2ab0b00`, `0x2aafb30`, `0x2ab0ce0`, `0x2ab0e30` | a command buffer's segment submitted (`sceGnmSubmitCommandBuffers`), after the compute ring's waits when the buffer starts afresh; for the flip, room made for the system's flip packets first, and the segment submitted with the flip (`sceGnmSubmitAndFlipCommandBuffers`, then `sceGnmSubmitDone`) | the same test (`decomp_gx_command_list`); in the game every frame's lists, segments and flip, at three places: frames right, 60 fps, CPU inside the run-to-run spread |
 | the swap chain's present (`gx_swap_chain_present`, `gx_swap_chain_present_frame`) | `0x2ad5dd0`, `0x2ad6e50` | the frame's end on the render thread and its pacing: at most as many flips in flight as there are display buffers (two) - VideoOut's flip status asked and, while the flip that many back has not completed, a wait on the flip event queue - then the display buffer's address, the output merger's end of frame and the copy to the display buffer, the last segment submitted with the flip (mode 2 for a sync interval of 0, 1 otherwise), the count stepped, the block pools' releases taken back, the context's state reset | 10,000 generated cases against the game's own code, VideoOut's status, the event wait and the thread query bound to the test and scripted - the calls, the swap chain and the context, the return value - and three deliberate mistakes caught (`decomp_gx_present`); in the game at three places, on against off: frames right, 60 fps, the command processor and CPU inside the run-to-run spread |
-| CreateBuffer (`gx_create_buffer`) | `0x2565c10` | `ID3D11Device::CreateBuffer` as GX has it: the description checked - the usage against the CPU access, the bind flags and the initial data, misc flags outside what the layer makes, a structured buffer's stride - the resource made (`gx_buffer_create_internal`: its memory, its id, a constant buffer's rename slots, the initial data copied in), and the 0x58-byte holder allocated and filled, or the resource given back when there is no holder | the game's checks and calls, after the host has given back the memory it held past a release whose GPU work has run (engine/gx_resources.cpp); a resource not made for room (the maker's 9) made once more, once, when the host then gives back memory it held, as a hooked creator is called once more; then the GX resource registry is told what was made - where a hook at the method's return told it before - and, with GX's buffers bound by handle (the default, except on an integrated GPU or with tight memory; `BBHOST_GXVK_BUFFERS`, [rendering](rendering.md)), a buffer the host keeps gets its handle in the holder's spare dword at +0x14; the registry hooks the game's method again when ours is not in place. 40,000 generated descriptions against the game's own code - every usage, bind, CPU access and misc flag the creator tests, strides on both sides of each limit, a device half made, allocations that fail - the calls and their arguments, the holder, the out pointer and the return value, the host's entry called once before anything else; 20,000 more whose resource is first not made for room (or refused otherwise), ours the game's creator called twice when the host gave memory back and asked once, right after the maker's answer; eleven deliberate mistakes caught (`decomp_gx_resources`); `BBHOST_DECOMP_COMPARE=1`: 47,709 calls at Central Yharnam, 0 differences |
+| CreateBuffer (`gx_create_buffer`) | `0x2565c10` | `ID3D11Device::CreateBuffer` as GX has it: the description checked - the usage against the CPU access, the bind flags and the initial data, misc flags outside what the layer makes, a structured buffer's stride - the resource made (`gx_buffer_create_internal`: its memory, its id, a constant buffer's rename slots, the initial data copied in), and the 0x58-byte holder allocated and filled, or the resource given back when there is no holder | the game's checks and calls, after the host has given back the memory it held past a release whose GPU work has run (engine/gx_resources.cpp); a resource not made for room (the maker's 9) made once more, once, when the host then gives back memory it held, as a hooked creator is called once more; then the GX resource registry is told what was made - where a hook at the method's return told it before - and, with GX's buffers bound by handle (the default, except with tight memory; `BBHOST_GXVK_BUFFERS`, [rendering](rendering.md)), a buffer the host keeps gets its handle in the holder's spare dword at +0x14; the registry hooks the game's method again when ours is not in place. 40,000 generated descriptions against the game's own code - every usage, bind, CPU access and misc flag the creator tests, strides on both sides of each limit, a device half made, allocations that fail - the calls and their arguments, the holder, the out pointer and the return value, the host's entry called once before anything else; 20,000 more whose resource is first not made for room (or refused otherwise), ours the game's creator called twice when the host gave memory back and asked once, right after the maker's answer; eleven deliberate mistakes caught (`decomp_gx_resources`); `BBHOST_DECOMP_COMPARE=1`: 47,709 calls at Central Yharnam, 0 differences |
 | the water interaction's update and render task (`sub_2677780`, `sub_2677e50`) | `0x2677780`, `0x2677e50` | each frame: the update turns each grid's three height maps round (the oldest becomes the one to write) and hands each water surface the impulses queued for it; the task splats them, runs one wave step (a fixed time each) and builds the normal map the water surfaces read - so the wakes spread at the frame rate. Ours steps on the frame-rate code's whole 1/30 s steps - the effects' own when they step in 1/30 s, so the water and the effects step on the same frames - decided at the update (on the game time where nothing is scheduled, at 30); on the others the update's turn of the maps is undone and the task returns at once, the impulses it handed on waiting for the next step (the next update puts them back in their queue) unless a newer frame's wait there - a wake's effect queues its impulse each time it is drawn, a frame each, so a step takes the latest frame's, one frame's as at 30, not two at 60 and four at 120 - and the surfaces show the last step's water: 30 wave steps a game second at any rate, every frame at 30. In screen-space mode (the default) the grid follows the camera in whole units, so a frame on which the camera's truncated x or z moved steps too, taking its 1/30 s from the next steps (`BBHOST_WATER_GATE=0` steps every frame) | the rule over 20 game seconds at 30, 60, 90, 120 and 144 fps and uneven frames (30 steps a game second, every frame at 30), the camera running through both axes' zero (every frame whose truncated camera moved steps), loads and a standing clock; the update and task over a stand-in manager that turns the maps, hands on the impulses and swaps a resize in as the game's do, at the same rates, in screen-space mode and with a grid a surface: every step reads the two maps the steps before it wrote, in order, the frames between show the last step's, every step takes the latest frame's impulses (a held frame's given up for a newer frame's) and impulses queued only on the frames after steps reach the next, none twice, a resize between steps is read as at 30; on the effects' schedule a step on every whole 1/30 s frame and on no other, and a camera step taking the schedule's next; 18 mutants caught; on Moonside Lake at 60 the game's task ran 4181 times in 4182 frames (60.0 steps a game second) before it |
 | the GX lights' blink (`sub_12a25f0`) | `0x12a25f0` | each GX light's flicker - the map's torches, braziers and candles, the effects' light modules - once a frame with the task step: once its time passes its cycle's length a new cycle begins (a length drawn between the light's shortest and longest from the light's own generator, the time 0), and the factor its colour is scaled by is a triangle over the cycle, high at the ends and low at the middle. The time past the length is dropped, half a frame on average, so above 30 the cycles are shorter: 4.95 a game second at 30 in the Grand Cathedral's boss room, 5.31 at 120. Ours begins a cycle only on a frame that takes a whole effect step (the effects' schedule: every frame at 30, one in four at 120); on the frames between, a light past its cycle's length holds the factor its next cycle begins with (the game's update run on a copy, so the light's generator is left for the next whole step to draw from) while its time moves on. A cycle then lasts what it lasts at 30, a whole number of 1/30 s; within a cycle and on whole steps the update is the game's (`BBHOST_BLINK_HOLD=0`: every frame) | against the game's own update in the loaded eboot: 45,000 updates at 30 the game's bit for bit; 400,000 fuzzed blinks (zeros, denormals, infinities, NaNs) on whole steps and between them, the game's or held with its next cycle's first factor; ten lights (the boss room's torches and braziers, the light modules, a light faster than a frame, a factor far from the game's) beside the same light at 30 over 600 game seconds: cycles begin only on whole steps, one draw each, with 30's lengths and generator; at 60, 90 and 120 all 26,163 cycles last 30's whole steps, 0.52, 0.99 and 1.51 frames held a cycle (at most 1, 2 and 3); at 144 the cycles a game second 0.11% fewer than 30's, with frames up to a fifth long at 120 0.48% fewer, at uncapped's uneven frames (1/240 to 1/30 s) 1.75% fewer - a cycle's time counts from the start of the frame it began on (the game's own way: 7.1% more at 120); 7 mutants caught |
 | the upload heap's pool (`gx_upload_pool_init`) | `0x2aa9b50` | the block pool made over the region GX's device constructor allocates for its upload heap, where every renamed constant buffer, Map rename, ring allocation and draw table comes from: the region 16-byte aligned, its bounds, free bytes and ranges out, its node allocator (0x30-byte nodes in 0xff0-byte blocks of the allocator it is given), its address and free lists, and one node over the whole region; with no node to be had, the node allocator taken down again | the game's calls; first the host is told of the pool and its region and may give the region to use instead - the census learns the heap's bounds there, where a hook at the prologue told it before. 20,000 generated cases against the game's own code - pools and regions at every alignment, regions of every length, a node allocator that gives its block or refuses it, the host's entry absent, keeping the region or giving its own - the pool's bytes, the allocator's and its calls, the return value, and four deliberate mistakes caught; then a pool ours made runs the hand-out, release and reclaim model (`decomp_gx_upload_heap`) |
@@ -241,10 +286,11 @@ writers (`gnm_write_data_inline`, `gnm_write_data_inline_l2`) and
 of each command buffer it runs (`gnm_dispatch_write_indirect_buffer`), and the
 draw engine's side of the constant engine's counters
 (`gnm_increment_de_counter`, `gnm_wait_on_ce_counter`). They write the game's
-packets: the command processor walks them, and records each label as a GPU
-write of the label's memory. As source, each is where a label or a wait
-becomes a command of the command buffer's own host list - the step that lets
-the command processor stop walking the game's command buffers.
+packets, and each puts its label or wait into the command buffer's own host
+list, which is what the command processor runs: it does not walk the game's
+command buffers. The inline data and the predication are in the lists too, so
+that one would be counted as a packet not run and logged: a run through every
+map had none.
 
 GX's methods (`gx/draw.cpp`) are where the game says what it draws, in
 Direct3D 11's terms - the binary names the interfaces it emulates on the
@@ -341,6 +387,28 @@ submits that context's command buffer itself.
 | Function | Address | What it does | Checked |
 |---|---|---|---|
 | the constant update engine's pre-draw flush and post-draw (`gnmx_cue_pre_draw`, `gnmx_cue_post_draw`) | `0x1492e80`, `0x1493150` | before the draw: the pixel shader's input table when a shader changed, each stage in use (pixel and vertex, the geometry pair or the hull pair when the engine's flags say) prefetched and its dirty resources applied, the global table written, the constant and draw engines' counters (the constant engine's wait undone when nothing used it); after it, the draw engine's counter | 10,000 generated cases against the game's own code - the calls and their arguments, every byte of the engine - and three deliberate mistakes caught (`decomp_gnmx_cue`); with the constant engine's writers ours and the game's NOP writer, runs of draws on one constant command buffer, empty or holding a reservation, with the dead packets on and off: the NOP lands on the wait (or the wait stays, the engine used), nothing below the buffer, in a payload or past the write pointer written, ours as the game's - three mistakes caught, among them the wait written as nothing (`decomp_gnmx_cue_ccb`); in the game at three places, on against off: frames right, 60 fps, the command processor and CPU inside the run-to-run spread |
+
+### Main loop (`src/decomp/tasks/`)
+
+| Function | Address | What it does | Checked |
+|---|---|---|---|
+| the walk over the task list (`sub_143d040`) | `0x143d040` | one frame of the game's main loop: a timeline of 76 task groups, always in the same order, each with a queue filled before the walk; it takes the tasks out and calls them one after the other. Ours is that walk with a clock (below), and with points before and after each group for plugins | 100,000 generated lists against the game's own code - every way an entry can be run, queues empty, full and wrapped around, ids without a queue, a walk begun or resumed anywhere, tasks that queue others, move the list's place or set its flags while it runs - the same calls in the same order with the same data and every byte the same after them; six deliberate mistakes caught (`decomp_task_runner`); in the game on a Steam Deck the walk itself takes 0.02 ms a frame, and two runs of ours and two of the game's were level |
+
+FD4's task list is how the engine is put together: the pad, the menus, the
+map with its characters and event scripts, physics, the camera, sound, cloth,
+the drawing and the flip are tasks in named groups
+(`bbhost/engine/sprj/task.hpp` has the names, [plugins](plugins.md#the-points-of-a-frame-v32)
+their order). With the walk as source each group has its time in the log
+([performance](performance.md#reading-it)): what it took a frame, how much of
+that the main thread waited for others, its longest. The frame cap's wait
+comes between two walks, in the game's frame-time manager, and is counted
+apart. A plugin gets its points in the frame from here (`on_task`), instead of
+from hooks on addresses.
+
+The game's walk can be shared by several runners that meet at some entries;
+this game has one, the main thread, and any other goes to the game's own
+version. Ours leaves out one thing: the group's name, made into a string at
+every entry, which nothing in the game reads.
 
 ### Memory (`src/decomp/memory/`)
 
@@ -555,10 +623,10 @@ Switches for a run:
 | `BBHOST_DECOMP_COMPARE=1` | functions with a compare mode run it instead |
 | `BBHOST_GUEST_FALLBACK=1` | the game's image loaded at its fallback address (0x300000000) on Linux too, where Windows always has it (its own address is taken there before the program begins): code that uses a Binary Ninja address without the image's slide reads somewhere else then |
 
-The log says at start how many are ours ("decomp: 203 of 204 functions ours,
-1 the game's"), then names them in parts a log line holds: "decomp: the
+The log says at start how many are ours ("decomp: 224 of 224 functions ours,
+0 the game's"), then names them in parts a log line holds: "decomp: the
 game's (1/1): ..." for those switched off or not placed, then "decomp: ours
-(1/3): ...".
+(1/6): ...".
 
 The command processor runs only the packets the recording side notes as they
 are written (nothing walks the game's command buffers), so the writers that
@@ -644,6 +712,8 @@ differ between the two.
 - **Event-script and talk-script extensions**: the interpreters are source;
   next, plugins adding event instructions and conditions, and talk functions
   and commands, of their own.
+- **The characters' frame**: `WorldChrMan`'s update inside `MoveMapStep`, a
+  few phases over all characters with the work pools between them.
 - **Damage and stamina**: the functions that apply attack params and attribute
   scaling, for balance changes params cannot express - combat stays the game's
   code until there is a decision to take it over.

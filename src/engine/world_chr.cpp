@@ -6,6 +6,7 @@
 #include "engine/addr.h"
 #include "log.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -17,8 +18,8 @@ namespace {
 constexpr std::uint64_t kWorldChrMan = 0x593e878;  // WorldChrMan*
 constexpr std::uint64_t kCameraRoot = 0x593e860;   // the camera owner's root object
 
-std::uint64_t g_slide = 0;
-bool g_ok = false;
+std::uint64_t g_slide = 0;      // written before g_ok, read behind it
+std::atomic<bool> g_ok{false};  // the 1.09 game's image is in: the performance meter's thread asks from the start on
 bool g_warp_enabled = false;  // BBHOST_TEST_WARP=1, or a gameplay plugin the player turned on
 bool g_unlock = false;        // BBHOST_TEST_UNLOCK_LAMPS=1
 
@@ -32,7 +33,7 @@ std::uint64_t ptr(std::uint64_t at) {
     return rd(at, &p) ? p : 0;
 }
 
-std::uint64_t slot(std::uint64_t bn) { return g_ok ? g_slide + (bn - kPreferredGuestSlide) : 0; }
+std::uint64_t slot(std::uint64_t bn) { return g_ok.load(std::memory_order_acquire) ? g_slide + (bn - kPreferredGuestSlide) : 0; }
 
 bool finite3(const float v[3]) { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); }
 
@@ -40,7 +41,7 @@ bool finite3(const float v[3]) { return std::isfinite(v[0]) && std::isfinite(v[1
 
 void world_chr_install(ElfImage* image) {
     g_slide = image->mem.slide;
-    g_ok = image->sha256 == kEboot109Sha256;
+    g_ok.store(image->sha256 == kEboot109Sha256, std::memory_order_release);
     if (const char* e = std::getenv("BBHOST_TEST_WARP"); e && e[0] == '1') {
         g_warp_enabled = true;
         host_log("world: BBHOST_TEST_WARP=1 - plugins may move the player (a test switch)");

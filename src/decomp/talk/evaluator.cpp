@@ -16,7 +16,9 @@
 //   0x82       an int literal
 //   0x83 0xb8  top = machine variable / call argument [top] (no bounds check)
 //   0x84-0x8b  a call with 0-7 arguments: the environment's slot 2 answers it
-//              (no environment: float 0)
+//              (no environment: float 0). The talk scripts' environment has
+//              functions 0 to 62; ours asks the host first for one past them
+//              (decomp/talk/own_calls.h)
 //   0x8c-0x90  + neg - * /      0x91-0x96  < > <= >= == !=
 //   0x97       abs              0x98 0x99  && ||
 //   0x9a-0xa0  == 0, < 0, > 0, <= 0, >= 0, == 0, != 0
@@ -52,9 +54,11 @@
 // used by no script; ours runs the game's own handler for them.
 #include "decomp/talk/evaluator.h"
 
+#include "core/thunk.h"
 #include "core/tls_rewrite.h"
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
+#include "decomp/talk/own_calls.h"
 #include "log.h"
 
 #include <atomic>
@@ -245,6 +249,43 @@ inline void binary(Context* ctx, Op op) {
     op(a, va, vb);
 }
 
+// ---- The functions that are not the game's (decomp/talk/own_calls.h) ----
+
+TalkCallHost g_host;
+using AskFn = GUEST_ABI std::uint32_t (*)(BbTalkCall*);
+AskFn g_ask_function = nullptr;  // ask_function, through a thunk
+GUEST_ABI std::uint32_t ask_function(BbTalkCall* call) { return g_host.function && g_host.function(call); }
+
+constexpr std::size_t kTalkEnvEntity = 0x10;  // the talk scripts' environment: the entity id of the one who talks
+
+bool own_function(Value* r, const void* env, const Call* c) {
+    const std::int32_t id = as_int(&c->v[0]);
+    if (id < kOwnTalkFunctions || !g_ask_function) return false;
+    std::uint64_t vtable;
+    std::memcpy(&vtable, env, 8);
+    if (vtable != game_address(kTalkEnvVtable)) return false;
+    BbTalkValue args[7];
+    BbTalkCall call{};
+    call.size = sizeof call;
+    call.id = id;
+    std::memcpy(&call.entity, static_cast<const std::uint8_t*>(env) + kTalkEnvEntity, 4);
+    call.count = static_cast<std::uint32_t>(c->count - 1);
+    call.args = args;
+    call.result.type = BB_TALK_INT;
+    for (std::uint32_t i = 0; i < call.count; ++i) args[i] = plugin_value(c->v[i + 1]);
+    if (!g_ask_function(&call)) return false;
+    const bool fraction = call.result.type == BB_TALK_FLOAT;
+    r->payload = 0;
+    r->type = fraction ? kFloat : kInt;
+    write_low32(r, fraction ? float_bits(call.result.f) : static_cast<std::uint32_t>(call.result.i));
+    return true;
+}
+
+// The environment's answer to a call, or the host's.
+inline void ask(Value* r, void* env, Call* c, std::uint8_t* machine) {
+    if (!own_function(r, env, c)) reinterpret_cast<Query>((*static_cast<void***>(env))[2])(r, env, c, machine);
+}
+
 // 0x84-0x8b: pop the arguments (the last on top) and the id, ask the
 // environment, push its answer.
 void call(std::uint8_t* machine, Context* ctx, int args) {
@@ -262,7 +303,7 @@ void call(std::uint8_t* machine, Context* ctx, int args) {
     Value r{0, 0, 0};
     void* env = *reinterpret_cast<void**>(machine + kMachineEnv);
     if (env) {
-        reinterpret_cast<Query>((*static_cast<void***>(env))[2])(&r, env, &c, machine);
+        ask(&r, env, &c, machine);
     } else {
         r.type = kFloat;
         write_low32(&r, 0);
@@ -563,7 +604,7 @@ bool same(const Value& a, const Value& b) {
 }
 
 GUEST_ABI Value* record(Value* r, Proxy* self, Call* c, std::uint8_t* machine) {
-    reinterpret_cast<Query>((*static_cast<void***>(self->real))[2])(r, self->real, c, machine);
+    ask(r, self->real, c, machine);
     if (self->log->size() >= kMaxRecorded || c->count < 1 || c->count > 8) {
         self->overflow = true;
         return r;
@@ -715,8 +756,18 @@ void report() {
 }  // namespace
 }  // namespace talk_script
 
+// decomp/talk/commands.cpp has the commands' half.
+void talk_command_host(bool (*command)(BbTalkCall*));
+
+void talk_call_host(const TalkCallHost& host) {
+    talk_script::g_host = host;
+    talk_command_host(host.command);
+}
+bool talk_functions_asked() { return decomp_placed("sub_2b73910") != 0; }
+
 void decomp_talk_evaluator_add() {
     using namespace talk_script;
+    g_ask_function = reinterpret_cast<AskFn>(thunk_wrap(reinterpret_cast<void*>(&ask_function)));
     DecompFunction f{"sub_2b73910", "talk", 0x2b73910, kEntry, sizeof(kEntry), reinterpret_cast<void*>(&evaluate),
                      DecompKind::Leaf, &g_game, reinterpret_cast<void*>(&compare), &g_cmp};
     f.report = &report;

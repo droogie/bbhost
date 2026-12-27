@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 
+#include "host/pad_motors.h"
 #include "host/text_entry.h"
 
 // The DualShock 4 touchpad surface, in its own pixels. This is what
@@ -225,7 +226,7 @@ bool host_text_entry_open();
 // keys held or-ed into the keyboard's as if typed. False when the file holds
 // no key it can play.
 bool host_test_keys_play(const char* path);
-void host_pad_rumble(std::uint8_t small, std::uint8_t large);
+void host_pad_rumble(const PadMotors& motors);
 // A gamepad is open. What the port shows for a button prompt follows it when
 // the setting is on Auto (engine/key_prompts.h).
 bool host_pad_present();

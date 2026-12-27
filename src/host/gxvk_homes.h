@@ -97,11 +97,10 @@
 // (0 / 1 / 2): the homes in host memory on a discrete card under
 // kSmallHomesFreeMiB free or with tight memory, by default; 2 the same in
 // compare mode; 0 the rule before (off there, Windows' run commit on). Unset
-// since v0.2.40 it is 1 under kSmallHomesFreeMiB free and 0 with tight memory
-// (RuleSwitches::tight; a graphics card's by BBHOST_TIGHT_MEMORY=1 alone since
-// v0.2.42): there GX's buffers stay on today's path and the pool's segments
-// with them, so under Windows the run commit would give way to the homes
-// alone. BBHOST_GXVK_HOMES_RATE (0 / 1 / 2): the default at 60
+// since v0.2.40 it is 1 under kSmallHomesFreeMiB free, and since v0.3.0 with
+// tight memory too (RuleSwitches::tight; a graphics card's by
+// BBHOST_TIGHT_MEMORY=1 alone since v0.2.42), where GX's buffers are bound by
+// handle in place beside them. BBHOST_GXVK_HOMES_RATE (0 / 1 / 2): the default at 60
 // fps and below where the run commit is not on by the platform's default
 // (Linux) - 1, on, unset since v0.2.40; 0 the rule before (above 60 only); 2
 // compare there. _APU unset is 1 on an integrated GPU (unset_for: a smaller
@@ -130,7 +129,7 @@ Mode env_mode();
 // kSmallHomesFreeMiB or more free at the start (the device rule above: no
 // tight memory) - and since v0.2.40 a discrete card with less
 // free, its homes in host memory (BBHOST_GXVK_HOMES_SMALL unset or 1; with tight
-// memory only at 1), and an integrated GPU (BBHOST_GXVK_HOMES_APU unset or 1: a
+// memory unset since v0.3.0), and an integrated GPU (BBHOST_GXVK_HOMES_APU unset or 1: a
 // smaller one since v0.2.40 and v0.2.42, one with room since v0.2.42) - with the pool's threads from the process's
 // CPUs (host/gxvk_lists.h pool_threads_for: two from 16 hardware threads, one
 // from 6, none under 6 - the homes alone there), and a frame rate above 60 (a
@@ -241,9 +240,11 @@ struct RuleSwitches {
 // slowest frames and the process's CPU within their run-to-run noise) - _SMALL 1 since v0.2.40 under
 // kSmallHomesFreeMiB free - a 4 GB card acted out (BBHOST_TEST_VRAM_MB=2950, 1080p) ran 1.9-2.7% faster uncapped on an
 // RTX 4070 under Linux and 1.6% faster on an RTX 3070 Ti Laptop GPU under Windows (against the run commit), level at 60
-// on both - and 0 with tight memory, which that act-out was not (BBHOST_TIGHT_MEMORY=1 acts it out) - and _APU 0 but on
-// an integrated GPU (unset_for).
-constexpr RuleSwitches kRuleSwitchesUnset{1, 0, 1, 0};
+// on both - and 1 with tight memory since v0.3.0, GX's buffers by handle where the game keeps them beside it (host/gxvk.h):
+// the same laptop's RTX 3070 Ti acted out as such a card (BBHOST_TIGHT_MEMORY=1 BBHOST_TEST_VRAM_MB=3245, 1080p, uncapped)
+// ran 2.0, 1.8, 4.6 and 0.4% faster than on the path before, the run commit's, at four places - and _APU 0 but on an
+// integrated GPU (unset_for).
+constexpr RuleSwitches kRuleSwitchesUnset{1, 0, 1, 1};
 // The switches unset on a device: kRuleSwitchesUnset, with _APU 1 on an integrated GPU: on a smaller one - under 8 GiB
 // of video memory, or tight: its homes in host memory, settled by the CPU (BBHOST_GXVK_HOMES_FLUSH unset) - under Linux
 // since v0.2.40 and under Windows since v0.2.42; on one with room, its homes device-local, since v0.2.42.
@@ -272,8 +273,8 @@ constexpr int rule_switch_value(const char* text, int unset) {
     return text[0] == '1' ? 1 : text[0] == '2' ? 2 : 0;
 }
 // The switches from their variables' texts (BBHOST_GXVK_HOMES_RATE, _APU, _SMALL; null when unset): each unset its
-// `unset` value (kRuleSwitchesUnset, or the device's: unset_for), _SMALL's for both of its setups - so unset it lets in
-// small video memory alone, and set it says for tight memory too.
+// `unset` value (kRuleSwitchesUnset, or the device's: unset_for), _SMALL's for both of its setups, small video memory and
+// tight memory.
 constexpr RuleSwitches rule_switches(const char* rate, const char* apu, const char* small, const RuleSwitches& unset = kRuleSwitchesUnset) {
     RuleSwitches s;
     s.rate = rule_switch_value(rate, unset.rate);
@@ -326,7 +327,7 @@ constexpr unsigned default_off_at(const DeviceInfo& d, bool budget_given, int fp
 }
 
 // Whether the device is one whose GX buffers can be on today's path beside the homes (host/memory_policy.h: tight
-// memory; a smaller integrated GPU with BBHOST_GXVK_BUFFERS=0): where they are, the pool's segments stay off with the homes
+// memory or a smaller integrated GPU, with BBHOST_GXVK_BUFFERS=0): where they are, the pool's segments stay off with the homes
 // on - its list mode stops at every vertex record no GX buffer's handle binds - and so does the part machinery they need
 // (gpu.cpp, homes_decide).
 constexpr bool device_keeps_buffers(const DeviceInfo& d) { return (d.integrated && !d.integrated_room) || d.tight; }

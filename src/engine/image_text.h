@@ -16,6 +16,7 @@
 #include <string>
 
 struct ElfImage;
+class ImageChanges;
 
 struct ImageText {
     std::uint64_t at = 0;  // the game's string, by its ELF address
@@ -30,4 +31,5 @@ struct ImageTextResult {
     std::size_t rejected = 0;      // not in the image's read-only data, empty, or no room left
 };
 
-ImageTextResult image_replace_text(ElfImage* image, const ImageText* items, std::size_t count);
+// `changes`: the references as they were are noted there (engine/image_changes.h).
+ImageTextResult image_replace_text(ElfImage* image, const ImageText* items, std::size_t count, ImageChanges* changes = nullptr);
