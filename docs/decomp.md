@@ -19,11 +19,11 @@ with the functions added since):
 
 | | Functions |
 |---|---|
-| Rewritten as source, on the decomp list (`src/decomp/`) | 228, of which a default run places 225 |
+| Rewritten as source, on the decomp list (`src/decomp/`) | 229, of which a default run places 226 |
 | Others whose first instructions lead into bbhost (hooks of GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus; four functions replaced before the list existed) | 166 |
-| **Rewritten or hooked at the entry** | **391** |
+| **Rewritten or hooked at the entry** | **392** |
 | With a byte changed further in only (redirected calls, byte patches) | 116; 196 at 60 fps |
-| **With any code byte changed** | **507; 590 at 60 fps** |
+| **With any code byte changed** | **508; 591 at 60 fps** |
 | The game's own code | everything else |
 
 The TLS rewrite also changes one instruction at each of 17,127 sites in about
@@ -660,7 +660,7 @@ Switches for a run:
 | `BBHOST_DECOMP_COMPARE=1` | functions with a compare mode run it instead |
 | `BBHOST_GUEST_FALLBACK=1` | the game's image loaded at its fallback address (0x300000000) on Linux too, where Windows always has it (its own address is taken there before the program begins): code that uses a Binary Ninja address without the image's slide reads somewhere else then |
 
-The log says at start how many are ours ("decomp: 225 of 225 functions ours,
+The log says at start how many are ours ("decomp: 226 of 226 functions ours,
 0 the game's"), then names them in parts a log line holds: "decomp: the
 game's (1/1): ..." for those switched off or not placed, then "decomp: ours
 (1/6): ...".
