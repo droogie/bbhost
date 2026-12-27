@@ -310,13 +310,13 @@ Setting g_set[kSettingCount] = {
      "At 60 or below the game also keeps to your display's refresh rate, so keep Frame rate at or under it. "
      "Uncapped (Display-Limited) runs Delta time. With other players in your world the game keeps real time. Changes at once.",
      false},
-    // The frame clock (engine/frame_clock.h), experimental and off by default:
-    // what the frame rate otherwise sets once for the rate chosen at start
-    // follows each frame's own length. Read once as the game starts
-    // (engine/frame_rate.cpp, config_frame_clock): bbhost.toml's [video]
+    // The frame clock (engine/frame_clock.h says what the setting decides), on
+    // by default since 2026-12-27; Off is the way back. Read once as the game
+    // starts (engine/frame_rate.cpp, config_frame_clock): bbhost.toml's [video]
     // frame_clock is its default, BBHOST_FRAME_CLOCK=0|1 wins over both.
-    {"frame_clock", "Native frame clock (experimental)", {"Off", "On"}, 0,
-     "Requires a restart. Timing follows each frame's real length, for PCs that do not hold their chosen frame rate.",
+    {"frame_clock", "Native frame clock", {"Off", "On"}, 1,
+     "Requires a restart. On (the default): loading screens go by each frame's real length too, and a game started at 30 fps "
+     "follows a higher Frame rate in full as soon as you choose it. Off is the older way, kept in case something looks wrong.",
      true},
     // How the effects keep time above 30 fps (engine/frame_rate.cpp), read
     // as the game starts and set again when it changes (frame_rate_retime):
@@ -1631,8 +1631,10 @@ void apply(int id) {
 // default None (2026-12-18); an older file's Auto, the default it was saved
 // under, reads as None. 10: the patch Disable Camera Auto Rotation via
 // Movement left the list (2026-12-21); a bbhost.toml that had it on reads as
-// Camera auto-rotate Off under an older file.
-constexpr int kOptionsVersion = 10;
+// Camera auto-rotate Off under an older file. 11: the Native frame clock's
+// default On (2026-12-27); an older file's Off, the default it was saved
+// under, reads as On.
+constexpr int kOptionsVersion = 11;
 
 void save() {
     if (!g_dirty) {
@@ -1884,6 +1886,17 @@ void retired_patches_read(int file_version, bool text_scale_saved) {
     g_dirty = true;
     save();
 }
+
+// Before version 11 the Native frame clock was off by default, and every save
+// wrote it: an older file's Off reads as today's default - which a bbhost.toml
+// that says frame_clock = false keeps at Off.
+void older_frame_clock_read(int file_version) {
+    const auto id = static_cast<std::size_t>(kFrameClock);
+    if (file_version >= 11 || !g_saved[id] || g_set[id].index != 0 || g_default_index[id] != 1) return;
+    g_set[id].index = 1;
+    g_dirty = true;
+    host_log("options: Native frame clock Off from an older file reads as On, the default since 2026-12-27");
+}
 }  // namespace
 
 void host_options_load() {
@@ -1935,7 +1948,7 @@ void host_options_load() {
         if (mode != cap) host_log("options: video.fps_cap = %d is not a frame rate; %d", cap, mode);
         g_set[kFrameCap].index = std::max(0, fps_index(mode));
     }
-    // video.frame_clock is the Native frame clock's default (off).
+    // video.frame_clock is the Native frame clock's default (on).
     g_set[kFrameClock].index = config().frame_clock ? 1 : 0;
     // video.effect_steps is Effect timing's when it is one of its choices ("60"
     // reads as 60 a second, auto's 60 above 30); another value (a number of
@@ -2130,6 +2143,7 @@ void host_options_load() {
             g_dirty = true;
             host_log("options: Overlays Auto from an older file reads as None, the default since 2026-12-18");
         }
+        older_frame_clock_read(file_version);
         // Before version 7 Window mode's Fullscreen was borderless: it is
         // Borderless now, and Fullscreen the exclusive mode.
         if (file_version < 7 && window_mode_val == "Fullscreen") {
@@ -3572,15 +3586,16 @@ void host_options_save_now() {
 
 int host_options_selftest(const std::string& dir) {
     // An options file as v0.2.31 wrote it, Character motion at Off (then
-    // called Velocity map) and one other setting away from its default - and
-    // the Debug camera on, a setting that is gone.
+    // called Velocity map) and one other setting away from its default, the
+    // Native frame clock at the Off that was its default - and the Debug camera
+    // on, a setting that is gone.
     const std::string path = dir + "/bbhost-options.toml";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     {
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         f << "# bbhost PC port options. Written by the options screen (F10).\n[options]\nversion = \"8\"\n"
-             "char_motion = \"Velocity map\"\ndebug_camera = \"On\"\nssr_quality = \"Half\"\n";
+             "char_motion = \"Velocity map\"\ndebug_camera = \"On\"\nssr_quality = \"Half\"\nframe_clock = \"Off\"\n";
         if (!f) {
             std::printf("options selftest: cannot write %s\n", path.c_str());
             return 1;
@@ -3604,6 +3619,8 @@ int host_options_selftest(const std::string& dir) {
     check(host_opt_saved("char_motion"), "as the player's own choice");
     check(!host_settings_ref().char_motion, "with the characters' capture off");
     check(host_opt_index("ssr_quality") == 1, "the file's other setting reads as saved (ssr_quality Half)");
+    check(host_opt_default_index("frame_clock") == 1 && host_opt_index("frame_clock") == 1 && host_settings_ref().frame_clock,
+          "the Native frame clock's Off, its default when the file was written, reads as On");
     host_options_save_now();
     std::ifstream in(path);  // text: the file is written as text (CRLF on Windows)
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -3611,6 +3628,17 @@ int host_options_selftest(const std::string& dir) {
     check(text.find("Velocity map") == std::string::npos, "with no Velocity map left in the file");
     check(text.find("\nssr_quality = \"Half\"\n") != std::string::npos, "and ssr_quality = \"Half\" kept");
     check(text.find("debug_camera") == std::string::npos, "and the Debug camera's line, a setting that is gone, left out");
+    check(text.find("\nframe_clock = \"On\"\n") != std::string::npos, "and frame_clock = \"On\"");
+    // Off in a file written since is the player's own, and an older file's where bbhost.toml turns it off.
+    g_set[kFrameClock].index = 0;
+    older_frame_clock_read(11);
+    check(g_set[kFrameClock].index == 0, "a Native frame clock set to Off since stays Off");
+    g_default_index[static_cast<std::size_t>(kFrameClock)] = 0;
+    older_frame_clock_read(10);
+    check(g_set[kFrameClock].index == 0, "and an older file's where bbhost.toml says frame_clock = false");
+    g_default_index[static_cast<std::size_t>(kFrameClock)] = 1;
+    older_frame_clock_read(10);
+    check(g_set[kFrameClock].index == 1, "an older file's reads as On else");
     // A patch that became a setting: read once, by a file (or none) from before the version that made it one.
     config_value_set("patches.disable-camera-auto-rotation", "true");
     g_set[kCamAutoRotate].index = 1;

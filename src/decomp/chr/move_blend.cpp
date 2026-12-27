@@ -36,10 +36,11 @@
 //
 // A leaf: entered straight from the game's code, ours runs the game's
 // generate through the trampoline and touches only what it left there. On the
-// list where the frame clock is published (every converted rate); at a frame
-// of 1/30 or longer, and at the game's own 30, the game's motion stays.
-// BBHOST_MOVE_BLEND_STEP=0 leaves it off. BBHOST_DECOMP_COMPARE=1 also blends
-// every motion with the game's weight and compares it with the game's.
+// list at every rate - with the Native frame clock setting off, at a converted
+// one only (engine/frame_clock.h); at a frame of 1/30 or longer, and at the
+// game's own 30, the game's motion stays. BBHOST_MOVE_BLEND_STEP=0 leaves it
+// off. BBHOST_DECOMP_COMPARE=1 also blends every motion with the game's weight
+// and compares it with the game's.
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
 #include "engine/frame_clock.h"
@@ -242,8 +243,8 @@ bool move_blend_body_ok(const std::uint8_t* entry) {
 }
 
 void decomp_chr_move_blend_add() {
-    // Where the clock is published - a converted rate by default, every rate
-    // with the clock on - and not with BBHOST_MOVE_BLEND_STEP=0.
+    // At every rate, with the clock's setting off where it is published (a
+    // converted rate) - and not with BBHOST_MOVE_BLEND_STEP=0.
     const char* e = std::getenv("BBHOST_MOVE_BLEND_STEP");
     if ((!frame_clock::on() && !frame_clock::publishing()) || (e && e[0] == '0')) return;
     const char* c = std::getenv("BBHOST_DECOMP_COMPARE");

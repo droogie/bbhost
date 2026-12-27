@@ -2085,7 +2085,8 @@ if(UNIX)
   # An older options file read and written back by bbhost itself
   # (host/options.h host_options_selftest), in a folder of its own: Character
   # motion's Velocity map, Off's name until 2026-11-10, reads as Off and is
-  # written back as Off.
+  # written back as Off, and the Native frame clock's Off of the time it was
+  # the default reads as On.
   add_test(NAME options_file_test COMMAND bbhost --options-selftest ${CMAKE_BINARY_DIR}/options-selftest)
   set_tests_properties(options_file_test PROPERTIES TIMEOUT 60)
   add_executable(gcn_wave_test tests/gcn_wave_test.cpp)

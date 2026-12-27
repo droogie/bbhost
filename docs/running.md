@@ -716,10 +716,10 @@ the same speed at every rate (`engine/frame_rate.cpp`, from Kyo's FPS++ lists
 and yogesh1239's high-FPS fixes). The play time adds each frame's milliseconds
 with the fractions kept (the game drops them: its clock ran 4% slow at 60 and
 120). The effects - fire, lamps', candles' and braziers' flicker, blood,
-magic, every effect the game's effect manager runs - step in whole 1/30 s
-above 30 by default, as many times a second as at 30 (every other frame at
-60, every fourth at 120), the flicker keeping the cadence the game has at 30
-(the Effect timing setting, below, chooses others). The wind
+magic, every effect the game's effect manager runs - step in whole 1/60 s
+above 30 by default (every frame at 60, every other at 120), so their flicker
+runs twice as fast as the game's own at 30; the Effect timing setting, below,
+has that and others. The wind
 that sways grass and trees moves every frame at 30's pace: the game steps it a
 fixed 1/60 s each 1/30 s frame, so above 30 it takes half each frame's step,
 and its bend keeps the game's weight of 1/60 (`engine/wind_pace.h`;
@@ -882,22 +882,23 @@ order a session's characters are sent in goes by the same number.
 `BBHOST_DISTANT_CHARACTERS=0` or `=1` stands in for the setting for a run; the
 log's `characters:` line says which way it is.
 
-The native frame clock (experimental, off by default: Native frame clock
-(experimental) under F9's Frame rate, or the same switch on the setup
-window's Game page; it applies when the game starts) converts each frame,
-from that frame's own length, the few values the frame rate otherwise sets
-once for the rate chosen at start that the list above leaves to it:
-- YEBIS's lens simulation takes each frame's rate, above 60 too
-  (`BBHOST_LENS_BLUR_RATE=0` keeps 60's);
-- the physics worlds' two step hints keep the game's 1/30
-  (`BBHOST_PHYSICS_HINTS=0` for the rate's).
+The native frame clock (Native frame clock under F9's Frame rate, or the same
+switch on the setup window's Game page; on by default, and it applies when the
+game starts) decides two things beside that list:
+- a loading screen's frames, which run as fast as the PC makes them, count as
+  the frames they are; with it off, the values that follow the frame's seconds
+  take at least one frame of the frame rate there;
+- what the list counts by game time is in place at the game's own 30 as well,
+  where it changes nothing, so a game started at 30 follows a higher frame
+  rate in full as soon as you choose it; with it off, the ghosts, the
+  character sync, the ragdolls and the moves follow each frame from the next
+  start only.
 
-With it on, the values that follow the frame's seconds also take the game's
-step itself, a loading screen's included. `[video] frame_clock = true` in
-bbhost.toml is the switch's default (what F9 or the setup window saves wins
-over it, as with `fps_cap`), and `BBHOST_FRAME_CLOCK=1` or `=0` overrides both
-for a run; the log's `frame rate: the frame clock is on (...)` line names what
-turned it on. `BBHOST_SOUND_CENSUS=1` (a test
+`[video] frame_clock = false` in bbhost.toml makes Off the default (what F9 or
+the setup window saves wins over it, as with `fps_cap`), and
+`BBHOST_FRAME_CLOCK=1` or `=0` overrides both for a run; the log's `frame rate:
+the frame clock is on (...)` line, or `is off (...)`, names what decided.
+`BBHOST_SOUND_CENSUS=1` (a test
 switch, at any rate) counts the sound thread's passes against the frames in
 the 300-flip report: how many frames began between one pass and the next.
 

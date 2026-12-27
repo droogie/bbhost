@@ -360,7 +360,7 @@ int main() {
         CHECK(is(config_effect_timing(120, "fps", false), "30", "bbhost.toml's [video] effect_steps"));
         unsetenv("BBHOST_SFX_STEP");
     }
-    // [video] frame_clock: the Native frame clock setting's default - off when
+    // [video] frame_clock: the Native frame clock setting's default - on when
     // the file has no such key, true or false as written - and
     // config_frame_clock: the setting (the options file's when it holds one,
     // else that default), BBHOST_FRAME_CLOCK=1 or 0 over it either way, and
@@ -369,8 +369,12 @@ int main() {
         unsetenv("BBHOST_FRAME_CLOCK");
         const char* from = nullptr;
         HostConfig c = load("[player]\nname = \"Hunter\"\n");
+        CHECK(c.frame_clock);
+        CHECK(config_frame_clock(c.frame_clock, false, &from) && std::string(from) == "the default");
+        c = load("[video]\nframe_clock = 0\n");
         CHECK(!c.frame_clock);
-        CHECK(!config_frame_clock(c.frame_clock, false, &from) && std::string(from) == "the default");
+        c = load("[video]\nframe_clock = 1\n");
+        CHECK(c.frame_clock);
         c = load("[video]\nframe_clock = true\n");
         CHECK(c.frame_clock);
         CHECK(config_frame_clock(c.frame_clock, false, &from) && std::string(from) == "bbhost.toml's [video] frame_clock");

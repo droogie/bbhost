@@ -176,7 +176,7 @@ void apply_values(const std::map<std::string, std::string>& kv, HostConfig* c) {
     num("video.vblank_hz", &c->vblank_hz);
     {
         auto it = kv.find("video.frame_clock");
-        if (it != kv.end()) c->frame_clock = it->second == "true" || it->second == "1";
+        if (it != kv.end()) c->frame_clock = !(it->second == "false" || it->second == "0");
     }
     {
         auto it = kv.find("startup.setup_window");

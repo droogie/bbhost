@@ -19,9 +19,9 @@
 //     module handed the packet every frame; the game's own sync unconverted
 //     at 120 sends 4 times as often.
 // Each of the source's mutants caught; the function's bytes the ones ours
-// runs around; and the list takes it where the frame clock is published - by
-// default at a converted rate, at every rate with the clock on - unless
-// BBHOST_CHR_SYNC_STEP=0. Skips without the 1.09 eboot.
+// runs around; and the list takes it with the frame clock's setting on at
+// every rate, with it off where the clock is published (a converted rate),
+// unless BBHOST_CHR_SYNC_STEP=0. Skips without the 1.09 eboot.
 #define DECOMP_CHR_SYNC_MUTANTS
 int g_chr_sync_mutant = 0;
 #include "decomp/chr/chr_sync.cpp"
@@ -342,9 +342,9 @@ int main(int argc, char** argv) {
     eboot_kit::stub(kStringInit, reinterpret_cast<const void*>(&string_init));
     eboot_kit::stub(kSetting, reinterpret_cast<const void*>(&setting_lookup));
     g_game = eboot_kit::fn<Sync>(kSync);
-    // On the list where the clock is published - by default at a converted
-    // rate (publishing), at every rate with the clock on - unless its own
-    // switch is 0; the game's own at 30 with the clock off.
+    // On the list with the clock's setting on, and with it off where the clock
+    // is published (a converted rate) - unless its own switch is 0; the game's
+    // own at 30 with the setting off.
     for (int clock = 0; clock < 2; ++clock) {
         for (int pub = 0; pub < 2; ++pub) {
             for (int sw = 0; sw < 3; ++sw) {

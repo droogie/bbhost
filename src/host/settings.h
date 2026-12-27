@@ -33,9 +33,9 @@ struct HostSettings {
     // Discord Rich Presence (host/discord_presence.h).
     bool discord_presence = true;
     int frame_cap = 30;   // the game's frame rate (engine/frame_rate.h): 10 to 960; 0 is Display-Limited (the display's rate)
-    // The Native frame clock (experimental, off): read once as the game starts
+    // The Native frame clock: read once as the game starts
     // (engine/frame_rate.cpp, config_frame_clock; BBHOST_FRAME_CLOCK=0|1 wins).
-    bool frame_clock = false;
+    bool frame_clock = true;
     // Effect timing's choice as the frame rate reads it: "smooth", "30", "auto"
     // or "fps" (core/config.h's config_effect_timing), read once as the game
     // starts; null until the options are loaded.

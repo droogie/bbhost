@@ -24,9 +24,9 @@
 //     time within a frame's move of 30's - and the replay at its end at 30's
 //     time; the game's own update unconverted at 120 runs 4 times as fast.
 // Each of the source's mutants caught; the function's bytes the ones ours
-// runs around; and the list takes it where the frame clock is published - by
-// default at a converted rate, at every rate with the clock on - unless
-// BBHOST_REPLAY_STEP=0. Skips without the 1.09 eboot.
+// runs around; and the list takes it with the frame clock's setting on at
+// every rate, with it off where the clock is published (a converted rate),
+// unless BBHOST_REPLAY_STEP=0. Skips without the 1.09 eboot.
 #define DECOMP_CHR_REPLAY_MANIPULATOR_MUTANTS
 int g_replay_manipulator_mutant = 0;
 #include "decomp/chr/replay_manipulator.cpp"
@@ -491,9 +491,9 @@ int main(int argc, char** argv) {
     eboot_kit::stub(kSubLookup, reinterpret_cast<const void*>(&lookup_recorder));
     eboot_kit::stub(kSubAdd, reinterpret_cast<const void*>(&add_recorder));
     g_game = eboot_kit::fn<Update>(kUpdate);
-    // On the list where the clock is published - by default at a converted
-    // rate (publishing), at every rate with the clock on - unless its own
-    // switch is 0; the game's own at 30 with the clock off.
+    // On the list with the clock's setting on, and with it off where the clock
+    // is published (a converted rate) - unless its own switch is 0; the game's
+    // own at 30 with the setting off.
     for (int clock = 0; clock < 2; ++clock) {
         for (int pub = 0; pub < 2; ++pub) {
             for (int sw = 0; sw < 3; ++sw) {

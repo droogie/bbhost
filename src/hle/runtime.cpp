@@ -446,9 +446,8 @@ void hle_patch_guest(ElfImage* image) {
     // A fresh block of the draw tables a 0-byte request took is held, not free
     // (decomp/gx/pool_check.h); BBHOST_GX_POOL_HELD=0 leaves it reading 0.
     decomp_gx_pool_held_install(image);
-    // After the list: with the frame clock on, the frame rate's values a decomp
-    // converts every frame keep the game's only where that decomp is in place
-    // (engine/frame_rate.h).
+    // After the list: the frame rate's values a decomp converts every frame
+    // keep the game's only where that decomp is in place (engine/frame_rate.h).
     frame_rate_install_late(image);
     // After the list: GX's CreateBuffer tells the registry itself when it is
     // ours, else it is hooked (engine/gx_resources.h).

@@ -127,7 +127,7 @@ bool place(ElfImage* image, int mode) {
 
 bool sound_wake_install(ElfImage* image) {
     if (!place(image, kWake)) return false;
-    host_log("sound: the sound thread is woken once a frame (the frame clock): a pass for each frame's requests at any frame "
+    host_log("sound: the sound thread is woken once a frame: a pass for each frame's requests at any frame "
              "rate, the game's own sleep the longest it waits (engine/sound_wake.h)");
     return true;
 }

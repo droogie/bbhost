@@ -50,8 +50,8 @@ u64 effect() { return load<u64>(game_address(kSinglePostEffect)); }
 // the register on as it came; the game's entry clears them itself.
 u32 low_byte(u32 reg) { return static_cast<u8>(reg); }
 
-// With the frame clock on, the effect's elapsed time follows it
-// (ppfx_sub_fb2800); decomp_yebis_ppfx_setters_add sets it.
+// The effect's elapsed time follows the frame clock (ppfx_sub_fb2800);
+// decomp_yebis_ppfx_setters_add sets it.
 bool g_yebis_step = false;
 
 }  // namespace
@@ -400,12 +400,12 @@ DECOMP_LEAF u64 ppfx_sub_fb27e0(u64 /*context*/, u64 matrix, u32 flag) {
 // which the eye adaptation and the afterimage decays read. Its one caller, the
 // flip pass (0x25d7e56), hands it the post-process context's +4 every frame,
 // set once, at the context's initialisation (0x25df516): the game's 1/60, half
-// a 30 fps frame, which the frame-rate code makes half a frame of the rate
-// chosen at start. With the frame clock on (BBHOST_FRAME_CLOCK=1) it keeps
-// the game's 1/60 (engine/frame_rate.cpp, kHandedOver), and ours stores it as
-// that many 30 fps frames of this one (engine/frame_clock.h): the game's own
-// 1/60 at 30, half that at 60, and the frame's own share at any frame length.
-// Off, or with BBHOST_YEBIS_STEP=0, the value as handed.
+// a 30 fps frame. It keeps that at every rate (engine/frame_rate.cpp,
+// kHandedOver), and ours stores it as that many 30 fps frames of this one
+// (engine/frame_clock.h): the game's own 1/60 at 30, half that at 60, and the
+// frame's own share at any frame length. With BBHOST_YEBIS_STEP=0 the
+// frame-rate code makes it half a frame of the rate chosen at start, and ours
+// stores the value as handed.
 DECOMP_LEAF u64 ppfx_sub_fb2800(u64 /*context*/, float value) {
     const float frames = frame_clock::frames30();
     store<float>(effect() + 0x6ac, !g_yebis_step || frames == 1.0f || MUTANT(8) ? value : value * frames);
@@ -524,7 +524,7 @@ constexpr u8 kEntry_fb37f0[] = {0x48, 0x8b, 0x3d, 0xd9, 0x26, 0x8b, 0x04};
 
 void decomp_yebis_ppfx_setters_add() {
     const char* e = std::getenv("BBHOST_YEBIS_STEP");
-    // By default, the clock on or off (engine/frame_rate.cpp's kHandedOver): the step passes the game's value through
+    // Whatever the clock's setting says (engine/frame_rate.cpp's kHandedOver): the step passes the game's value through
     // where nothing publishes a frame (the game's own 30), so nothing asks the clock here - it is not yet published
     // when a game started at 30 is converted later.
     g_yebis_step = !(e && e[0] == '0');

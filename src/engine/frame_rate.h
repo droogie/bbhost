@@ -64,9 +64,9 @@ struct ElfImage;
 
 void frame_rate_install(ElfImage* image);
 
-// After the decomp list is placed (hle/runtime.cpp): with the frame clock on, a
-// value handed back to a decomp that is not in place takes the rate's value at
-// start after all (frame_rate.cpp, kHandedOver).
+// After the decomp list is placed (hle/runtime.cpp): a value handed back to a
+// decomp that is not in place takes the rate's value at start after all
+// (frame_rate.cpp, kHandedOver).
 void frame_rate_install_late(ElfImage* image);
 
 // The pace the game runs at: 30, or the rate it was converted to (one of the
