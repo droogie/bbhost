@@ -58,9 +58,6 @@ struct GxResourceInfo {
     // wrote it (the words' hash): one T#, one id, never reused for other words.
     std::uint32_t view_id = 0;
     std::uint64_t view_words = 0;
-    // The census of BBHOST_TEX_NODATA=census: a texture made without data, its memory's hash (gx_memory_hash) as it
-    // was made - what the texture cache compares at its first upload; 0 otherwise.
-    std::uint64_t nodata_hash = 0;
     // A texture made with data from a TPF: its entry's name and the pack it is in (texture_origin's names, by
     // texture_name_of); 0 when not known.
     std::uint32_t name = 0;
@@ -68,11 +65,6 @@ struct GxResourceInfo {
 // D3D11_BIND_DEPTH_STENCIL: drawn into and cleared as depth, and nothing without it ever is (the game's and YEBIS's
 // textures alike).
 inline bool gx_bound_as_depth(const GxResourceInfo& r) { return (r.bind & 0x40) != 0; }
-// A sampled hash of guest memory [va, va + bytes): whole up to 256 KiB, else 4096 runs of 64 bytes spread over it. Never
-// 0; 0 when not mapped.
-std::uint64_t gx_memory_hash(std::uint64_t va, std::uint64_t bytes);
-// BBHOST_TEX_NODATA=census: the registry hashes textures made without data as they are made.
-bool gx_nodata_census();
 // A guest address as Binary Ninja shows it (the preferred slide).
 std::uint64_t gx_guest_to_bn(std::uint64_t va);
 

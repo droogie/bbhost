@@ -627,13 +627,12 @@ ahead; the exit report counts those waits at loading screens and in play,
 with the longest of each, and the log names the first few. A write on the
 texture's pages alone - a neighbour's - is not waited for. A texture made without data is not uploaded from the memory under it,
 which holds nothing of its own - often an older target's pixels: its image is
-cleared to zero, or takes a target drawn there at its size and format
-(`BBHOST_TEX_NODATA=upload` reads the memory as before, `census` counts what
-not reading it would change). Cleared by GX before its first use it is a target,
-as above; where that use is a shader's store or an upload, which go to the
-texture's own image, the clears run on that. A texture known by its GX resource is not
-hashed: only GX's calls change it (`BBHOST_TEX_IDENTITY_HASH=1` hashes it, with
-the check one refresh in 64 makes that its memory has not changed otherwise).
+cleared to zero, or takes a target drawn there at its size and format. Cleared
+by GX before its first use it is a target, as above; where that use is a
+shader's store or an upload, which go to the texture's own image, the clears run
+on that. A texture known by its GX resource is not hashed: only GX's calls
+change it (`BBHOST_TEX_IDENTITY_HASH=1` hashes it, with the check one refresh in
+64 makes that its memory has not changed otherwise).
 The textures the game loads keep the name of their entry in the texture pack
 and the pack's, which F12's texture list shows; `BBHOST_TEX_DUMP=<folder>`
 writes each as a DDS file there as it is detiled, by those names.

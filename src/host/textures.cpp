@@ -1470,10 +1470,8 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
     // re-upload of one but the 10 a GX write explained found its memory as it
     // was (5,200, from the game's copies releasing the pages around theirs).
     sf.watch.owner = kWatchOwnerTexture;
-    // The census (BBHOST_TEX_NODATA=census) watches a texture made without data all the same: a CPU write to it
-    // that no GX call explains is what not uploading it would lose (census_upload names the writers).
-    sf.watched = !sf.gpu_written && (!by_identity(sf) || (sf.nodata && gx_nodata_census())) && write_watch_enabled() &&
-                 now_ms() >= sf.watch_pause_until_ms && hle_kernel_write_watch(sf.base, sf.total_src, sf.watch);
+    sf.watched = !sf.gpu_written && !by_identity(sf) && write_watch_enabled() && now_ms() >= sf.watch_pause_until_ms &&
+                 hle_kernel_write_watch(sf.base, sf.total_src, sf.watch);
     if (!sf.watched && !sf.gpu_written && by_identity(sf)) g_unwatched_uploads.fetch_add(1, std::memory_order_relaxed);
     if (!first && sf.base == tex_probe_base()) {
         static std::atomic<int> logs{0};
@@ -3291,28 +3289,15 @@ void textures_follow_quality_locked() {
 std::atomic<std::uint64_t> g_view_other_gen{0}, g_view_other_gen_kept{0}, g_view_other_gen_adopted{0};
 void own_image_clears_locked(Surface& sf, std::uint32_t gen);  // below, beside float_clearable
 void take_pending_updates_locked(const Surface& sf);  // below, after own_image_clears_locked
-// BBHOST_TEX_NODATA: the first content of a new surface made for a GX texture created without data and not
-// mapped since (a target, a texture a shader or a copy fills, YEBIS's glare levels).
-// skip (the default) - no upload: its memory holds nothing of the texture's (D3D11's meaning: undefined until
-//   written), and an upload read whatever lay there - an older target's pixels (the "STALE?" uploads), another
-//   resource's bytes. A target drawn at its base, size and format seeds it, as for any upload (seed_from_target_locked);
-//   otherwise its image is cleared to zero - a transfer clear, or zeros copied in for a block-compressed format.
-// upload - uploaded from its memory, as up to v0.2.40.
-// census - uploaded as up to v0.2.40, and what skip would change counted: its memory at the first upload against what
-//   it held as the texture was made (the registry hashed it then): unchanged, written through GX's Map since, or
-//   written otherwise, the first of those logged; and it is write-watched, so that a CPU write no GX call explains is
-//   uploaded and named (census_upload) later on too.
-enum NodataMode : int { kNodataSkip, kNodataUpload, kNodataCensus };
-const int g_nodata = [] {
-    const char* e = std::getenv("BBHOST_TEX_NODATA");
-    if (gx_nodata_census()) return static_cast<int>(kNodataCensus);
-    return static_cast<int>(e && (!std::strcmp(e, "upload") || !std::strcmp(e, "0")) ? kNodataUpload : kNodataSkip);
-}();
+// The first content of a new surface made for a GX texture created without data and not mapped since (a target, a
+// texture a shader or a copy fills, YEBIS's glare levels) is no upload: its memory holds nothing of the texture's
+// (D3D11's meaning: undefined until written), but whatever lay there - an older target's pixels, another resource's
+// bytes. A target drawn at its base, size and format seeds it, as for any upload (seed_from_target_locked); otherwise
+// its image is cleared to zero - a transfer clear, or zeros copied in for a block-compressed format.
 // New surfaces of textures made without data: [0] in all, [1] mapped since (uploaded), [2] seeded from a target drawn
 // there, [3] cleared, [4] zeros copied in (compressed), [5] over a drawn target's memory (an upload would have been
-// "STALE?"); the census's: [6] memory as made, [7] written through GX since, [8] written otherwise, [9] not hashed as made.
-std::atomic<std::uint64_t> g_nodata_n[10] = {};
-std::atomic<int> g_nodata_logged{0};
+// "STALE?").
+std::atomic<std::uint64_t> g_nodata_n[6] = {};
 
 void zero_new_surface_locked(Surface& sf) {
     begin_recording_locked();
@@ -3377,37 +3362,17 @@ void census_2d_locked(const Surface& sf) {
 
 // True: the surface's first content is made here (no upload); false: upload_surface uploads it.
 bool nodata_first_content_locked(Surface& sf) {
-    if (!by_identity(sf) || g_nodata == kNodataUpload || !sf.total_src) return false;
+    if (!by_identity(sf) || !sf.total_src) return false;
     GxResourceInfo r;
     if (!gx_resource_at(sf.base, sf.total_src, &r) || r.memory != sf.base || r.initial_data || r.gen != sf.gx_gen || r.type < 2) return false;
     g_nodata_n[0].fetch_add(1, std::memory_order_relaxed);
-    const RtImage* over = rt_overlapping_locked(sf.base, sf.total_src);
-    if (over) g_nodata_n[5].fetch_add(1, std::memory_order_relaxed);
+    if (rt_overlapping_locked(sf.base, sf.total_src)) g_nodata_n[5].fetch_add(1, std::memory_order_relaxed);
     // A Map or a copy wrote its memory since, or a copy is still to land on it: that is its content.
     if (gx_written::first_content_from_memory(r.write_seq, gpu_writes_pending_locked(sf.base, sf.total_src))) {
         g_nodata_n[1].fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     sf.nodata = true;
-    if (g_nodata == kNodataCensus) {
-        const std::uint64_t now = gx_memory_hash(r.memory, r.bytes);
-        const int k = !r.nodata_hash ? 9 : now == r.nodata_hash ? 6 : 8;
-        g_nodata_n[k].fetch_add(1, std::memory_order_relaxed);
-        if (k == 8 && g_nodata_logged.fetch_add(1, std::memory_order_relaxed) < 24) {
-            // What it holds now: its first and middle words (a clear's value, or another resource's bytes).
-            std::uint32_t head[4] = {}, mid[4] = {};
-            std::memcpy(head, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(r.memory)), sizeof(head));
-            if (r.bytes >= 2 * sizeof(mid))
-                std::memcpy(mid, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(r.memory + r.bytes / 2)), sizeof(mid));
-            host_log("texture: census: made without data, written before its first upload with no GX call: 0x%llx %ux%u x%u vkformat %d (resource "
-                     "%u [0x%llx, +0x%x), bind flags 0x%x, usage %u, made at flip %llu, now %llu)%s; it holds %08x %08x %08x %08x ... %08x %08x %08x %08x",
-                     static_cast<unsigned long long>(sf.base), sf.width, sf.height, sf.layers, static_cast<int>(sf.format), r.id,
-                     static_cast<unsigned long long>(r.memory), r.bytes, r.bind, r.usage, static_cast<unsigned long long>(r.created_flip),
-                     static_cast<unsigned long long>(hle_video_flip_count()), over ? "; a drawn target's memory" : "", head[0], head[1], head[2],
-                     head[3], mid[0], mid[1], mid[2], mid[3]);
-        }
-        return false;  // uploaded as before
-    }
     if (seed_from_target_locked(sf, true)) {
         g_nodata_n[2].fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -8006,17 +7971,10 @@ void textures_report() {
     {
         using ull = unsigned long long;
         auto n = [](int k) { return static_cast<ull>(g_nodata_n[k].load()); };
-        host_log("texture: made without data (BBHOST_TEX_NODATA=%s): new surfaces %llu - written since (a Map or a copy), uploaded %llu; "
-                 "seeded from a target drawn there %llu; images cleared to zero instead of uploaded %llu, zeros copied in (compressed) "
-                 "%llu; over a drawn target's memory %llu%s",
-                 g_nodata == kNodataSkip ? "skip" : g_nodata == kNodataUpload ? "upload" : "census", n(0), n(1), n(2), n(3), n(4), n(5),
-                 g_nodata == kNodataCensus ? "" : " (census: BBHOST_TEX_NODATA=census)");
-        if (g_nodata == kNodataCensus) {
-            host_log("texture: census: made without data, at the first upload: memory as made %llu, written through GX's Map since %llu, written with "
-                     "no GX call %llu, not hashed as made %llu; their later CPU writes no GX call explains are in the re-uploads' census (the "
-                     "write watch)",
-                     n(6), n(1), n(8), n(9));
-        }
+        host_log("texture: made without data: new surfaces %llu - written since (a Map or a copy), uploaded %llu; seeded from a target drawn "
+                 "there %llu; images cleared to zero instead of uploaded %llu, zeros copied in (compressed) %llu; over a drawn target's memory "
+                 "%llu",
+                 n(0), n(1), n(2), n(3), n(4), n(5));
         host_log("texture: names kept: %llu distinct TPF entries", static_cast<ull>(texture_names_kept()));
         host_log("texture: census: new surfaces in a 2D thin tiling: made with data %llu (%llu over more than one macro tile), without %llu "
                  "(%llu), not a GX texture's %llu (%llu)",
