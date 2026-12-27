@@ -53,6 +53,7 @@ void decomp_task_runner_add();         // tasks/runner.cpp: the main loop's call
 void decomp_physics_ragdoll_drive_add();  // physics/ragdoll_drive.cpp: the ragdoll keyframe controller's drive, by the frame clock's step
 void decomp_chr_replay_manipulator_add();  // chr/replay_manipulator.cpp: the replay ghosts' update, by game time with the frame clock
 void decomp_chr_sync_add();               // chr/chr_sync.cpp: the local player's character sync, by game time with the frame clock
+void decomp_pad_vibration_add();          // input/pad_vibration.cpp: a pad's update - both motors by their own strengths
 
 void decomp_add_areas() {
     decomp_flag_store_add();
@@ -104,4 +105,5 @@ void decomp_add_areas() {
     decomp_physics_ragdoll_drive_add();
     decomp_chr_replay_manipulator_add();
     decomp_chr_sync_add();
+    decomp_pad_vibration_add();
 }

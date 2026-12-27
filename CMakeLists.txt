@@ -754,6 +754,7 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/physics/ragdoll_drive.cpp
   src/decomp/chr/replay_manipulator.cpp
   src/decomp/chr/chr_sync.cpp
+  src/decomp/input/pad_vibration.cpp
 )
 target_sources(bbhost PRIVATE ${BBHOST_DECOMP_SOURCES})
 set_source_files_properties(${BBHOST_DECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "-fno-stack-protector;-ffp-contract=off")
@@ -1714,6 +1715,7 @@ if(UNIX)
   bbhost_decomp_test(physics_ragdoll_drive SOURCES src/core/thunk.cpp src/core/portable.cpp src/hle/sysv_va.cpp src/host/main_wait.cpp)
   bbhost_decomp_test(chr_replay_manipulator)
   bbhost_decomp_test(chr_sync)
+  bbhost_decomp_test(pad_vibration)
   # Stage 4b.5's list programs without the game, a walk compared with them, with mutants (tests/gxvk_list_token_test.cpp).
   add_executable(gxvk_list_token_test tests/gxvk_list_token_test.cpp src/host/host_lists.cpp src/host/gxvk_lists_leaf.cpp src/core/portable.cpp)
   target_include_directories(gxvk_list_token_test PRIVATE src include)

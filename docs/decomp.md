@@ -14,15 +14,16 @@ the game runs.
 ## Where it stands
 
 The 1.09 executable has about 169,000 functions. In a default run (30 fps, no
-plugin; counted on 2026-12-25 from the running game's code against the eboot):
+plugin; counted on 2026-12-25 from the running game's code against the eboot,
+with the functions added since):
 
 | | Functions |
 |---|---|
-| Rewritten as source, on the decomp list (`src/decomp/`) | 226, of which a default run places 223 |
+| Rewritten as source, on the decomp list (`src/decomp/`) | 227, of which a default run places 224 |
 | Others whose first instructions lead into bbhost (hooks of GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus; four functions replaced before the list existed) | 166 |
-| **Rewritten or hooked at the entry** | **389** |
+| **Rewritten or hooked at the entry** | **390** |
 | With a byte changed further in only (redirected calls, byte patches) | 116; 196 at 60 fps |
-| **With any code byte changed** | **505; 588 at 60 fps** |
+| **With any code byte changed** | **506; 589 at 60 fps** |
 | The game's own code | everything else |
 
 The TLS rewrite also changes one instruction at each of 17,127 sites in about
@@ -158,6 +159,20 @@ the altar's menu opens - from the game's random generator, seeded from the
 clock, so no glyph-like seed reproduces a roll in the game itself (glyphs are
 the online server's keywords). With the roll as source, a mod can pick any
 layout and any rites, or open every range.
+
+### Input (`src/decomp/input/`)
+
+| Function | Address | What it does | Checked |
+|---|---|---|---|
+| a pad's update | `0x1395be0` | once a frame for each of `FD4PadManager`'s four pads: the vibration's two strengths to the pad's motors, then the device's poll and the pad's action maps | 200,000 generated pads beside the game's code: 0 differences but for the weak motor's strength; 3 of 3 planted mistakes caught; a boss fight's hits followed to the motors |
+
+A shake's file carries a strength from 0 to 1 for each motor. The game gives
+the strong motor its strength in 255 steps and turns the weak one's into a
+pattern over eight updates - in as many of them as the strength has eighths a
+1 of 255, else a 0 - so by the frame, and on the scale both motors have hardly
+a movement. Ours gives the weak motor its strength in the same 255 steps, the
+same at any frame rate. `BBHOST_DECOMP_OFF=sub_1395be0` leaves the game's
+pattern.
 
 ### Camera (`src/decomp/camera/`)
 
@@ -608,7 +623,7 @@ Switches for a run:
 | `BBHOST_DECOMP_COMPARE=1` | functions with a compare mode run it instead |
 | `BBHOST_GUEST_FALLBACK=1` | the game's image loaded at its fallback address (0x300000000) on Linux too, where Windows always has it (its own address is taken there before the program begins): code that uses a Binary Ninja address without the image's slide reads somewhere else then |
 
-The log says at start how many are ours ("decomp: 223 of 223 functions ours,
+The log says at start how many are ours ("decomp: 224 of 224 functions ours,
 0 the game's"), then names them in parts a log line holds: "decomp: the
 game's (1/1): ..." for those switched off or not placed, then "decomp: ours
 (1/6): ...".

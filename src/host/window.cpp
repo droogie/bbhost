@@ -373,7 +373,13 @@ void pad_close(SDL_JoystickID id) {
 // changes nothing.
 std::atomic<int> g_input_device{0};  // InputDevice
 std::atomic<std::uint64_t> g_input_serial{0};
+std::int64_t input_ms() {  // since the start
+    static const auto t0 = std::chrono::steady_clock::now();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+}
+std::atomic<std::int64_t> g_pad_used_ms{kPadNeverUsed};  // input_ms at the pad's last input (pad_in_hand)
 void note_input(InputDevice d) {
+    if (d == InputDevice::Pad) g_pad_used_ms.store(input_ms(), std::memory_order_relaxed);
     if (g_input_device.exchange(static_cast<int>(d), std::memory_order_relaxed) != static_cast<int>(d)) {
         g_input_serial.fetch_add(1, std::memory_order_relaxed);
         host_log("input: %s", d == InputDevice::Pad ? "controller" : "keyboard and mouse");
@@ -5197,15 +5203,14 @@ bool host_pad_present() {
 #endif
 }
 
-void host_pad_rumble(std::uint8_t small, std::uint8_t large) {
+void host_pad_rumble(const PadMotors& motors) {
 #if defined(BBHOST_HAVE_SDL3)
+    const bool in_hand = pad_in_hand(host_input_device() == InputDevice::Pad, input_ms(), g_pad_used_ms.load(std::memory_order_relaxed));
+    const PadMotors m = in_hand ? motors : PadMotors{};
     std::lock_guard<std::mutex> lock(g_pads_mu);
-    for (SDL_Gamepad* g : g_pads) {
-        SDL_RumbleGamepad(g, static_cast<Uint16>(small) * 257, static_cast<Uint16>(large) * 257, 100);
-    }
+    for (SDL_Gamepad* g : g_pads) SDL_RumbleGamepad(g, m.low, m.high, 100);
 #else
-    (void)small;
-    (void)large;
+    (void)motors;
 #endif
 }
 

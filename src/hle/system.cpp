@@ -2,6 +2,7 @@
 #include "hle/np.h"
 #include "hle/np_score.h"
 #include "hle/fs.h"
+#include "hle/pad_port.h"
 #include "hle/platform.h"
 #include "hle/save_commit.h"
 #if !defined(_WIN32)
@@ -1616,12 +1617,21 @@ std::atomic<std::uint32_t> g_pad_delivered{0};
 // window before it (engine/menu_close.cpp).
 std::atomic<std::int64_t> g_confirm_down{0};
 
+// The player's pad, opened by the first of the game's devices that asks
+// (hle/pad_port.h).
+PadPort g_pad_port;
 GUEST_ABI int hle_pad_init() { return 0; }
 GUEST_ABI int hle_pad_open(int user, int type, int index, const void*) {
-    host_log("scePadOpen user=%d type=%d index=%d -> 1", user, type, index);
-    return 1;
+    const int r = g_pad_port.open(user);
+    host_log("scePadOpen user=%d type=%d index=%d -> %#x%s", user, type, index, static_cast<unsigned>(r),
+             r == PadPort::kAlreadyOpened ? " (already opened)" : "");
+    return r;
 }
-GUEST_ABI int hle_pad_close(int) { return 0; }
+GUEST_ABI int hle_pad_close(int handle) {
+    const int r = g_pad_port.close(handle);
+    host_log("scePadClose %d -> %#x", handle, static_cast<unsigned>(r));
+    return r;
+}
 
 // ScePadData (120 bytes): buttons u32 @0; leftStick u8 x,y @4; rightStick @6;
 // analogButtons l2,r2 @8 + pad; orientation f32x4 @12; acceleration f32x3 @28;
@@ -1726,9 +1736,8 @@ float wheel_zoom(float notches) {
 
 GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
     hle_gnm_tl_pad_read();  // BBHOST_FLIP_TIMELINE=2: when the game read its input (hle/gnm.cpp)
-    if (!st || handle != 1) {
-        return static_cast<int>(0x80920002u);  // SCE_PAD_ERROR_INVALID_HANDLE
-    }
+    if (!st) return PadPort::kInvalidArg;
+    if (handle != PadPort::kHandle) return PadPort::kInvalidHandle;
     std::memset(st, 0, 120);
     PadState p = host_pad_state();
     const std::uint32_t device_buttons = p.buttons;  // pad and keyboard, before the mouse
@@ -1862,10 +1871,11 @@ GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
     // in the world would send Circle at whatever the last menu was.
     if (host_settings_ref().mouse_menu && !host_options_open() && !host_mouse_relative() &&
         menu_pointer_in_menu()) {
-        // Held for a few polls each: a load hitch that skips polls would
-        // otherwise drop the press, the same reason the autopress taps hold.
+        // Held for a few reads each, of which the game makes one a frame: a
+        // load hitch that skips some would otherwise drop the press, the same
+        // reason the autopress taps hold.
         static std::uint32_t held = 0;
-        static int hold_polls = 0;
+        static int hold_reads = 0;
         static std::uint64_t hold_until_flip = 0;
         static std::uint32_t repeat = 0;
         static float rx = 0.0f, ry = 0.0f;
@@ -1876,7 +1886,7 @@ GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
             // reached the menu the moment the box closed - the game opened
             // the name box again over the name just typed.
             held = repeat = 0;
-            hold_polls = 0;
+            hold_reads = 0;
             hold_until_flip = 0;
             menu_pointer_take_press();
         } else {
@@ -1915,10 +1925,11 @@ GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
             if (m.wheel != 0.0f) menu_pointer_wheel();  // and hover waits for the pointer to move off
             if (want) {
                 held = want;
-                hold_polls = 8;
+                hold_reads = 3;
                 // The menus sample the pad once a frame, so a press must outlive
-                // a frame: 8 polls (~34 ms) is two frames at 60 fps and none at
-                // all in a paired run at 9 fps, where a click on Use did nothing.
+                // a frame: three reads, and two flips where a flip takes longer
+                // than those (a paired run at 9 fps, where a click on Use did
+                // nothing).
                 hold_until_flip = hle_video_flip_count() + 2;
                 static int logs = 0;
                 if (logs < 12) {
@@ -1926,8 +1937,8 @@ GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
                     host_log("mouse: menu press %04x from the pointer at %.0f,%.0f", want, m.x, m.y);
                 }
             }
-            if (hold_polls > 0 || hle_video_flip_count() < hold_until_flip) {
-                if (hold_polls > 0) --hold_polls;
+            if (hold_reads > 0 || hle_video_flip_count() < hold_until_flip) {
+                if (hold_reads > 0) --hold_reads;
                 p.buttons |= held;
                 // The triggers are analogue as well as buttons (the storage
                 // box's two tabs press L2 and R2).
@@ -2262,19 +2273,36 @@ GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
     }
     return 0;
 }
-// ScePadVibrationParam { u8 largeMotor; u8 smallMotor; }
-GUEST_ABI int hle_pad_vibrate(int, const std::uint8_t* param) {
-    if (param) {
-        host_pad_rumble(param[1], param[0]);
+// ScePadVibrationParam { u8 largeMotor; u8 smallMotor; }: the strong motor's, then the weak one's.
+GUEST_ABI int hle_pad_vibrate(int handle, const std::uint8_t* param) {
+    if (!param) return PadPort::kInvalidArg;
+    if (handle != PadPort::kHandle) return PadPort::kInvalidHandle;
+    host_pad_rumble(pad_motors_of(param));
+    // Beside the pad's states (BBHOST_PAD_DUMP=1): each change of the two.
+    static const bool dump = [] {
+        const char* e = std::getenv("BBHOST_PAD_DUMP");
+        return e && e[0] == '1';
+    }();
+    if (dump) {
+        static std::mutex mu;
+        static int last = 0;
+        static unsigned calls = 0;
+        std::lock_guard<std::mutex> lock(mu);
+        ++calls;
+        const int now = param[0] << 8 | param[1];
+        if (now != last) {
+            last = now;
+            const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            host_log("padrumble: t=%.4f strong %d weak %d (call %u)", t, param[0], param[1], calls);
+        }
     }
     return 0;
 }
 // ScePadControllerInformation { touchPadInfo { f32 pixelDensity; u16 resX, resY }; stickInfo { u8 deadZoneLeft,
 //   deadZoneRight }; u8 connectionType; u8 connectedCount; bool connected; u32 deviceClass; u8 reserved[8] }
-GUEST_ABI int hle_pad_info(int, std::uint8_t* info) {
-    if (!info) {
-        return static_cast<int>(0x80920001u);
-    }
+GUEST_ABI int hle_pad_info(int handle, std::uint8_t* info) {
+    if (!info) return PadPort::kInvalidArg;
+    if (handle != PadPort::kHandle) return PadPort::kInvalidHandle;
     std::memset(info, 0, 28);
     const float density = 44.86f;
     std::memcpy(info + 0, &density, 4);

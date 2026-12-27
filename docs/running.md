@@ -158,7 +158,10 @@ and the next start removes it.
 
 ## Controls
 
-A controller works as on the console. Without one, the keyboard and mouse
+A controller works as on the console, its vibration included: the game's own
+option turns that off, and it rests while the keyboard and mouse are used.
+
+Without a controller the keyboard and mouse
 take over and the button prompts follow: the mouse turns the camera and works
 in the menus, and every action can be rebound (F9 or the game's Key Bindings
 menu) - to a key, any of five mouse buttons, or the wheel turned up or down
