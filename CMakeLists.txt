@@ -180,6 +180,7 @@ add_executable(bbhost
   src/engine/menu_memory.cpp
   src/engine/frame_rate.cpp
   src/engine/safe_place.cpp
+  src/engine/light_angles.cpp
   src/engine/frame_tick.cpp
   src/engine/sound_wake.cpp
   src/engine/cloth_wind.cpp
@@ -1699,6 +1700,13 @@ if(UNIX)
   target_include_directories(safe_place_test PRIVATE src tests)
   add_test(NAME safe_place_test COMMAND safe_place_test)
   set_tests_properties(safe_place_test PROPERTIES SKIP_RETURN_CODE 77)
+  # An area's lights straight up or down, and all of them over many frames (engine/light_angles.h): every place of the
+  # game's inline arcsine, its own code against ours, and the light set's update. Skips without the eboot.
+  add_executable(light_angles_test tests/light_angles_test.cpp)
+  target_link_libraries(light_angles_test PRIVATE eboot_kit pthread)
+  target_include_directories(light_angles_test PRIVATE src tests)
+  add_test(NAME light_angles_test COMMAND light_angles_test)
+  set_tests_properties(light_angles_test PROPERTIES SKIP_RETURN_CODE 77)
   if(QEMU_X86_64)
     add_test(NAME legacy_cpu_sites_test_ivybridge COMMAND ${QEMU_X86_64} -cpu IvyBridge $<TARGET_FILE:legacy_cpu_sites_test>)
     set_tests_properties(legacy_cpu_sites_test_ivybridge PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600

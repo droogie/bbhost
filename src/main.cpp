@@ -1,6 +1,7 @@
 #include "engine/frame_pool.h"
 #include "engine/graphics_patch.h"
 #include "engine/key_prompts.h"
+#include "engine/light_angles.h"
 #include "engine/texture_mods.h"
 #include "decomp/decomp.h"
 #include "engine/mouse_camera.h"
@@ -534,6 +535,7 @@ void exit_reports() {
     hle_kernel_memory_report();
     exit_step("frame_pool_report");
     frame_pool_report();
+    light_angles_report();
     exit_step("key_prompts_report");
     key_prompts_report();
     exit_step("decomp_report");

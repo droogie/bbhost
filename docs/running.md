@@ -810,6 +810,12 @@ end, so the shorter the frames, the less of it they gave (a step back 1.6%
 short at 60, 2.5% at 120); the motion is weighed by 30 fps frames instead, the
 pose as before (`decomp/chr/move_blend.cpp`; `BBHOST_MOVE_BLEND_STEP=0` for the
 game's own).
+An area's lights keep the angles its file gives them: the game makes them of
+the lights' directions again every frame, so a light near the vertical crept
+on to it, the faster the more frames, and one straight up or down lost its
+direction and went out on processors that round its length below 1, Intel's
+among them (`engine/light_angles.h`; `BBHOST_LIGHT_ANGLES=0` for the game's
+own).
 
 What the frame rate would otherwise set once, for the rate chosen at start,
 follows each frame's real length instead at every converted rate - so a rate

@@ -10,6 +10,7 @@
 #include "core/config.h"
 #include "engine/addr.h"
 #include "engine/key_prompts.h"
+#include "engine/light_angles.h"
 #include "engine/menu_pointer.h"
 #include "engine/menu_close.h"
 #include "engine/matching_region.h"
@@ -415,6 +416,9 @@ void hle_patch_guest(ElfImage* image) {
     // GX's blend, depth-stencil and rasterizer states as host objects
     // (engine/gx_state.h).
     gx_state_install(image);
+    // An area's lights keep their directions, those straight up or down on
+    // every processor (engine/light_angles.h).
+    light_angles_install(image);
     params_install(image);
     lua_events_install(image);
     event_flags_install(image);
