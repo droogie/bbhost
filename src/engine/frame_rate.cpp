@@ -102,10 +102,10 @@ constexpr std::uint32_t kModeSixty = 2;
 // worlds, the ragdoll/clip drive, grass). What is not a step is converted:
 //
 // The game's fixed steps as values: every site the "60 FPS++" list gives a
-// float constant, as the value it had and the value it gets at 60. 83 are
-// 1/30 s steps made 1/60, 30 are 30 a second made 60; the rest are per-frame
-// weights and decays retuned to the shorter frame (0.1 -> 0.05, 0.95 ->
-// 0.9747...). Some are immediates in instructions, some constants in .rodata;
+// float constant, as the value it had and the value it gets at 60. 74 are
+// 1/30 s steps made 1/60, 4 are 30 a second made 60; the rest are per-frame
+// weights and decays retuned to the shorter frame (0.1 -> 0.05, 0.4 -> 0.2).
+// Some are immediates in instructions, some constants in .rodata;
 // each is checked for its old value before anything is written, and one
 // mismatch leaves the game at 30. The list's code rewrites are kSixtySites
 // below. Above 60 the ones in kRated follow the rate - the .rodata ones written
@@ -135,7 +135,7 @@ constexpr std::uint32_t kModeSixty = 2;
 // the follow camera's chase-rate ease (0x4d25e94: 1 - (1 - 1/30)^(30 dt)).
 // 0x4d29170's step is read by one load, the effects' (kSfxStepLoad), which
 // reads a step of ours instead.
-// Not here: three values of the lists that nothing in the game goes by, which
+// Not here: seven values of the lists that nothing in the game goes by, which
 // stay the game's. The expected shortest step of a physics world of Havok's
 // older kind (0x0a3fc3f, sub_a3fad0's cinfo, +0x70) makes two contact
 // thresholds in that world's constructor (0x9fa050), and nothing in the game
@@ -144,6 +144,11 @@ constexpr std::uint32_t kModeSixty = 2;
 // (sub_f597d0 at 0xf59cc0). The frame rate of YEBIS's lens simulation
 // (0x4c9f358, read at 0x125d6e1) is for a blur by a velocity texture, and the
 // one function that asks for the pass (sub_125d1d0) hands it none (0x125d244).
+// The tone map's step (0x12b5458, sub_12b5340) is written over a few lines on
+// with the time measured since the last frame (0x12b5500), or with 0
+// (0x12b5513); its second entry (0x12b55b6, sub_12b5590) has no caller. Nor
+// has the ragdoll set-up that gives each body a speed limit (0x13ef6ec in
+// sub_13ef5d0, and 0x13ef51c in sub_13ef430, which only that one calls).
 // Nor the effects' rate. The effect manager's constructor (sub_26fb190)
 // stores 30.0 at its +0 (the immediate at 0x26fb39f) and the GPU particle
 // update multiplies elapsed seconds by 0x4cad7fc (30.0): both turn effect
@@ -158,11 +163,7 @@ struct Constant {
     std::uint32_t was, now;  // the eboot's value, and the one at 60
 };
 constexpr Constant kConstants[] = {
-    {0x12b5458, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
-    {0x12b55b6, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
     {0x13734f3, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
-    {0x13ef51c, 0x41f00000, 0x42700000},  // 30 -> 60
-    {0x13ef6ec, 0x41f00000, 0x42700000},  // 30 -> 60
     {0x16efe5c, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
     {0x183a4c3, 0x3dcccccd, 0x3d4ccccd},  // 0.1 -> 0.05
     {0x183a4cd, 0x3dcccccd, 0x3d4ccccd},  // 0.1 -> 0.05
