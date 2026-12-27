@@ -53,7 +53,8 @@ struct Element {
     bool packed = false;                        // gcn::VertexElement::packed
 };
 
-// An indexed draw of one instance of a list of triangles.
+// An indexed draw of a list of triangles, once or several times over.
+constexpr std::uint32_t kMostInstances = 64;  // a draw of more is not asked about
 struct Draw {
     recipe_table::Stage* stage = nullptr;
     const vertex_affine::Shape* shape = nullptr;
@@ -63,12 +64,13 @@ struct Draw {
     std::uint32_t at = 0, count = 0;  // the first, in bytes from the buffer's beginning; how many
     bool wide = false;                // of 32 bits, else 16
     std::int32_t base = 0;            // added to each
+    std::uint32_t instances = 1;      // numbered from 0
 };
 
 constexpr std::uint32_t kMostHomes = 4;
 constexpr std::size_t kMostRanges = 1024;  // what every device with VK_EXT_multi_draw takes in one call
 struct Cut {
-    std::vector<mesh_runs::Range> ranges;  // to be drawn, in this order; none: nothing of the mesh is on the screen
+    std::vector<mesh_runs::Range> ranges;  // to be drawn, in this order, instance by instance; none: nothing of the mesh is on the screen
     // The homes whose bytes it rests on, and their numbers. A draw worked out ahead of the command processor's walk is drawn
     // whole after all when one has another number at the draw's place (gpu::homes_bytes_hold).
     std::uint32_t homes = 0;

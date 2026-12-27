@@ -146,9 +146,6 @@ std::string hle_gx_source_window();
 void hle_gnm_label_report();
 // Addresses whose waits timed out, against how often we wrote them.
 void hle_gnm_wait_report();
-// Diagnostic: warn when a GPU-side write lands on a recently submitted command
-// buffer (which would erase packets the command processor has not read yet).
-void hle_gnm_warn_if_command_buffer(const char* what, std::uint64_t va, std::size_t bytes);
 void hle_gnm_dump_recent_writes(std::uint64_t near, unsigned count);
 // Crash diagnostics: the recorded CP writes over [va, va + bytes) or of `value`.
 void hle_gnm_find_writes(std::uint64_t va, std::uint64_t bytes, std::uint64_t value);
@@ -181,6 +178,7 @@ int hle_save_writable_mounts();  // saves mounted for writing now (system.cpp)
 // the window shows (a live resolution change renders into buffers allocated
 // for the largest size). 0, 0 shows the whole buffer.
 void hle_video_set_picture(unsigned w, unsigned h);
+bool hle_video_picture(unsigned* w, unsigned* h);  // false while the whole buffer is shown
 // A pad press the game reads as the player's: `button` (the pad's bits) from
 // `delay_ms` on, held `hold_ms`. Any thread.
 void hle_pad_tap(std::uint32_t button, int delay_ms, int hold_ms);
@@ -277,11 +275,6 @@ const GpuDrawInputs* hle_gx_native_pin_copy(std::uint64_t id, GpuDrawInputs& in,
 // A GX buffer-copy pass's copy token, a type-3 NOP
 // with payload {kGxCopyMagic, id low, id high}; runs the call's copies.
 constexpr std::uint32_t kGxCopyMagic = 0x50434242u;  // "BBCP"
-// GX's fill primitive (0x2ab5380) and the per-slice colour clear
-// (0x2ab4ef0) write a fill token, {kGxFillMagic, id low, id high}, in place of
-// their fill dispatch; the command processor runs the fills there.
-constexpr std::uint32_t kGxFillMagic = 0x4c464242u;  // "BBFL"
-void hle_gx_fill_token(std::uint64_t id);
 // The texture upload (0x2ab35e0) writes an upload token in place
 // of its dispatches; the command processor copies the rows into the image.
 constexpr std::uint32_t kGxUploadMagic = 0x50554242u;  // "BBUP"
@@ -293,11 +286,11 @@ void hle_gx_image_copy_token(std::uint64_t id);
 // GX's colour and depth-stencil clears (0x2ab4ef0 and 0x2ab5f50, which
 // ClearRenderTargetView and ClearDepthStencilView call and the engine also
 // calls directly) write a clear token, {kGxClearMagic, id low, id high},
-// naming the view (BBHOST_GX_CLEAR_VIEWS); the command processor clears the
-// view's image. With an id of 0 the clear itself follows, kGxClearWords
-// dwords (YEBIS's, decomp/yebis/clear.cpp, a leaf that keeps no record): the
-// colour target's five words (CB_COLOR BASE, PITCH, SLICE, VIEW, INFO), the
-// colour, the view's extent and its resource's generation (0: not known).
+// naming the view; the command processor clears the view's image. With an id
+// of 0 the clear itself follows, kGxClearWords dwords (YEBIS's, decomp/yebis/
+// clear.cpp, a leaf that keeps no record): the colour target's five words
+// (CB_COLOR BASE, PITCH, SLICE, VIEW, INFO), the colour, the view's extent and
+// its resource's generation (0: not known).
 constexpr std::uint32_t kGxClearMagic = 0x4c434242u;  // "BBCL"
 constexpr std::uint32_t kGxClearWords = 11;
 void hle_gx_clear_token(std::uint64_t id);
@@ -307,10 +300,7 @@ void hle_gx_clear_words(const std::uint32_t* w);
 // (GpuClearView::rect: the sun's shadow atlas a quadrant at a time,
 // engine/shadow_cadence.h). Taken by that clear; w 0 drops a request.
 void hle_gx_depth_clear_rect_next(std::uint32_t extent, std::uint16_t x, std::uint16_t y, std::uint16_t w, std::uint16_t h);
-// Whether depth clears are clear tokens alone (BBHOST_GX_CLEAR_VIEWS=2, the
-// default, with the native GX path): the only way a rectangle is honoured.
-bool hle_gx_depth_clear_rects_work();
-// Requests a clear could not honour since the start (no token: it cleared whole).
+// Requests no clear honoured since the start (no room for its token).
 std::uint64_t hle_gx_depth_clear_rects_refused();
 // GX's CopyStructureCount (0x2568be0) writes a count copy token,
 // {kGxCountCopyMagic, id low, id high}: the destination and the UAV's count

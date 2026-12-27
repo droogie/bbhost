@@ -72,14 +72,14 @@ calls: a clear names its view, and is made as the next pass's load op, or as a
 transfer clear when something reads the image first. A resource that has no
 image yet - nothing has drawn into it or read it - keeps its clears, and its
 first use makes the image by them; what is cleared and never used, as most of
-YEBIS's targets are, gets none, and its clears go with it
-(`BBHOST_KEPT_CLEARS=0`: such a clear goes by address, to whatever is made at
-that memory next). YEBIS's clears of its
+YEBIS's targets are, gets none, and its clears go with it. YEBIS's clears of its
 targets come the same way, the target's words and the colour in the token
 itself; the game fills those targets with a compute shader
 (it still runs where a token finds no room), whose stores went to a texture over the
 target's memory: a dispatch a frame, and a target already drawn kept its old
-picture.
+picture. No clear is made by an address any more: one whose view the host cannot
+make an image of is left out, and the log and the exit report say so. (None was
+in a run through the whole game.)
 
 **Host command lists.** What the command processor acts on in those buffers -
 the tokens, labels and waits, which our versions of Gnm's packet writers write -
@@ -627,16 +627,12 @@ ahead; the exit report counts those waits at loading screens and in play,
 with the longest of each, and the log names the first few. A write on the
 texture's pages alone - a neighbour's - is not waited for. A texture made without data is not uploaded from the memory under it,
 which holds nothing of its own - often an older target's pixels: its image is
-cleared to zero, takes the colour of a fill by address made there before it had
-an image (GX's own clears come as tokens and make it a target, above), or takes
-a target drawn there at its size and format
-(`BBHOST_TEX_NODATA=upload` reads the memory as before, `census` counts what
-not reading it would change). A copy of a texture whose fill is still owed so -
-none of it in its memory - clears its destination the same way instead, where
-the fill is zeros and no target, twin or GPU work holds or reads the
-destination's memory; the exit report counts such copies by what they did. A texture known by its GX resource is not
-hashed: only GX's calls change it (`BBHOST_TEX_IDENTITY_HASH=1` hashes it, with
-the check one refresh in 64 makes that its memory has not changed otherwise).
+cleared to zero, or takes a target drawn there at its size and format. Cleared
+by GX before its first use it is a target, as above; where that use is a
+shader's store or an upload, which go to the texture's own image, the clears run
+on that. A texture known by its GX resource is not hashed: only GX's calls
+change it (`BBHOST_TEX_IDENTITY_HASH=1` hashes it, with the check one refresh in
+64 makes that its memory has not changed otherwise).
 The textures the game loads keep the name of their entry in the texture pack
 and the pack's, which F12's texture list shows; `BBHOST_TEX_DUMP=<folder>`
 writes each as a DDS file there as it is detiled, by those names.
@@ -694,6 +690,20 @@ instead of 12.4 at 1920x1080. Other drivers keep every image in `GENERAL` until
 they are measured; `BBHOST_DEPTH_LAYOUTS=1` uses the layouts on any device,
 `=0` on none. A depth target a draw samples while drawing into it would go back
 to `GENERAL` for good; no place has had one.
+**Clears nobody draws.** AMD's chips keep a colour target compressed, and a
+driver can clear all of one through that alone, with none of its pixels written.
+RADV does it in the attachment layout only on every chip before RDNA 3, so with
+the targets in `GENERAL` it drew each clear: the G-buffer's seven targets, the
+scene, the interface, some 12 million pixels a frame at 1280x800. There the
+clears a pass would take as its load operations, and the ones made by
+themselves, are made by a pass of their own with nothing in it: its targets go
+into the attachment layout, are cleared as it begins, and go back, which costs
+nothing, as their compressed data stays as it is. One such pass makes every
+clear that a target of its size is owed. A target under 2 MiB is still drawn
+over: that takes less time than the wait for a pass. On a Steam Deck at 1280x800
+the clears of a frame take 0.12 to 0.15 ms together, and four places gained 1.4,
+2.2, 3.2 and 4.0% more frames. `BBHOST_CLEAR_PASS=1` clears that way on any
+device, `=0` on none.
 **Copies left unmade.** The game copies whole colour targets into others of
 their shape several times a frame: the scene for the passes that bend it, the
 steps of the post-processing chain. Such a copy is a transfer between passes,
@@ -722,6 +732,12 @@ quarter-size depths where nothing else reads them, while motion blur is off - by
 its setting or by a plugin's look - and none of the others runs
 (`engine/unread_maps.h`; `BBHOST_UNREAD_MAPS=0` draws them in every view).
 Performance mode has always left the map out that way.
+Every view also copies the whole picture once it is lit, for the effects that
+distort the air, and once more ahead of the water where some is in view: both
+bend what lies behind them. Most views hold neither. A view's draws are all
+recorded before the first of them is played, so when the copy's turn comes it
+is known whether a draw of the view takes it, and one that none takes is not
+made (`engine/scene_copy.h`, under the same switch).
 **The sun shadow's blur, at the shadows' edges.** The game draws the sun's
 shadow over the screen into an image of its own and softens it with two
 full-screen passes. Most of the screen is wholly lit or wholly in shadow, and
@@ -763,7 +779,16 @@ them, in the alpha. The game makes it in two draws over the whole screen: one
 copies the scene, the next writes the alpha over it and leaves the colours. Here
 the second draw writes both: its own pixel shader with the scene's colour, read
 as the first draw reads it, put beside the alpha it works out
-(`host/merge_draws.h` has what a shader has to be for that). Later the blurred
+(`host/merge_draws.h` has what a shader has to be for that). Where the 3D is
+drawn smaller than the screen and no upscaler brings it up, as at the Steam
+Deck's 60 fps setting, the first draw does so, through a linear filter, and the
+second then samples the scene as that one would. Each works a pixel's
+coordinates out across triangles of its own, so they may differ in their last
+digits; the filter takes them to 1/256 of a texel, and the two are made one only
+at sizes where no pixel lies so near the middle between two such steps that this
+could matter (three quarters and half of the screen's do:
+`full_write::filter_steady`). At that setting this takes 0.9 to 1.3% off a
+frame's work on the Deck's graphics chip, in four places. Later the blurred
 picture is mixed with the scene and an alpha written over the mix, in two draws
 again. There the first does both: it is one of dozens of shaders, and the
 second's comes down to a number times the pixel's depth and another, so that
@@ -783,6 +808,69 @@ exit report counts those by reason. `BBHOST_MERGE_DRAWS=0` draws all as the game
 asks for them, `=copy` or `=mix` makes one of the two pairs alone, to measure
 what each is worth, and `=compare` draws them both ways and compares the
 pictures.
+**The motion blur, where something moves.** The motion blur is two draws over
+the whole screen by one shader. In the first a pixel that moves becomes the mean
+of itself and of texels on both sides of it, along its motion; the second does
+the same again with steps three or five times as long. Which pixels move, and
+how far, stands in a map of half the screen's size, and one whose motion stays
+under a limit comes out of both draws as it went in. That is nearly the whole
+screen while the player stands still, three quarters of it or more at 13 of 16
+moments taken from two walks, and nothing while the camera turns. So a compute
+pass looks at the map and marks the tiles, 16 pixels wide up to 1920x1080, in
+which something may move, and around them the tiles the second draw reads from
+there. The two draws stay the game's own, its triangle and its shaders, but are
+tested against a small depth image the marks were drawn into: the first draw
+fills the marked tiles alone, the second only those with something that moves -
+over the picture itself, whose image changes places with the target's before it,
+so that every other pixel is there already (`host/motion_tiles.h` has the rule
+and why it holds, down to how a sampler rounds). On a Steam Deck at 1280x800 the
+two take 0.12 to 0.13 ms instead of 0.49 to 0.56 while the player stands still,
+and there are 1.8 to 4.0% more frames then, in four places; on an RTX 4070 they
+take 0.04 to 0.05 ms instead of 0.16 to 0.22 at 2560x1440, and 0.06 instead of
+0.42 to 0.52 at 3840x2160. The picture is the same bit for bit: 42,651 passes
+were compared with the same ones drawn whole, in twelve places, the camera
+turning, and none differed, and neither did any of more than 24,000 on an RTX
+4070 at 1920x1080, 2560x1440 and 3840x2160. Above some 3,900 pixels across or
+down it would not be: a filter takes a coordinate to 1/256 of a texel, and half
+of such a step is no more there than what the interpolation rounds the
+coordinate by, so that a still pixel drawn whole takes a 256th of the one beside
+it here and there (at 5120x2160 all of 339 passes differed, in about a tenth of
+their pixels). Both draws stay whole at such a size. Where almost everything
+moves they are drawn whole as well, and one frame in eight is looked at to see
+whether that is over: 0.01 to 0.02 ms a frame there. They are also drawn whole
+until eight pairs in a row have gone through the same three images, on a device
+whose filter does not go in steps of 1/256 of a texel (a software one), while a
+plugin hooks draws, and wherever a draw is not what the rule was proved for; the
+exit report counts those by reason, and any other draw that would use one of the
+images the pair leaves unlike the game's. (A dump of every target shows one of
+them, the picture between the two draws, with an older frame's texels in the
+tiles that were left out.) `BBHOST_MOTION_TILES=0` draws both whole always,
+`=compare` draws them both ways and compares.
+**The colour grading's table.** The last pass over the scene looks every pixel's
+colour up in a table of 16x16x16 colours and mixes the eight around it. The game
+keeps that table in 32-bit floats, sixteen bytes a colour, the format GPUs take
+longest to filter; but what it holds is an area's small picture of 8-bit
+colours, which a compute program copies in once a frame. So the same program is
+run once more, into a table of 16-bit fractions, which hold those colours
+exactly, and the pass reads that one (`host/grading_table.h`). On a Steam Deck
+at 1280x800 the pass takes 0.11 to 0.13 ms instead of 0.17 to 0.22; on an RTX
+4070 0.03 to 0.06 instead of 0.13 to 0.18 at 2560x1440, and 0.09 to 0.12 instead
+of 0.29 to 0.32 at 3840x2160. A GPU rounds inside its filter, so a pixel may
+come out one step of 255 beside where it was: on the Deck 10 of the 13.6 billion
+compared in twelve places did, on the RTX 4070 one in 217 of 32 billion, and
+none by more on either. Two areas' tables blended, as the light of one goes over
+into the next's, and a table of another format stay as the game makes them.
+`BBHOST_GRADING_TABLE=0` reads the game's always.
+**The last pass, where the picture is.** The game's last pass draws the finished
+picture, through the brightness's table, into the display buffer that is shown
+next. The display buffers are made once, for the largest size a change of
+Resolution in play may reach, and the picture lies in their top left corner: at
+1920x1080 the pass went over 5120x2160, eleven million pixels for two, and on a
+Steam Deck over 1920x1080 for 1280x800. It is held to the picture now and to 16
+pixels around it, which a presenter that scales the picture may read
+(`host/screen_pass.h`). On a Steam Deck it takes 0.13 to 0.16 ms instead of 0.23
+to 0.26 in four places, for the same picture. `BBHOST_SCREEN_PASS=0` draws it
+over the whole buffer, as before.
 **Scenery outside the view.** The game leaves out the objects its camera cannot
 see and draws every other one whole: of a street that is one mesh, the part
 behind the player and beside the screen goes through the vertex shader too. On a
@@ -798,7 +886,9 @@ position it puts out to the constants and the vertex that position is made of
 matrices - it bends a mesh over bones, or waves it in the wind, or writes to
 memory - has its meshes drawn whole. The matrices are worked out of the
 constants the draw itself is given, so it holds for a plugin's camera as for the
-game's. A triangle wholly past one side of the screen covers no pixel, so the
+game's. Of an object the game draws in several copies at once, each copy is
+looked at by itself: the shader finds a copy's matrix by the copy's number, and
+so does this. A triangle wholly past one side of the screen covers no pixel, so the
 picture stays the same and the GPU is spared vertices it would have thrown away.
 A draw recorded ahead of its place notes which constant buffers its choice rests
 on, and is drawn whole after all if one of them has been written since. Draws
@@ -811,7 +901,61 @@ Yharnam, 4.7% in the Nightmare of Mensis, 5.1% in the Forbidden Woods and 3.7%
 in the Cathedral Ward at 1280x800, and 1.6 to 2.4% more in the first three at
 960x600 with Model detail Low, the 60 fps profile's settings. The Deck is held
 by its 15 W there, so part of the work saved is saved as power: its GPU ran at a
-lower clock with it on. Other GPUs have not been measured yet.
+lower clock with it on. Objects drawn in several copies at once were still drawn
+whole then; cutting them too brought another 0.06 to 0.08 ms a frame in four
+places. In a run through twelve places with the camera turning,
+`BBHOST_MESH_RUNS=2` found none of 2.7 million cut draws to have lost anything
+that would have been seen. Other GPUs have not been measured yet.
+
+**Triangles the driver leaves out.** Mesa's driver for AMD cards goes on from
+there: from the RX 5000 series on, and on the Steam Deck, it has the vertex
+stage itself drop the triangles that face away, lie off the screen or fall
+between the pixels - but only in a stage that writes nothing to memory. bbhost's
+vertex stages did: each carried the store the upscalers' character motion needs
+(**Character motion** in [running.md](running.md)), which puts a moving mesh's
+corners where the next frame finds them, though of a frame's thousands of draws
+only the hunter's and the enemies' use it, some 30 to 70, and none without an
+upscaler. So the driver is now given every vertex stage without that store
+(`host/vertex_capture.h`), and the captured draws have pipelines of their own
+that keep it. A worker makes one when such a draw first comes, and until it
+joins, some frames later, that mesh's motion is the velocity map's. Of the
+G-buffer's triangles the Deck's driver then drops 70 to 74%, and uncapped at
+1280x800 it made 2.1% more frames in Central Yharnam, 1.4% in Old Yharnam, 1.2%
+in Vicar Amelia's room and 1.3% in the Nightmare of Mensis, and with FSR 3 at
+Quality 2.4, 0.3, 1.0 and 2.5%. The exit report counts the stages of either
+kind and the captured draws. `BBHOST_CAPTURE_PIPELINES=0` leaves the store in
+every stage, as before.
+
+**Lights, where they reach.** The game lights the screen in 16 tiles, up to
+twelve local lights in one draw, and its shader works each light out in full for
+every pixel of the tile: how far off the light is, how it falls on the surface,
+how it shines there. At the end all of it is multiplied by a factor that is 0
+past the light's range or outside its cone, and most of it is: of what the
+lights cost, 18 to 35% was for pixels they reach in the three places measured. A
+pass over the lifted program (`gcn/range_guards.h`) finds such factors by the
+arithmetic - a maximum with 0, a clamp, and what is made of them - works out
+what is 0 wherever one is, and puts a branch round what nothing else needs: one
+for each light, and one round all of a draw's lights for the pixels that none of
+them reaches. It names no shader. It does this for the programs of the light
+accumulation alone, though, the ones the game's shader bundles call
+`GXLightAcc_...`, since a branch pays only where whole neighbourhoods of pixels
+go the same way. The sun has no range and stays as it is. Before it, another
+pass (`gcn/masked_writes.h`) drops the old value from register writes under a
+mask where nobody reads it outside the mask. A light's own branch leaves every
+bit of the picture as it was; behind the one round several, AMD's driver rounds
+a last multiplication and its conversion to 16 bits in two steps instead of one,
+as the game's own code does, which moved six pixels of 48 captured draws by the
+last digit.
+On a Steam Deck, uncapped at 1280x800, the light pass went from 3.68 to 2.72 ms
+a frame in Old Yharnam, from 2.59 to 1.83 in the Cathedral Ward, from 2.46 to
+2.05 in Central Yharnam and from 2.15 to 1.87 in the Nightmare of Mensis (one
+profiled run of each), and the game made 3.0, 4.5, 0.9 and 0.8% more frames
+there, two runs with against two without. `BBHOST_RANGE_GUARDS=0` leaves the
+programs as they are, `=2` makes each light's own branch and none round several
+(0.06 to 0.12 ms slower in the first three places); the exit report says how
+many programs got branches. An edited light shader is the player's own and gets
+none.
+
 A colour target a draw writes no channel of - its write mask, the game's cut to
 what the pixel shader exports, is empty - gets no blend state either. The game
 leaves blending on for targets a shader does not export: the G-buffer's puddle
@@ -981,7 +1125,7 @@ path at all:
 | Geometry-shader draws (the GPU particles) | native: one vertex stage, or on an AMD GPU from RDNA on the host's geometry stage, the game's two rings as stage inputs and outputs |
 | Post-processing (YEBIS) | native resource building; the game's shaders |
 | Menus (Scaleform) | native draw building from the HAL |
-| Fills and copies without a shader | recognised and performed directly; a copy into a texture's whole memory from memory the CPU wrote or from a texture the GPU never wrote is made by the command processor in stream order, one from a texture cleared to zero before it had an image clears its destination instead, and one into the memory of a target the game draws stays on the GPU (draws read the target's image, so no upload waits for it) |
+| GX's copies | made by the host from the call, without the shader GX makes them with; a copy into a texture's whole memory from memory the CPU wrote or from a texture the GPU never wrote is made by the command processor in stream order, and one into the memory of a target the game draws stays on the GPU (draws read the target's image, so no upload waits for it) |
 | Other compute dispatches | native: built at a token from the engine's objects (GX's compute stage, the particles' counters with it; YEBIS's state) or the user data its writers set (GX's own passes); the game's shaders |
 | Clears and target copies | native: tokens from GX's calls, in the view's terms; a whole copy is left unmade while its source keeps the picture |
 | Occlusion queries | native: tokens from GX's calls, measured by the renderer's own queries |
@@ -2361,6 +2505,8 @@ another thread before the capture read it.
 | `gcndis` | disassembles GCN programs |
 | F12 in game | dumps the frame, every render target and the draw list into a folder of its own (`tools/f12_check.py` reads it; `BBHOST_F12_PNG=1` for PNG) |
 | `BBHOST_CAPTURE_DRAW` + `drawreplay` | captures one draw with its inputs and replays it outside the game; `BBHOST_CAPTURE_DISPATCH` does the same for a compute dispatch. A game-hull draw is captured on its native hull pipeline, as it was drawn - its LS's and hull's constant buffers' bytes as the draw bound them too - and replays so. A capture whose shaders read constant buffers as uniform buffers replays them so; `--ps`/`--vs` may give a module that reads them as storage buffers, and `--zero-past-range` gives those 0 where a uniform buffer reads 0 (past its V#'s range). `BBHOST_CAPTURE_PAST_RANGE=1` captures only a draw whose constant reads pass a V#'s range; `BBHOST_CAPTURE_ONCE=1` takes each matching pipeline once, a tessellated draw's once for each pair of vertex and hull shaders it is drawn with |
+| `BBHOST_CAPTURE_PIPELINES=0` | the characters' store in every vertex stage, as up to v0.3.0 (**Triangles the driver leaves out**, above); `BBHOST_CHAR_CAPTURE=0`: in none, and no motion of the characters' own |
+| `BBHOST_CLEAR_PASS=0`, `=1` | the colour targets' clears as load operations of the passes that draw into them, and by transfer, on every device; or by passes of their own on every device (**Clears nobody draws**, above: the default with RADV on chips before RDNA 3). `BBHOST_CLEAR_PASS_LEAST=<bytes>`: from what size of a target on (2 MiB) |
 | `BBHOST_CB_UNIFORM=compare` | with the constant buffers read only at constant offsets as uniform buffers (the default; `=0` storage buffers), checks every 16th such draw: each uniform binding the storage binding's bytes from their first, and in the copies' ring the game's bytes, with zeros after a buffer shorter than what its stage reads |
 | `BBHOST_UBO_ALIGN=<bytes>` | takes the uniform-offset step as that many bytes (a power of two up to 256, larger than the device's), so the draws whose uniform buffers start off NVIDIA's 64-byte step start off it on any GPU and draw as they draw there |
 | `BBHOST_CB_CENSUS=1` | with `BBHOST_TOOLING=1`, counts every constant-buffer binding by stage, by what reads it, by size, by where it is bound from and by its first byte's alignment, and the stages by their buffer count |
@@ -2390,12 +2536,16 @@ another thread before the capture read it.
 | `BBHOST_COPYBACK_WATCH=1` | (Linux) each copy-back the command processor makes into a dynamic buffer closed to the CPU - every 4 KiB page of it in every view, inaccessible - until the copy's submission has run: a CPU access to it is counted (in the range or beside it, read or write, by which thread, the first few named) and let through one instruction at a time; a Map handing the buffer's memory out in that time is counted; a buffer the CPU reached keeps its later copy-backs on the old path; the counts in the `access watch` line |
 | `BBHOST_KNOWN_WATCH=1` | (Linux) the same watch over each vertex record of a middleware draw copied as known memory (YEBIS's, Scaleform's), from the copy until the draw's submission has run: an access in the range is the library touching bytes it keeps for the draw; the counts in the `access watch` line |
 | `BBHOST_COPY_ELIDE=compare` | the copies left unmade are made as well, and at each one's end its source is compared with its destination on the GPU: a difference is a write that reached the source unnoticed (counted and logged; `=0` makes every copy where the game asks for it) |
-| `BBHOST_UNREAD_MAPS=0`, `=compare` | the velocity map and the half- and quarter-size depths drawn in every view, those nothing reads them in too (by default they are left out of those: **Maps nobody reads**, above). `compare` cannot draw both ways, since what differs is a map nothing reads: it draws them all and counts the draws that read one where the default would have left it out, and 0 belongs in the exit report's `unread maps` line. One rule rests on the game's code alone: the effects that draw over the half-size depth (type 10001 of the effect files, eleven of the game's effects) keep the depths while one lives, and no test run has met one |
+| `BBHOST_UNREAD_MAPS=0`, `=compare` | the velocity map, the half- and quarter-size depths and the copy of the lit picture made in every view, those nothing reads them in too (by default they are left out of those: **Maps nobody reads**, above). `compare` cannot draw both ways, since what differs is a map nothing reads: it makes them all and counts the draws that read one where the default would have left it out, and 0 belongs in the exit report's `unread maps` and `the scene's copy` lines (`BBHOST_UNREAD_MAPS_MUTANT=1` with it takes every copy for unread: where there is water or distorted air the count is then above 0). One rule rests on the game's code alone: the effects that draw over the half-size depth (type 10001 of the effect files, eleven of the game's effects) keep the depths while one lives, and no test run has met one |
 | `BBHOST_POST_TILES=0`, `=compare` | the sun shadow's blur drawn over the whole screen (by default over the tiles near a shadow's edge alone: **The sun shadow's blur, at the shadows' edges**, above). `compare` draws by tiles, and each pass whole as well, into images of its own, and compares the two results on the GPU: 0 differing, and 0 other draws at the second image, belong in the exit report's line, which has the share of the screen's tiles drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_POST_TILES_MUTANT=1` has the sort look at each tile alone and not around it, which `compare` must catch |
 | `BBHOST_GLOW_REGIONS=0`, `=compare` | the glow's blurs and its addition to the picture drawn over the whole screen (by default in the regions something glows in, or near, alone: **The glow, where something glows**, above). `compare` draws by regions, and each such pass whole as well, over a copy of what its target held, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_GLOW_REGIONS_MUTANT=1` takes light to reach no further than its own texel, which `compare` must catch |
 | `BBHOST_MERGE_DRAWS=0`, `=compare` | the depth of field's two pairs of draws over the whole screen drawn apart, as the game asks for them (by default each pair is made one draw: **Two draws of the depth of field in one**, above). `compare` makes each one, draws both as well, into another image, and compares the two on the GPU: 0 differing belongs in the exit report's line (with `BBHOST_TOOLING=1` as well). `copy` or `mix` makes one of the two pairs alone. `BBHOST_MERGE_DRAWS_MUTANT=1` reads the added texel one to the right, which `compare` must catch |
+| `BBHOST_MOTION_TILES=0`, `=compare` | the motion blur's two draws over the whole screen (by default over the tiles something moves in, and those the second draw reads there, alone: **The motion blur, where something moves**, above). `compare` draws by tiles, and each pass whole as well, into images of its own, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_MOTION_TILES_MUTANT=1` leaves the tiles out that the second draw only reads from, which `compare` must catch; `=2` takes every second draw for one that is not as expected, so that the first is completed each time, and 0 may differ then. `BBHOST_TEST_FILTER_STEPS=1` takes the device's filter for one that goes in steps of 1/256 of a texel: only to run this, and the depth of field's first pair at a smaller 3D resolution, on a software device under the validation layer |
+| `BBHOST_GRADING_TABLE=0`, `=compare` | the colour grading's table read as the game makes it, in 32-bit floats (by default a copy of it in 16-bit fractions: **The colour grading's table**, above). `compare` draws the pass both ways and compares the two on the GPU: some pixels one step of 255 apart (a few in a billion on a Steam Deck, one in some two hundred on an NVIDIA card), and 0 by more, belong in the exit report's line (with `BBHOST_TOOLING=1` as well) |
 | `BBHOST_MESH_RUNS=0`, `=1`, `=2` | the world's meshes drawn whole, or without what of them is off the screen (**Scenery outside the view**, above: the default on a smaller integrated GPU under Linux with `VK_EXT_multi_draw`; the others draw them whole). With `2` each draw is followed by what it left out, in an occlusion query of its own and in front of everything drawn so far: 0 draws with samples on the screen belong in the exit report's line, which names the pipelines of others. `BBHOST_MESH_RUNS_MUTANT=1` takes the screen for a fifth narrower and lower than it is and `=3` for a hundredth, which `2` must catch; `=2` does not ask at a draw's place whether the constants it was cut by are still the same |
+| `BBHOST_RANGE_GUARDS=0`, `=2` | the local lights' programs worked out in full for every pixel, or with each light's own branch and none round several (**Lights, where they reach**, above). A change of it makes the 84 programs' modules anew, once |
 | `BBHOST_MULTI_DRAW=0` | the runs a cut mesh is drawn as in a draw call each, as on a device without `VK_EXT_multi_draw` (with `BBHOST_MESH_RUNS=1`: such a device draws the meshes whole by default) |
+| `BBHOST_SCREEN_PASS=0` | the game's last pass over the whole display buffer instead of the picture and 16 pixels around it (**The last pass, where the picture is**, above) |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |
 | `BBHOST_CB_RANGE_CHECK=1` | a lifted shader checks each dword it reads from a uniform buffer against the buffer's range (0 at or past it), and a buffer shorter than what the shader reads is bound as a uniform buffer too. By default there is no check and such a buffer is copied with zeros after its bytes; one that cannot be copied is left a storage buffer, and its pipeline named once in the log. The exit report counts both. Translations and lifts made with it are kept apart in the cache |

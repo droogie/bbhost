@@ -1,7 +1,7 @@
 // What of a draw's mesh the GPU has to be given (host/draw_runs.h).
 //
 // Draws of random meshes by a recipe such as the world's shaders have: a palette of parts, the first of them picked by a word
-// of a constant buffer, and a view. The stage's recipe, the cut meshes and the homes are stood in for here, and what a home
+// of a constant buffer, one for the draw or one for each of its instances, and a view. The stage's recipe, the cut meshes and the homes are stood in for here, and what a home
 // holds changes from draw to draw. What is left out is checked against the vertices, put on the screen here a second time from
 // what the buffers hold at that moment. Then everything that must leave a draw whole, one thing at a time, and the counts.
 #include "host/draw_runs.h"
@@ -99,8 +99,8 @@ constexpr u32 kIndex = 0, kPalette = 2, kView = 3;             // its constant b
 constexpr u32 kIndexAt = 5, kCamera = 3, kProjection = 8;      // dwords of them
 constexpr u32 kViewDwords = kProjection + 16;
 
-// clip = projection x (palette[index + part] x (x, y, z, 1) - camera)
-Recipe recipe_of(bool parts) {
+// clip = projection x (palette[index + part] x (x, y, z, 1) - camera), the index `apart` dwords on for each instance
+Recipe recipe_of(bool parts, u32 apart) {
     Recipe r;
     r.position = 0;
     if (parts) {
@@ -111,9 +111,10 @@ Recipe recipe_of(bool parts) {
     }
     r.buffers = 1u << kIndex | 1u << kPalette | 1u << kView;
     r.constants.push_back({-1.0f});
-    r.wholes.push_back({kIndex, kIndexAt});
+    r.wholes.push_back({kIndex, kIndexAt, apart});
+    r.by_instance = apart != 0;
     const auto load = [&](u32 buffer, u32 at, bool part) {
-        r.loads.push_back({buffer, at, part && parts ? 12u : 0u, part ? 0 : -1, -1, part ? 12u : 0u, 0});
+        r.loads.push_back({buffer, at, part && parts ? 12u : 0u, 0, part ? 0 : -1, -1, part ? 12u : 0u, 0});
         return static_cast<std::uint16_t>(Recipe::kFirstFree + r.constants.size() + r.loads.size() - 1);
     };
     std::uint16_t row[3][4], camera[3], projection[4][4];
@@ -152,6 +153,7 @@ struct Mesh {
     u32 parts = 1, count = 0;
     bool named = false;
     std::uint8_t name[8] = {};  // the numbers its parts go by, in the order they come
+    u32 instances = 1, step = 0;  // how often it is drawn at once; from one's index to the next one's (0: all have the same)
 };
 struct Vertex {
     float at[3];
@@ -173,6 +175,8 @@ void build(Rng& g, Mesh& m, u32 triangles) {
     for (std::uint8_t k = 0; k < 8 && m.named; ++k) m.name[k] = k;
     std::shuffle(m.name, m.name + 8, g.g);
     m.count = triangles * 3;
+    m.instances = g.below(2) ? 1 : 2 + g.below(5);
+    m.step = g.below(4) ? 1 + g.below(4) : 0;
     const u32 across = 24 + g.below(60), vertices = across * (triangles / across / 2 + 2) + 64;
     const u32 lead = g.below(40);  // vertices before the mesh's own
     mesh_table::Draw& e = m.expected;
@@ -228,9 +232,14 @@ struct Constants {
 };
 // Another view, another palette.
 void place(Rng& g, const Mesh& m, Constants& c) {
-    const u32 lead = g.below(3), parts = m.named ? 8 : 1;
-    c.bytes[kIndex].assign(kIndexAt + 1 + g.below(4), 0);
-    c.bytes[kIndex][kIndexAt] = lead;
+    const u32 parts = m.named ? 8 : 1;
+    c.bytes[kIndex].assign(kIndexAt + (m.instances - 1) * m.step + 1 + g.below(4), 0);
+    u32 lead = 0;
+    for (u32 i = 0; i < m.instances; ++i) {
+        const u32 from = g.below(3) + (m.step ? i * parts : 0);
+        c.bytes[kIndex][kIndexAt + i * m.step] = from;
+        lead = std::max(lead, from);
+    }
     const auto put = [](std::vector<u32>& to, std::size_t at, float f) { std::memcpy(&to[at], &f, 4); };
     c.bytes[kPalette].assign((lead + parts) * 12 + g.below(8), 0);
     for (u32 k = 0; k < lead + parts; ++k) {
@@ -244,14 +253,14 @@ void place(Rng& g, const Mesh& m, Constants& c) {
     const float projection[16] = {n * wide, 0, s * wide, g.in(-0.01f, 0.01f), 0, high, 0, 0, -s * 0.99f, 0, n * 0.99f, -0.1f, -s, 0, n, 0};
     for (u32 j = 0; j < 16; ++j) put(c.bytes[kView], kProjection + j, projection[j]);
 }
-// The sides of the screen a vertex lies past.
-unsigned past(const Constants& c, const Vertex& v) {
+// The sides of the screen a vertex lies past, its index at that dword.
+unsigned past(const Constants& c, const Vertex& v, u32 index_at) {
     const auto f = [&](u32 buffer, std::size_t at) {
         float r;
         std::memcpy(&r, &c.bytes[buffer].at(at), 4);
         return static_cast<double>(r);
     };
-    const std::size_t row = (std::size_t{c.bytes[kIndex][kIndexAt]} + v.part) * 12;
+    const std::size_t row = (std::size_t{c.bytes[kIndex][index_at]} + v.part) * 12;
     double world[3], clip[4];
     for (u32 i = 0; i < 3; ++i) {
         world[i] = f(kPalette, row + i * 4 + 3) - f(kView, kCamera + i);
@@ -263,21 +272,28 @@ unsigned past(const Constants& c, const Vertex& v) {
     }
     return (clip[0] < -clip[3] ? 1u : 0u) | (clip[0] > clip[3] ? 2u : 0u) | (clip[1] < -clip[3] ? 4u : 0u) | (clip[1] > clip[3] ? 8u : 0u);
 }
-// Whether every triangle that `ranges` leave out lies past a side; how many those are.
+// Whether every triangle that `ranges` leave out lies past a side; how many those are. The ranges come as one draw of them all
+// would: instance by instance, each one's in the order of the list, and never two that could be one.
 bool all_out(const Mesh& m, const Constants& c, const std::vector<mesh_runs::Range>& ranges, u32* left_out) {
-    std::vector<bool> kept(m.count / 3);
-    u32 end = 0;
+    const u32 triangles = m.count / 3;
+    std::vector<bool> kept(std::size_t{triangles} * m.instances);
+    const mesh_runs::Range* last = nullptr;
     for (const mesh_runs::Range& r : ranges) {
-        CHECK(r.base == m.expected.base && r.first >= end && r.count && !(r.first % 3) && !(r.count % 3) && r.first + r.count <= m.count);
-        end = r.first + r.count;
-        for (u32 t = r.first / 3; t < end / 3; ++t) kept[t] = true;
+        CHECK(r.base == m.expected.base && r.count && !(r.first % 3) && !(r.count % 3) && r.first + r.count <= m.count && r.instance < m.instances);
+        CHECK(!last || r.instance > last->instance || (r.instance == last->instance && r.first > last->first + last->count));
+        last = &r;
+        for (u32 t = r.first / 3; t < (r.first + r.count) / 3 && r.instance < m.instances; ++t) kept[std::size_t{triangles} * r.instance + t] = true;
     }
     bool good = true;
     *left_out = 0;
-    for (u32 t = 0; t < m.count / 3; ++t) {
-        if (kept[t]) continue;
-        ++*left_out;
-        good = good && (past(c, vertex_of(m, t * 3)) & past(c, vertex_of(m, t * 3 + 1)) & past(c, vertex_of(m, t * 3 + 2)));
+    for (u32 i = 0; i < m.instances; ++i) {
+        for (u32 t = 0; t < triangles; ++t) {
+            if (kept[std::size_t{triangles} * i + t]) continue;
+            ++*left_out;
+            unsigned sides = 15;
+            for (u32 k = 0; k < 3; ++k) sides &= past(c, vertex_of(m, t * 3 + k), kIndexAt + i * m.step);
+            good = good && sides;
+        }
     }
     return good;
 }
@@ -292,8 +308,8 @@ struct Setup {
     u32 homes = 0;
 };
 void name(Setup& s, Mesh& m) {
-    s.stage.recipe = recipe_of(m.named);
-    s.draw = {&s.stage, &s.stage.shape, s.sources, m.elements, &m.indices_entry, m.expected.at, m.count, m.expected.wide, m.expected.base};
+    s.stage.recipe = recipe_of(m.named, m.step);
+    s.draw = {&s.stage, &s.stage.shape, s.sources, m.elements, &m.indices_entry, m.expected.at, m.count, m.expected.wide, m.expected.base, m.instances};
     t_expected = &m.expected;
     t_mesh = &m.cut;
 }
@@ -327,6 +343,7 @@ void put_constants(Rng& g, Setup& s, Constants& kept) {
 
 struct Sums {
     u64 asked = 0, triangles = 0, cut = 0, nothing = 0, left_out = 0, ranges = 0, all = 0;
+    u64 several = 0, apart = 0;  // cut draws of more than one instance; those whose instances kept different parts
 };
 void one(const Mesh& m, Setup& s, Sums& n) {
     draw_runs::Cut out;
@@ -334,7 +351,7 @@ void one(const Mesh& m, Setup& s, Sums& n) {
     out.homes = 77;
     const bool some = draw_runs::cut(s.draw, out);
     ++n.asked;
-    n.triangles += m.count / 3;
+    n.triangles += u64{m.count / 3} * m.instances;
     if (!some) {
         CHECK(out.ranges.empty() && !out.homes);
         ++n.all;
@@ -346,6 +363,16 @@ void one(const Mesh& m, Setup& s, Sums& n) {
     ++(out.ranges.empty() ? n.nothing : n.cut);
     n.left_out += left;
     n.ranges += out.ranges.size();
+    if (m.instances > 1 && !out.ranges.empty()) {
+        ++n.several;
+        bool differ = false;
+        for (const mesh_runs::Range& r : out.ranges) {
+            const auto same = [&](const mesh_runs::Range& o) { return o.first == r.first && o.count == r.count; };
+            differ = differ || std::count_if(out.ranges.begin(), out.ranges.end(), same) != m.instances;
+        }
+        CHECK(m.step || !differ);
+        n.apart += differ;
+    }
     CHECK(out.homes == s.homes);
     for (u32 k = 0, at = 0; k < draw_runs::kMostBuffers && at < out.homes; ++k) {
         if (s.sources[k].kind != draw_runs::Source::kHome) continue;
@@ -416,7 +443,7 @@ template <class F> void expect(std::uint64_t draw_runs::Counts::*why, const Setu
     CHECK(after.*why == before.*why + 1 && !others && after.asked == before.asked + 1 && after.left_out == before.left_out &&
           after.ranges == before.ranges);
     // (Its triangles among those without a recipe, or among the others that could not be told.)
-    const u64 triangles = x.draw.count / 3, unread = why == &draw_runs::Counts::recipe ? triangles : 0;
+    const u64 triangles = u64{x.draw.count / 3} * x.draw.instances, unread = why == &draw_runs::Counts::recipe ? triangles : 0;
     CHECK(after.triangles == before.triangles + triangles && after.unread == before.unread + unread &&
           after.untold == before.untold + (triangles - unread));
 }
@@ -482,10 +509,11 @@ void whole() {
     using draw_runs::Source;
     Rng g(3);
     auto m = std::make_unique<Mesh>();
-    while (!m->named) {
+    while (!m->named || m->instances < 3 || !m->step) {
         m = std::make_unique<Mesh>();
         build(g, *m, 2000);
     }
+    const u32 last_index = kIndexAt + (m->instances - 1) * m->step;
     // All three from homes, a view that sees part of it.
     Setup s;
     Constants kept;
@@ -523,10 +551,11 @@ void whole() {
         expect(&Counts::home, s, [](Setup&, E*) {});
         h.known = true;
         CHECK(draw_runs::cut(s.draw, out) && out.homes == 3);
-        // Shorter than what the recipe reads: the binding (all of it known from the draw before), and the home.
-        expect(&Counts::numbers, s, [&](Setup& x, E*) { x.sources[k].bytes = k == kIndex ? kIndexAt * 4 : k == kView ? (kViewDwords - 1) * 4 : 44; });
+        // Shorter than what the recipe reads: the binding (all of it known from the draw before), and the home. (Of the
+        // instances' indices only the last is missing: what was found out for the others goes too.)
+        expect(&Counts::numbers, s, [&](Setup& x, E*) { x.sources[k].bytes = k == kIndex ? last_index * 4 : k == kView ? (kViewDwords - 1) * 4 : 44; });
         const std::vector<u32> words = h.words;
-        h.words.resize((s.sources[k].base - h.memory) / 4 + (k == kIndex ? kIndexAt : k == kView ? kViewDwords - 1 : 11));
+        h.words.resize((s.sources[k].base - h.memory) / 4 + (k == kIndex ? last_index : k == kView ? kViewDwords - 1 : 11));
         h.number += 2;
         expect(&Counts::numbers, s, [](Setup&, E*) {});
         h.words = words;
@@ -540,9 +569,9 @@ void whole() {
         x.sources[kView] = {Source::kMemory, kViewDwords * 4 - 4, 0, reinterpret_cast<std::uintptr_t>(s.now.bytes[kView].data())};
     });
     {
-        const std::vector<u32> far(kIndexAt + 1, 100);  // (the hundredth part of a palette that is null)
+        const std::vector<u32> far(last_index + 1, 100);  // (the hundredth part of a palette that is null)
         expect(&Counts::numbers, s, [&](Setup& x, E*) {
-            x.sources[kIndex] = {Source::kMemory, (kIndexAt + 1) * 4, 0, reinterpret_cast<std::uintptr_t>(far.data())};
+            x.sources[kIndex] = {Source::kMemory, (last_index + 1) * 4, 0, reinterpret_cast<std::uintptr_t>(far.data())};
             x.sources[kPalette] = {Source::kZero, 1 << 20, 0, 0};
         });
         const float reach = m->cut.reach[1];
@@ -571,10 +600,11 @@ void whole() {
     });
 }
 
-// A mesh in more pieces than one call takes: every other run far to the left.
+// A mesh in more pieces than one call takes, its instances' counted together: every other run far to the left.
 void pieces() {
-    for (const u32 runs : {2048u, 2050u}) {
+    for (const auto& [runs, instances] : {std::pair{2048u, 1u}, {2050u, 1u}, {1024u, 2u}, {1026u, 2u}, {512u, 4u}, {514u, 4u}}) {
         auto m = std::make_unique<Mesh>();
+        m->instances = instances;
         m->count = runs * mesh_runs::kRun * 3;
         mesh_table::Draw& e = m->expected;
         e.indices = &m->indices_entry;
@@ -610,7 +640,8 @@ void pieces() {
             s.sources[k] = {draw_runs::Source::kMemory, static_cast<u32>(s.now.bytes[k].size() * 4), 0, reinterpret_cast<std::uintptr_t>(s.now.bytes[k].data())};
         draw_runs::Cut out;
         const bool some = draw_runs::cut(s.draw, out);
-        CHECK(some == (runs == 2048) && out.ranges.size() == (some ? 1024u : 0u));
+        CHECK(some == (runs * instances == 2048) && out.ranges.size() == (some ? 1024u : 0u));
+        for (std::size_t k = 0; k < out.ranges.size(); ++k) CHECK(out.ranges[k].instance == k / (runs / 2) && out.ranges[k].first == k % (runs / 2) * 6 * mesh_runs::kRun);
     }
 }
 
@@ -650,18 +681,21 @@ int main() {
         all.left_out += x.left_out;
         all.ranges += x.ranges;
         all.all += x.all;
+        all.several += x.several;
+        all.apart += x.apart;
     }
     const draw_runs::Counts after = draw_runs::counts();
     CHECK(after.asked - before.asked == all.asked && after.triangles - before.triangles == all.triangles);
     CHECK(after.cut - before.cut == all.cut && after.nothing - before.nothing == all.nothing && after.all - before.all == all.all);
     CHECK(after.left_out - before.left_out == all.left_out && after.ranges - before.ranges == all.ranges);
     CHECK(after.unread == before.unread && after.untold == before.untold);  // (all of these could be told)
-    CHECK(all.cut > 1000 && all.nothing > 500 && all.all > 100);  // (each often enough to have been tried)
+    CHECK(all.cut > 1000 && all.nothing > 500 && all.all > 100 && all.several > 500 && all.apart > 300);  // (each often enough to have been tried)
     CHECK(draw_runs::report().find(" cut (") != std::string::npos);
     CHECK(draw_runs::lately().find(std::to_string(after.asked) + " draws; ") != std::string::npos);  // (since the beginning)
     CHECK(draw_runs::lately().empty());
-    std::printf("draw_runs_test: %llu draws, %llu cut, %llu with nothing left, %llu whole; %llu of %llu triangles left out\n",
-                static_cast<unsigned long long>(all.asked), static_cast<unsigned long long>(all.cut), static_cast<unsigned long long>(all.nothing),
+    std::printf("draw_runs_test: %llu draws, %llu cut (%llu of several instances, %llu of those apart), %llu with nothing left, %llu whole; %llu of %llu triangles left out\n",
+                static_cast<unsigned long long>(all.asked), static_cast<unsigned long long>(all.cut), static_cast<unsigned long long>(all.several),
+                static_cast<unsigned long long>(all.apart), static_cast<unsigned long long>(all.nothing),
                 static_cast<unsigned long long>(all.all), static_cast<unsigned long long>(all.left_out),
                 static_cast<unsigned long long>(all.triangles));
     if (g_failures) {

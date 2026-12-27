@@ -130,15 +130,10 @@ GUEST_ABI std::int64_t fit_hook(std::uint64_t, const std::uint64_t* saved) {
     }
     const double period = period_s();
     if (period <= 0.0 || g_off.load(std::memory_order_relaxed)) return 0;
-    if (!hle_gx_depth_clear_rects_work()) {  // known once GX is armed, after the install
-        if (!g_off.exchange(true))
-            host_log("shadow cadence: off - depth clears are not clear tokens here, so the atlas cannot be cleared a quadrant at a time");
-        return 0;
-    }
     const std::uint64_t p0 = rd<std::uint64_t>(csm + kProjectors);
     if (!p0 || rd<std::uint8_t>(p0 + kShift) != 1) return 0;
     if (hle_gx_depth_clear_rects_refused()) {
-        if (!g_off.exchange(true)) host_log("shadow cadence: off - a quadrant's clear was not a clear token (it cleared the atlas whole)");
+        if (!g_off.exchange(true)) host_log("shadow cadence: off - a quadrant's clear was not made (no room for its token)");
         return 0;
     }
     const double now = now_s();
@@ -189,7 +184,7 @@ GUEST_ABI std::int64_t fit_hook(std::uint64_t, const std::uint64_t* saved) {
 GUEST_ABI std::int64_t projector_hook(std::uint64_t, const std::uint64_t* saved) {
     const std::uint64_t proj = saved[5];
     const std::uint64_t csm = g_main_csm.load(std::memory_order_acquire);
-    if (!proj || !csm || g_skip_env || g_off.load(std::memory_order_relaxed) || period_s() <= 0.0 || !hle_gx_depth_clear_rects_work()) return 0;
+    if (!proj || !csm || g_skip_env || g_off.load(std::memory_order_relaxed) || period_s() <= 0.0) return 0;
     int c = -1;
     for (int k = 0; k < 4; ++k) {
         if (rd<std::uint64_t>(csm + kProjectors + 8 * static_cast<std::uint64_t>(k)) == proj) c = k;

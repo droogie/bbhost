@@ -240,7 +240,7 @@ walk, which the draws of a run share by the run's definition.
 - **Where a worker stops.** Before any side effect, at anything off the common
   path: a cache miss (programs, fetch shaders, translations, pipelines, stage
   and vertex-input plans, bindless slots), a pipeline still building, a
-  texture entry due for its refresh, a target's pending clear or HTILE fill,
+  texture entry due for its refresh, a target's pending clear,
   copy versions to put in place (a pipeline that walks memory, an index or
   indirect range a copy straddles), a view clear's barrier, a draw's pass
   other than the run's, an occlusion query open around the run, a capture,
@@ -366,10 +366,8 @@ write at every Map.
   - are the draw before's takes that draw's answers (`run_targets`, around
   what is now `draw_targets`), when nothing was done in order between them
   (the census's splits move a serial), nobody else took the GPU mutex since
-  (its count of takes is one more), no target was made, resized or retired
-  (`g_rt_gen`), and no HTILE fill was noted or taken (`g_pending_htile_gen`:
-  a fill that meets no target stays pending for good, so the map is seldom
-  empty). It applies what each lookup's hit would (`target_hit`) and keeps
+  (its count of takes is one more), and no target was made, resized or retired
+  (`g_rt_gen`). It applies what each lookup's hit would (`target_hit`) and keeps
   the census's counts. Tessellated and geometry-shader draws look up as
   before.
 - **The drain.** Once a draw, at its first vertex record.
@@ -486,6 +484,37 @@ RTX 3070 Ti Laptop GPU under Windows (the homes on; then the run commit on,
 its workers resolving 73% of the draws) and under lavapipe at the 12 places
 (the homes off and on), none of 123 million memo answers differed. A Steam
 Deck asks neither lookup (no pool, no buffer shadow, no staging).
+
+## What a copy asks of a GX buffer (`BBHOST_GX_BUFFER_TABLE`)
+
+A dynamic buffer's Map hands the game a fresh copy to write, and GX copies it
+back to the buffer's own memory: some 400 such copies a frame, recorded by the
+five threads that record the frame and by GX's own. Of each the host asks what
+buffer lies at its destination (`native_copy`, `src/hle/gx_trace.cpp`): one of
+constants, whose copies the buffer shadow never hears of, or vertex data the
+CPU rewrites, which the copy is marked with. Every question took the lock of
+GX's registry (`src/engine/gx_resources.cpp`) and walked its index by memory, a
+tree of some 77,000 resources, with the lock held; and each buffer Map, 72 a
+frame, walked it once more for a line of the exit report. The game's main loop
+waits for those five threads, and they waited for each other.
+
+Now a word stands beside the index for each buffer, by where its memory starts
+(`src/engine/buffers_at.h`): its usage, its bind flags and its size, written
+where the index is, with the lock held, and read by anyone without it
+(`src/engine/live_table.h`). A copy asks once and has all it needs; only one
+into the middle of a buffer goes to the registry. The Map's extra walk, whose
+memory it is that a Map hands out, is made with `BBHOST_RESOURCE_CENSUS=1` only.
+
+`BBHOST_GX_BUFFER_TABLE=0` asks the registry under its lock, as before;
+`=compare` asks both and counts and logs the differences (the exit report's
+`gx-resources:` lines). Compared on a Steam Deck at the 12 places, uncapped,
+with the loading screens between them, none of 9.3 million answers differed.
+
+On the Steam Deck, uncapped at Central Yharnam, Old Yharnam, the Nightmare of
+Mensis and Cathedral Ward, the five threads spent 18, 18, 7 and 15% of a core
+at a lock before and 3, 7, 1 and 3% now, and are switched out a fifth less
+often. The main loop's own work is 0.01 to 0.17 ms shorter there and the frame
+rate up to 2% higher (a b b a): the GPU is what limits it.
 
 ## The draw's own context (`BBHOST_DRAW_CONTEXT`)
 
@@ -783,6 +812,8 @@ on the live save), 182.4 and 177.4 off against 182.0 and 184.5, and 200.9 on.
 - `BBHOST_RUN_LOOKUPS=0|compare`: the run's lookups above - the publication and
   the GX buffer's extent answered from the lookup before. On by default; `=0`
   looks both up every time.
+- `BBHOST_GX_BUFFER_TABLE=0|compare`: the buffer at a copy's destination, above,
+  asked of the registry under its lock. On by default without it.
 - `BBHOST_DRAW_CONTEXT=chunks|compare`: the draw's own context above, with its
   census and checks. Off by default.
 - `BBHOST_RUN_COMMIT=fork|on|compare` (`BBHOST_RUN_COMMIT_THREADS`,

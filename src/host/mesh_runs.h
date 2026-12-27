@@ -67,12 +67,13 @@ struct Mesh {
 // Null, or why the mesh has to be drawn whole.
 const char* make(const Source& s, Mesh& out);
 
-struct Range {  // laid out as VkMultiDrawIndexedInfoEXT
+struct Range {  // begins as VkMultiDrawIndexedInfoEXT does
     std::uint32_t first, count;
     std::int32_t base;
+    std::uint32_t instance;
 };
 // What of the mesh may be seen, planes[k] being the screen's sides in the space of parts[k]: ranges of its indices in order,
-// neighbouring runs as one. None: nothing of it is on the screen.
-void keep(const Mesh& m, const vertex_affine::Planes* planes, std::int32_t base, std::vector<Range>& out);
+// neighbouring runs as one, for the instance of this number, put behind what `out` holds. None: nothing of it is on the screen.
+void keep(const Mesh& m, const vertex_affine::Planes* planes, std::int32_t base, std::uint32_t instance, std::vector<Range>& out);
 
 }  // namespace mesh_runs

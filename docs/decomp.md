@@ -19,11 +19,11 @@ with the functions added since):
 
 | | Functions |
 |---|---|
-| Rewritten as source, on the decomp list (`src/decomp/`) | 227, of which a default run places 224 |
+| Rewritten as source, on the decomp list (`src/decomp/`) | 229, of which a default run places 226 |
 | Others whose first instructions lead into bbhost (hooks of GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus; four functions replaced before the list existed) | 166 |
-| **Rewritten or hooked at the entry** | **390** |
+| **Rewritten or hooked at the entry** | **392** |
 | With a byte changed further in only (redirected calls, byte patches) | 116; 196 at 60 fps |
-| **With any code byte changed** | **506; 589 at 60 fps** |
+| **With any code byte changed** | **508; 591 at 60 fps** |
 | The game's own code | everything else |
 
 The TLS rewrite also changes one instruction at each of 17,127 sites in about
@@ -548,7 +548,44 @@ On the list at every converted frame rate (`BBHOST_RAGDOLL_STEP=0` takes it off)
 
 ### Characters (`src/decomp/chr/`)
 
-On the list by default at a converted frame rate, and at every rate with the frame clock on (the Native frame clock setting, or `BBHOST_FRAME_CLOCK=1`); at
+| Function | Address | What it does | Checked |
+|---|---|---|---|
+| the characters' frame (`sub_1d173b0`) | `0x1d173b0` | once a frame, from `WorldChrMan`'s update: every character of the world onto one of three lists - its turn, waiting for it, away -, the moving cloth shared out among those whose turn it is, and the lists through the frame's steps (below). Ours is the whole function, with a clock and a point for plugins (below); without one of the game's objects, or with more than 4,096 places for characters in the world, it hands the frame to the game's | 40,000 generated worlds against the game's own code - sets with empty places, characters of every interval, loaded or not, alone or in a session, the steps on the character threads or not, characters whose own functions change what is read after them - the same calls in the same order with the same arguments and every byte the same after them; 20,000 more in which a plugin's point changes the steps, against the game's code with the same steps in its lists; seven deliberate mistakes caught (`decomp_chr_frame`). A compare run keeps the game's and checks its lists against ours |
+| the lists' end (`sub_1d190a0`) | `0x1d190a0` | after the physics: a last step for those whose turn it was, and the lists' memory given back. The game's own, timed | with the frame above |
+
+A character's update interval says when its turn comes: 0 every frame, *n*
+every *n*-th frame and then *n* frames at once, below 0 never.
+`WorldChrMan`'s update gives the intervals out by distance
+(`src/engine/chr_rate.h`, the Distant characters setting). Those whose turn it
+is go through every step, the others through one small one:
+
+1. **begin**: how long this frame is for the character - the frame's step,
+   slowed, held or quickened by a hit stop -, then falls and throws;
+2. **act**: its manipulator (the pad, the AI or the network), its action,
+   stamina and effects;
+3. **knock-back** into the physics' motion;
+4. **the others**: the small update of those waiting and those away;
+5. **animate**: Havok Behavior, every character at once;
+6. **pose**: the model's bones, out of the behaviour graph;
+7. **move**: collision, turning, damage, effects;
+8. **tidy**: the garbage of the AI's Lua scripts, every 15th frame;
+9. **end**.
+
+Act, the others, move and tidy are jobs on the game's six character threads.
+The main thread waits for them where a result is needed: for tidy at the next
+frame's beginning, for the others after the animation.
+
+After that first wait, before any character begins, plugins may change how long
+the frame is for each of them
+([a character's own time](plugins.md#a-characters-own-time-v33)). The step they
+leave is the one the character begins its frame with.
+
+At exit the log says what each step took on the main thread, the waits and the
+plugins apart, how many characters were on each list, and how many frames were
+left to the game's version ("decomp: the characters' frame, ms on the main
+thread ...").
+
+The next two are on the list by default at a converted frame rate, and at every rate with the frame clock on (the Native frame clock setting, or `BBHOST_FRAME_CLOCK=1`); at
 the game's own 30 with the clock off the game's functions stay. Both run the game's own function around a countdown the
 game counts in its 30 fps frames, which ours counts in 30 fps frames of game time: a frame in which no 30 fps frame
 begins holds it.
@@ -623,7 +660,7 @@ Switches for a run:
 | `BBHOST_DECOMP_COMPARE=1` | functions with a compare mode run it instead |
 | `BBHOST_GUEST_FALLBACK=1` | the game's image loaded at its fallback address (0x300000000) on Linux too, where Windows always has it (its own address is taken there before the program begins): code that uses a Binary Ninja address without the image's slide reads somewhere else then |
 
-The log says at start how many are ours ("decomp: 224 of 224 functions ours,
+The log says at start how many are ours ("decomp: 226 of 226 functions ours,
 0 the game's"), then names them in parts a log line holds: "decomp: the
 game's (1/1): ..." for those switched off or not placed, then "decomp: ours
 (1/6): ...".

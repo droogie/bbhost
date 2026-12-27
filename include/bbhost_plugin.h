@@ -1,4 +1,4 @@
-/* bbhost plugin API, version 32.
+/* bbhost plugin API, version 33.
  *
  * A plugin is a shared library (.so on Linux, .dll on Windows) in
  * <exe dir>/plugins or <data>/plugins. The host loads every one at start and
@@ -42,7 +42,7 @@
 extern "C" {
 #endif
 
-#define BB_PLUGIN_API_VERSION 32
+#define BB_PLUGIN_API_VERSION 33
 
 #if defined(_WIN32)
 #define BB_PLUGIN_EXPORT __declspec(dllexport)
@@ -677,6 +677,19 @@ typedef struct BbTalkCall {
                             after a command */
 } BbTalkCall;
 typedef void (*BbTalkFn)(BbTalkCall* call, void* user);
+/* Version 33: one character's frame, as an on_chr_update callback sees it and
+ * changes it. The host appends fields: check `size` for one newer than your
+ * build. */
+typedef struct BbChrUpdate {
+    uint32_t size;    /* the bytes filled */
+    uint32_t reserved;
+    const BbChr* chr; /* who: gone after the call */
+    float step;       /* the seconds this frame is long for the character, the plugin's to change: half of them and it
+                         goes at half its speed, 0 and it stands still. With several plugins, as the one before left it */
+    float game_step;  /* what the game gave it: the frame's step, or that of several frames for a character it does
+                         not update in every one */
+} BbChrUpdate;
+typedef void (*BbChrUpdateFn)(BbChrUpdate* update, void* user);
 /* Version 31: the state descriptions draw_state reads and draw_state_make
  * takes - the engine's own, in Direct3D 11's terms, 0-based. Blend factors:
  * ZERO 0, ONE 1, SRC_COLOR 2, INV_SRC_COLOR 3, SRC_ALPHA 4, INV_SRC_ALPHA 5,
@@ -800,7 +813,15 @@ typedef struct BbHostApi {
      * "ng_cycle", "deaths", "true_deaths", "coop_helps", "invader_kills",
      * "play_time_ms" (these load with the world: at the title they read
      * 0). 0 on success; 1 for an unknown name or when no character is
-     * loaded. Write from on_frame. */
+     * loaded. Write from on_frame.
+     * "hp" and "stamina" are set on the character in the world and kept
+     * within their maximum; 0 hit points kill the hunter. "max_hp" and
+     * "max_stamina" can only be set there (1 at the title). They are what the
+     * maximum comes to with the runes and effects that are on now, and go up
+     * and down with those; a higher "max_hp" gives as many hit points as it
+     * adds, as a rune does, so set "hp" after it. They last until the next
+     * loading screen or level-up, when the game takes the hunter's own again.
+     * (Before host v0.3.1 none of the four had an effect in play.) */
     int (*player_stat_get)(const char* name, int64_t* value);
     int (*player_stat_set)(const char* name, int64_t value);
 
@@ -1563,6 +1584,36 @@ typedef struct BbHostApi {
     int (*event_condition)(const char* name, int32_t bank, int32_t id, BbEventConditionFn fn, void* user);
     int (*talk_function)(const char* name, int32_t id, BbTalkFn fn, void* user);
     int (*talk_command)(const char* name, int32_t id, BbTalkFn fn, void* user);
+    /* Version 33: a character's own time. The game gives each character the
+     * length of its frame in seconds, and what the character does goes by it:
+     * its AI, its moves and falls, its animations and attacks, its stamina, the
+     * effects on it. fn(update, user) is called with every character whose turn
+     * it is in this frame - the player, those near, and in their turn those the
+     * game updates every few frames - before any of them begins it, and may
+     * change update->step. The pause of a hit is the game's own use of the
+     * same thing, and comes on top.
+     *
+     * Multiply the step rather than set it, so that what another plugin has
+     * made of it stays. 0 is a step as any other; one below 0, or no number, is
+     * not taken. What has left a character, a bullet or a spell, goes by the
+     * frame's own time, as does everything that is no character
+     * (set_time_scale is for the whole game).
+     *
+     * On the game's main thread, once a frame for each. fn may read, change a
+     * character's values and call the game; not from here: anything that loads
+     * or removes characters or maps (from on_frame). `name` is the plugin's
+     * BbPluginInfo name, and the plugin must say that it changes the game
+     * (BB_PLUGIN_GAMEPLAY).
+     *
+     * From bb_plugin_image on, any thread. The same fn and user again change
+     * nothing; fn NULL takes the one with that user away, and once that returns
+     * it is not running and is not called again (from inside a callback: not
+     * called again). Not called while the plugin is off. One that throws is
+     * caught where the host can and not called until it is registered again. 0
+     * on success; 1 for a plugin without the flag, or a bad argument; 2 when
+     * this run has the game's own version of the characters' frame (another
+     * eboot than 1.09's, BBHOST_DECOMP=0). */
+    int (*on_chr_update)(const char* name, BbChrUpdateFn fn, void* user);
 } BbHostApi;
 
 #define BB_SNAP_PIXELS 0xffffffffu /* version 18: scene_snap's grid the 3D's own pixels */

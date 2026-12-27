@@ -58,9 +58,6 @@ struct GxResourceInfo {
     // wrote it (the words' hash): one T#, one id, never reused for other words.
     std::uint32_t view_id = 0;
     std::uint64_t view_words = 0;
-    // The census of BBHOST_TEX_NODATA=census: a texture made without data, its memory's hash (gx_memory_hash) as it
-    // was made - what the texture cache compares at its first upload; 0 otherwise.
-    std::uint64_t nodata_hash = 0;
     // A texture made with data from a TPF: its entry's name and the pack it is in (texture_origin's names, by
     // texture_name_of); 0 when not known.
     std::uint32_t name = 0;
@@ -68,11 +65,6 @@ struct GxResourceInfo {
 // D3D11_BIND_DEPTH_STENCIL: drawn into and cleared as depth, and nothing without it ever is (the game's and YEBIS's
 // textures alike).
 inline bool gx_bound_as_depth(const GxResourceInfo& r) { return (r.bind & 0x40) != 0; }
-// A sampled hash of guest memory [va, va + bytes): whole up to 256 KiB, else 4096 runs of 64 bytes spread over it. Never
-// 0; 0 when not mapped.
-std::uint64_t gx_memory_hash(std::uint64_t va, std::uint64_t bytes);
-// BBHOST_TEX_NODATA=census: the registry hashes textures made without data as they are made.
-bool gx_nodata_census();
 // A guest address as Binary Ninja shows it (the preferred slide).
 std::uint64_t gx_guest_to_bn(std::uint64_t va);
 
@@ -116,9 +108,11 @@ bool gx_resource_overlapping(std::uint64_t va, std::size_t bytes, GxResourceInfo
 // device made (1) or a Scaleform texture's plane (2) - not GX's - holds any
 // of [va, va + bytes); 0 for neither, and without the census.
 int gx_middleware_at(std::uint64_t va, std::size_t bytes);
-// Whether the live GX buffer whose memory starts at `memory` is a constant
-// buffer (bind flags exactly 4): its renamed copies hold constants only.
-bool gx_constant_buffer_at(std::uint64_t memory);
+// The live GX buffer whose memory starts at `memory` as a word
+// (engine/buffers_at.h: a constant buffer, whose renamed copies hold constants
+// only; vertex data the CPU rewrites), 0 when none does. Any thread, without the
+// registry's lock.
+std::uint64_t gx_buffer_at(std::uint64_t memory);
 // The registry's write sequence now (bumped by every creation with data and
 // every Map), and the latest of the live resources overlapping [va, va +
 // bytes) (0: none overlaps) - whether GX wrote any of them since a moment

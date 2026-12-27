@@ -118,9 +118,95 @@ u32 halved_from(std::map<u32, std::vector<u32>>& def, u32 id) {
     return at;
 }
 
+// A 32-bit float made a 16-bit one toward zero, small ones kept (what a device does under RoundingModeRTZ 16 and
+// DenormPreserve 16), and back.
+u32 to_half(float x) {
+    const u32 b = std::bit_cast<u32>(x), sign = b >> 16 & 0x8000u, size = b & 0x7fffffffu;
+    if (size > 0x7f800000u) return sign | 0x7e00u;
+    if (size == 0x7f800000u) return sign | 0x7c00u;
+    if (size >= 0x477fe000u) return sign | 0x7bffu;                                         // from 65504 on: the largest
+    if (size >= 0x38800000u) return sign | (size - 0x38000000u) >> 13;                       // from 2^-14 on
+    return sign | static_cast<u32>(std::trunc(std::ldexp(std::bit_cast<float>(size), 24)));  // steps of 2^-24
+}
+float from_half(u32 h) {
+    const u32 size = h & 0x7fffu;
+    const float x = size > 0x7c00u    ? std::numeric_limits<float>::quiet_NaN()
+                    : size == 0x7c00u ? std::numeric_limits<float>::infinity()
+                    : size >= 0x400u  ? std::bit_cast<float>((size << 13) + 0x38000000u)
+                                      : std::ldexp(static_cast<float>(size), -24);
+    return h & 0x8000u ? -x : x;
+}
+// A value as a stage puts it out to a 16-bit float target: by the device's conversion, or cut to one, toward zero - a finite
+// one brought into their range first where the word's bit 0 says that the target is one.
+u32 put_out(float v, u32 wide, bool device) {
+    if (device) return std::bit_cast<u32>(from_half(to_half(v)));
+    if (!(wide & 1)) return std::bit_cast<u32>(v) & 0xffffe000u;
+    return std::isfinite(v) ? std::bit_cast<u32>(std::min(std::max(v, -65504.0f), 65504.0f)) & 0xffffe000u : std::bit_cast<u32>(v);
+}
+bool same_number(u32 got, u32 want) { return (want & 0x7fffffffu) > 0x7f800000u ? (got & 0x7fffffffu) > 0x7f800000u : got == want; }
+constexpr float kInf = std::numeric_limits<float>::infinity(), kNan = std::numeric_limits<float>::quiet_NaN();
+constexpr float kSome[] = {0.0f, -0.0f, 1.0f, -1.0f, 0.3333f, 1e-8f, 3.3e-5f, -6.1e-5f, -1e-41f, 65503.9f, 65504.0f, 65519.0f, -65520.0f, 70000.0f, -1e30f, kInf, -kInf, kNan};
+float any_float(std::mt19937& rng) { return rng() % 4 ? kSome[rng() % std::size(kSome)] : std::bit_cast<float>(static_cast<u32>(rng())); }
+
+using Value = std::array<u32, 4>;
+// Value `want` of a rewrite, worked out from what it put in ahead of the store, for one pixel. `half`: the id of the 16-bit
+// float type. `reads` answers for an instruction that reads something from outside (a load, a fetch, a sample), `elsewhere`
+// for a value that was there before.
+template <class Reads, class Elsewhere>
+Value worked_out(const Rewrite& r, u32 want, u32 half, const Reads& reads, const Elsewhere& elsewhere) {
+    std::map<u32, Value> v;
+    const auto word = [&](u32 id) -> Value {
+        const auto it = v.find(id);
+        return it != v.end() ? it->second : elsewhere(id);
+    };
+    const auto f = [](u32 bits) { return std::bit_cast<float>(bits); };
+    for (const auto& i : r.added) {
+        const u32 op = op_of(i);
+        if (op == spv::OpDecorate || op == spv::OpMemberDecorate || op == spv::OpExtInstImport || op == spv::OpVariable || (op >= spv::OpTypeVoid && op <= spv::OpTypeFunction)) continue;
+        Value to{};
+        switch (op) {
+        case spv::OpAccessChain:
+        case spv::OpSampledImage: break;
+        case spv::OpLoad:
+        case spv::OpImageFetch:
+        case spv::OpImageSampleExplicitLod: to = reads(i, word); break;
+        case spv::OpConstant: to = {i[3], 0, 0, 0}; break;
+        case spv::OpCompositeExtract: to = {word(i[3])[i[4]], 0, 0, 0}; break;
+        case spv::OpConstantComposite:
+        case spv::OpCompositeConstruct:
+            for (std::size_t k = 3; k < i.size(); ++k) to[k - 3] = word(i[k])[0];
+            break;
+        case spv::OpConvertFToS: to = {static_cast<u32>(static_cast<std::int32_t>(f(word(i[3])[0]))), 0, 0, 0}; break;
+        case spv::OpFMul: to = {std::bit_cast<u32>(f(word(i[3])[0]) * f(word(i[4])[0])), 0, 0, 0}; break;
+        case spv::OpIAdd: to = {word(i[3])[0] + word(i[4])[0], 0, 0, 0}; break;
+        case spv::OpExtInst: {
+            const float a = f(word(i[5])[0]), b = i.size() > 6 ? f(word(i[6])[0]) : 0.0f, c = i.size() > 7 ? f(word(i[7])[0]) : 0.0f;
+            // (Of a number and none, NMin and NMax give the number.)
+            const float least = std::isnan(a) ? b : std::isnan(b) ? a : std::min(a, b), most = std::isnan(a) ? b : std::isnan(b) ? a : std::max(a, b);
+            const float x = i[4] == spv::GlslFma ? std::fma(a, b, c) : i[4] == spv::GlslNMin ? least : i[4] == spv::GlslNMax ? most : std::fabs(a);
+            CHECK(i[4] == spv::GlslFma || i[4] == spv::GlslNMin || i[4] == spv::GlslNMax || i[4] == spv::GlslFAbs);
+            to = {std::bit_cast<u32>(x), 0, 0, 0};
+            break;
+        }
+        case spv::OpBitcast: to = word(i[3]); break;
+        case spv::OpFConvert: to = {i[1] == half ? to_half(f(word(i[3])[0])) : std::bit_cast<u32>(from_half(word(i[3])[0])), 0, 0, 0}; break;
+        case spv::OpBitwiseAnd: to = {word(i[3])[0] & word(i[4])[0], 0, 0, 0}; break;
+        case spv::OpFOrdLessThan: to = {f(word(i[3])[0]) < f(word(i[4])[0]) ? 1u : 0u, 0, 0, 0}; break;
+        case spv::OpINotEqual: to = {word(i[3])[0] != word(i[4])[0] ? 1u : 0u, 0, 0, 0}; break;
+        case spv::OpSelect: to = word(i[3])[0] ? word(i[4]) : word(i[5]); break;
+        default: CHECK(!"an instruction this does not run");
+        }
+        v[i[2]] = to;
+        if (i[2] == want) return to;
+    }
+    CHECK(!"no such value among them");
+    return {};
+}
+
 // What the rewrite promises of `after`, made from `before`; `aside`: the control's; `worked`: the operation the alpha comes
-// from where the device makes it a half (0: elsewhere).
-void check_rewrite(const std::vector<u32>& before, const std::vector<u32>& after, u32 set, u32 binding, bool aside, u32 worked) {
+// from where the device makes it a half (0: elsewhere); `through`: of a scene through a filter, by the sampler named there.
+void check_rewrite(const std::vector<u32>& before, const std::vector<u32>& after, u32 set, u32 binding, bool aside, u32 worked,
+                   const merge_draws::Filtered* through = nullptr) {
     const auto [added, old_store, new_store] = check_kept(before, after);
     if (old_store.size() != 3 || new_store.size() != 3) return;
     const auto is = instructions(after);
@@ -140,6 +226,56 @@ void check_rewrite(const std::vector<u32>& before, const std::vector<u32>& after
     } else {
         const auto& alpha = def[both[6]];
         CHECK(alpha.size() == 5 && op_of(alpha) == spv::OpCompositeExtract && alpha[3] == old_store[2] && alpha[4] == 3);
+    }
+    if (through) {
+        u32 half = 0, wide_id = 0, uv = 0;
+        for (const auto& i : is) {
+            if (op_of(i) == spv::OpTypeFloat && i[2] == 16) half = i[1];
+            if (op_of(i) == spv::OpDecorate && i.size() == 4 && i[2] == spv::DecSpecId && i[3] == through->wide_spec) wide_id = i[1];
+            if (op_of(i) == spv::OpDecorate && i.size() == 4 && i[2] == spv::DecLocation && i[3] == 0 && op_of(def[i[1]]) == spv::OpVariable && def[i[1]][3] == spv::ScInput) uv = i[1];
+        }
+        std::mt19937 rng(59);
+        int wrong = 0;
+        for (int k = 0; k < 3000; ++k) {
+            const Value at = {std::bit_cast<u32>(static_cast<float>(rng() % 1280) / 1280.0f), std::bit_cast<u32>(static_cast<float>(rng() % 800) / 800.0f), 7u, 9u};
+            float here[4], beside[4];
+            for (int c = 0; c < 4; ++c) here[c] = any_float(rng), beside[c] = any_float(rng);
+            const u32 wide = k & 1 ? 255u : 0u;
+            const auto reads = [&](const std::vector<u32>& i, const auto& word) -> Value {
+                if (op_of(i) == spv::OpLoad) {
+                    if (i[3] == uv) return at;
+                    CHECK((in_set[i[3]] == set && in_binding[i[3]] == binding) || (in_set[i[3]] == through->set && in_binding[i[3]] == through->binding));
+                    return {};
+                }
+                CHECK(op_of(i) == spv::OpImageSampleExplicitLod && i.size() == (aside ? 8u : 7u));
+                const auto& both_of = def[i[3]];
+                CHECK(op_of(both_of) == spv::OpSampledImage);
+                const auto &image = def[both_of[3]], &sampler = def[both_of[4]];
+                CHECK(op_of(image) == spv::OpLoad && in_set[image[3]] == set && in_binding[image[3]] == binding);
+                CHECK(op_of(sampler) == spv::OpLoad && in_set[sampler[3]] == through->set && in_binding[sampler[3]] == through->binding);
+                const Value st = word(i[4]);
+                CHECK(st[0] == at[0] && st[1] == at[1] && i[5] == (aside ? spv::IoLod | spv::IoConstOffset : spv::IoLod) && word(i[6])[0] == 0);
+                if (aside) CHECK(word(i[7])[0] == 1 && word(i[7])[1] == 0);
+                Value to;
+                for (int c = 0; c < 4; ++c) to[static_cast<std::size_t>(c)] = std::bit_cast<u32>(aside ? beside[c] : here[c]);
+                return to;
+            };
+            const auto elsewhere = [&](u32 id) -> Value {
+                CHECK(id == wide_id && wide_id);
+                return {wide, 0, 0, 0};
+            };
+            const Rewrite put{added, old_store, new_store};
+            for (u32 c = 0; c < 3; ++c) {
+                const float texel = aside ? beside[c] : here[c];
+                const u32 want = put_out(std::isnan(texel) ? 0.0f : std::max(0.0f, texel), wide, worked != 0), got = worked_out(put, both[3 + c], half, reads, elsewhere)[0];
+                // (Either zero will do: the copy's shader gives one or the other by the device's max.)
+                if (!same_number(got, want) && ((got | want) & 0x7fffffffu) && !wrong++) {
+                    std::fprintf(stderr, "%s: %g (word %u): %08x, not %08x\n", g_case.c_str(), static_cast<double>(texel), wide, got, want);
+                }
+            }
+        }
+        CHECK(!wrong);
+        return;
     }
     u32 fetch = 0;
     for (u32 c = 0; c < 3; ++c) {
@@ -161,34 +297,8 @@ void check_rewrite(const std::vector<u32>& before, const std::vector<u32>& after
     CHECK(adds == (aside ? 1 : 0));
 }
 
-// A 32-bit float made a 16-bit one toward zero, small ones kept (what a device does under RoundingModeRTZ 16 and
-// DenormPreserve 16), and back.
-u32 to_half(float x) {
-    const u32 b = std::bit_cast<u32>(x), sign = b >> 16 & 0x8000u, size = b & 0x7fffffffu;
-    if (size > 0x7f800000u) return sign | 0x7e00u;
-    if (size == 0x7f800000u) return sign | 0x7c00u;
-    if (size >= 0x477fe000u) return sign | 0x7bffu;                                         // from 65504 on: the largest
-    if (size >= 0x38800000u) return sign | (size - 0x38000000u) >> 13;                       // from 2^-14 on
-    return sign | static_cast<u32>(std::trunc(std::ldexp(std::bit_cast<float>(size), 24)));  // steps of 2^-24
-}
-float from_half(u32 h) {
-    const u32 size = h & 0x7fffu;
-    const float x = size > 0x7c00u    ? std::numeric_limits<float>::quiet_NaN()
-                    : size == 0x7c00u ? std::numeric_limits<float>::infinity()
-                    : size >= 0x400u  ? std::bit_cast<float>((size << 13) + 0x38000000u)
-                                      : std::ldexp(static_cast<float>(size), -24);
-    return h & 0x8000u ? -x : x;
-}
-
-// The second draw's alpha, as the lift of its own shader gives it for a target of 16-bit floats: by the device's
-// conversion, or a value cut to them, toward zero - a finite one brought into their range first where the word's bit 0
-// says that the target is one.
-u32 alpha_of(float scale, float depth, float offset, u32 wide, bool device) {
-    const float v = std::fma(scale, depth, offset);
-    if (device) return std::bit_cast<u32>(from_half(to_half(v)));
-    if (!(wide & 1)) return std::bit_cast<u32>(v) & 0xffffe000u;
-    return std::isfinite(v) ? std::bit_cast<u32>(std::min(std::max(v, -65504.0f), 65504.0f)) & 0xffffe000u : std::bit_cast<u32>(v);
-}
+// The second draw's alpha, as the lift of its own shader gives it for a target of 16-bit floats.
+u32 alpha_of(float scale, float depth, float offset, u32 wide, bool device) { return put_out(std::fma(scale, depth, offset), wide, device); }
 // `after`, made from `before` by with_alpha: its colour what it was, and its alpha worked out from what was put in.
 void check_alpha(const std::vector<u32>& before, const std::vector<u32>& after, const merge_draws::AlphaFrom& from, bool aside) {
     const Rewrite r = check_kept(before, after);
@@ -215,22 +325,10 @@ void check_alpha(const std::vector<u32>& before, const std::vector<u32>& after, 
         CHECK(line && def[line].size() == 8 && op_of(def[line]) == spv::OpExtInst && def[line][4] == spv::GlslFma);
     }
     // Everything put in ahead of the store, run for a pixel.
-    using Value = std::array<u32, 4>;
-    const auto f = [](u32 bits) { return std::bit_cast<float>(bits); };
     const auto run = [&](float px, float py, float depth_here, float depth_aside, const float (&number)[4], u32 wide) {
-        std::map<u32, Value> v;
-        const auto word = [&](u32 id) -> Value {
-            if (const auto it = v.find(id); it != v.end()) return it->second;
-            if (spec.count(id) && spec[id] == 112) return {wide, 0, 0, 0};
-            CHECK(!"a value from elsewhere");
-            return {};
-        };
-        for (const auto& i : r.added) {
-            const u32 op = op_of(i);
-            if (op == spv::OpDecorate || op == spv::OpMemberDecorate || op == spv::OpExtInstImport || op == spv::OpVariable || (op >= spv::OpTypeVoid && op <= spv::OpTypeFunction)) continue;
-            Value& to = v[i[2]];
-            switch (op) {
-            case spv::OpLoad: {
+        const auto reads = [&](const std::vector<u32>& i, const auto& word) -> Value {
+            Value to{};
+            if (op_of(i) == spv::OpLoad) {
                 const auto& p = def[i[3]];
                 if (op_of(p) == spv::OpAccessChain) {
                     CHECK(p.size() == 5 && set[p[3]] == from.set && binding[p[3]] == from.block && word(p[4])[0] == 0);
@@ -240,58 +338,29 @@ void check_alpha(const std::vector<u32>& before, const std::vector<u32>& after, 
                 } else {
                     to = {std::bit_cast<u32>(px + 0.5f), std::bit_cast<u32>(py + 0.5f), 0, 0};  // FragCoord
                 }
-                break;
+                return to;
             }
-            case spv::OpAccessChain: break;
-            case spv::OpConstant: to = {i[3], 0, 0, 0}; break;
-            case spv::OpCompositeExtract: to = {word(i[3])[i[4]], 0, 0, 0}; break;
-            case spv::OpCompositeConstruct:
-                for (std::size_t k = 3; k < i.size(); ++k) to[k - 3] = word(i[k])[0];
-                break;
-            case spv::OpConvertFToS: to = {static_cast<u32>(static_cast<std::int32_t>(f(word(i[3])[0]))), 0, 0, 0}; break;
-            case spv::OpFMul: to = {std::bit_cast<u32>(f(word(i[3])[0]) * f(word(i[4])[0])), 0, 0, 0}; break;
-            case spv::OpIAdd: to = {word(i[3])[0] + word(i[4])[0], 0, 0, 0}; break;
-            case spv::OpImageFetch: {
-                const Value at = word(i[4]);
-                const u32 x = static_cast<u32>((px + 0.5f) * number[2]), y = static_cast<u32>((py + 0.5f) * number[3]);
-                CHECK(i[5] == spv::IoLod && word(i[6])[0] == 0 && at[1] == y);
-                const bool right = at[0] == x + 1;
-                CHECK(right || at[0] == x);
-                to = {std::bit_cast<u32>(right ? depth_aside : depth_here), 0x7fc00000u, 0x7fc00000u, 0x7fc00000u};
-                break;
-            }
-            case spv::OpExtInst: {
-                const float a = f(word(i[5])[0]), b = i.size() > 6 ? f(word(i[6])[0]) : 0.0f, c = i.size() > 7 ? f(word(i[7])[0]) : 0.0f;
-                const float x = i[4] == spv::GlslFma ? std::fma(a, b, c) : i[4] == spv::GlslNMin ? std::min(a, b) : i[4] == spv::GlslNMax ? std::max(a, b) : std::fabs(a);
-                CHECK(i[4] == spv::GlslFma || i[4] == spv::GlslNMin || i[4] == spv::GlslNMax || i[4] == spv::GlslFAbs);
-                to = {std::bit_cast<u32>(x), 0, 0, 0};
-                break;
-            }
-            case spv::OpBitcast: to = word(i[3]); break;
-            case spv::OpFConvert: to = {i[1] == half ? to_half(f(word(i[3])[0])) : std::bit_cast<u32>(from_half(word(i[3])[0])), 0, 0, 0}; break;
-            case spv::OpBitwiseAnd: to = {word(i[3])[0] & word(i[4])[0], 0, 0, 0}; break;
-            case spv::OpFOrdLessThan: to = {f(word(i[3])[0]) < f(word(i[4])[0]) ? 1u : 0u, 0, 0, 0}; break;
-            case spv::OpINotEqual: to = {word(i[3])[0] != word(i[4])[0] ? 1u : 0u, 0, 0, 0}; break;
-            case spv::OpSelect: to = word(i[3])[0] ? word(i[4]) : word(i[5]); break;
-            default: CHECK(!"an instruction this does not run");
-            }
-            if (i[2] == both[6]) return to[0];
-        }
-        CHECK(!"no alpha among them");
-        return 0u;
+            const Value at = word(i[4]);
+            const u32 x = static_cast<u32>((px + 0.5f) * number[2]), y = static_cast<u32>((py + 0.5f) * number[3]);
+            CHECK(op_of(i) == spv::OpImageFetch && i[5] == spv::IoLod && word(i[6])[0] == 0 && at[1] == y);
+            const bool right = at[0] == x + 1;
+            CHECK(right || at[0] == x);
+            return {std::bit_cast<u32>(right ? depth_aside : depth_here), 0x7fc00000u, 0x7fc00000u, 0x7fc00000u};
+        };
+        const auto elsewhere = [&](u32 id) -> Value {
+            CHECK(spec.count(id) && spec[id] == 112);
+            return {wide, 0, 0, 0};
+        };
+        return worked_out(r, both[6], half, reads, elsewhere)[0];
     };
-    constexpr float kInf = std::numeric_limits<float>::infinity(), kNan = std::numeric_limits<float>::quiet_NaN();
-    static constexpr float kSome[] = {0.0f, -0.0f, 1.0f, -1.0f, 0.3333f, 1e-8f, 3.3e-5f, -6.1e-5f, -1e-41f, 65503.9f, 65504.0f, 65519.0f, -65520.0f, 70000.0f, -1e30f, kInf, -kInf, kNan};
     std::mt19937 rng(46);
-    const auto any = [&] { return rng() % 4 ? kSome[rng() % std::size(kSome)] : std::bit_cast<float>(static_cast<u32>(rng())); };
+    const auto any = [&] { return any_float(rng); };
     int wrong = 0;
     for (int k = 0; k < 4000; ++k) {
         const float number[4] = {any(), any(), k % 3 ? 1.0f : 0.75f, k % 3 ? 1.0f : 0.5f}, here = any(), beside = any();
         const u32 wide = k & 1 ? 255u : 0u;
         const u32 want = alpha_of(number[0], aside ? beside : here, number[1], wide, from.device_halves), got = run(static_cast<float>(rng() % 4000), static_cast<float>(rng() % 3000), here, beside, number, wide);
-        const bool nan = (want & 0x7fffffffu) > 0x7f800000u;
-        const bool bad = nan ? (got & 0x7fffffffu) <= 0x7f800000u : got != want;
-        if (bad && !wrong++) {
+        if (!same_number(got, want) && !wrong++) {
             std::fprintf(stderr, "%s: %g * %g + %g (word %u): %08x, not %08x\n", g_case.c_str(), static_cast<double>(number[0]), static_cast<double>(aside ? beside : here),
                          static_cast<double>(number[1]), wide, got, want);
         }
@@ -313,19 +382,23 @@ struct Text {
     bool import = true;
     bool all = false;  // the entry point names every variable (SPIR-V 1.4's rule)
     bool halves = false, small_halves = true;  // 16-bit floats, by the device toward zero, small ones kept (SPIR-V 1.4)
+    // Another sampler beside the one all three images are sampled through (%own, binding 49), and the word of its targets'
+    // formats (%wide).
+    bool own = false;
+    bool moved = false;  // the texture coordinates at location 1
 };
 std::string text_of(const Text& t) {
     std::string s = "OpCapability Shader\nOpCapability DerivativeControl\n";
     if (t.halves) s += std::string("OpCapability Float16\nOpCapability RoundingModeRTZ\n") + (t.small_halves ? "OpCapability DenormPreserve\n" : "");
     if (t.import) s += "%glsl = OpExtInstImport \"GLSL.std.450\"\n";
-    s += "OpMemoryModel Logical GLSL450\nOpEntryPoint Fragment %main \"main\" " + t.interface + (t.all ? " %img0 %img1 %img2 %smp %cb" : "") + "\n";
+    s += "OpMemoryModel Logical GLSL450\nOpEntryPoint Fragment %main \"main\" " + t.interface + (t.all ? " %img0 %img1 %img2 %smp %cb" : "") + (t.all && t.own ? " %own" : "") + "\n";
     s += "OpExecutionMode %main OriginUpperLeft\n" + t.modes;
     if (t.halves) s += std::string("OpExecutionMode %main RoundingModeRTZ 16\n") + (t.small_halves ? "OpExecutionMode %main DenormPreserve 16\n" : "");
-    s += "OpDecorate %uv Location 0\nOpDecorate %out Location 0\n";
+    s += std::string("OpDecorate %uv Location ") + (t.moved ? "1" : "0") + "\nOpDecorate %out Location 0\n";
     for (int k = 0; k < 3; ++k) s += "OpDecorate %img" + std::to_string(k) + " DescriptorSet 1\nOpDecorate %img" + std::to_string(k) + " Binding " + std::to_string(16 + k) + "\n";
     s += "OpDecorate %smp DescriptorSet 1\nOpDecorate %smp Binding 48\nOpDecorate %cb DescriptorSet 2\nOpDecorate %cb Binding 138\n"
          "OpDecorate %cb_t Block\nOpMemberDecorate %cb_t 0 Offset 0\nOpDecorate %floats ArrayStride 16\n" +
-         t.decorations;
+         std::string(t.own ? "OpDecorate %own DescriptorSet 1\nOpDecorate %own Binding 49\nOpDecorate %wide SpecId 112\n" : "") + t.decorations;
     s += R"(
 %void = OpTypeVoid
 %fn = OpTypeFunction %void
@@ -361,26 +434,28 @@ std::string text_of(const Text& t) {
 %cb = OpVariable %p_cb Uniform
 %uv = OpVariable %p_in Input
 %out = OpVariable %p_out Output
-)" + std::string(t.halves ? "%half = OpTypeFloat 16\n%h2 = OpTypeVector %half 2\n" : "") + t.globals +
+)" + std::string(t.halves ? "%half = OpTypeFloat 16\n%h2 = OpTypeVector %half 2\n" : "") +
+         (t.own ? "%own = OpVariable %p_sampler UniformConstant\n%wide = OpSpecConstant %uint 255\n" : "") + t.globals +
          "%main = OpFunction %void None %fn\n%entry = OpLabel\n" + t.body + t.end + "OpFunctionEnd\n";
     return s;
 }
 
 // A sample of image `k` at the texture coordinates; `at`: at a value of its own.
-std::string sample(const std::string& to, int k, const std::string& at = "%st") {
+std::string sample(const std::string& to, int k, const std::string& at = "%st", const std::string& through = "%smp") {
     const std::string n = std::to_string(k);
-    return to + "_i = OpLoad %image %img" + n + "\n" + to + "_s = OpLoad %sampler %smp\n" + to + "_c = OpSampledImage %sampled " + to + "_i " + to + "_s\n" + to +
+    return to + "_i = OpLoad %image %img" + n + "\n" + to + "_s = OpLoad %sampler " + through + "\n" + to + "_c = OpSampledImage %sampled " + to + "_i " + to + "_s\n" + to +
            " = OpImageSampleExplicitLod %v4 " + to + "_c " + at + " Lod %f0\n";
 }
 const std::string kPlace = "%uv4 = OpLoad %v4 %uv\n%st = OpVectorShuffle %v2 %uv4 %uv4 0 1\n";
 const std::string kFlag = "%flag_p = OpAccessChain %p_f %cb %u0 %u1 %u0\n%flag = OpLoad %float %flag_p\n%on = OpFOrdEqual %bool %flag %f1\n";
 
 // The game's second draw: a colour of image `colour` under the constants' flag, the alpha from the depth through a table.
-std::string second(int colour, int depth, int table) {
-    return kPlace + kFlag + "OpSelectionMerge %join None\nOpBranchConditional %on %yes %no\n%yes = OpLabel\n" + sample("%c", colour) +
+// `through`, `depth_through`: the samplers of the colour and of the depth.
+std::string second(int colour, int depth, int table, const std::string& through = "%smp", const std::string& depth_through = "%smp") {
+    return kPlace + kFlag + "OpSelectionMerge %join None\nOpBranchConditional %on %yes %no\n%yes = OpLabel\n" + sample("%c", colour, "%st", through) +
            "%cr = OpCompositeExtract %float %c 0\n%cg = OpCompositeExtract %float %c 1\n%cb_ = OpCompositeExtract %float %c 2\nOpBranch %join\n%no = OpLabel\nOpBranch "
            "%join\n%join = OpLabel\n%r = OpPhi %float %cr %yes %f0 %no\n%g = OpPhi %float %cg %yes %f0 %no\n%b = OpPhi %float %cb_ %yes %f0 %no\n" +
-           sample("%d", depth) + "%d0 = OpCompositeExtract %float %d 0\n%look = OpCompositeConstruct %v2 %d0 %f0\n" + sample("%t", table, "%look") +
+           sample("%d", depth, "%st", depth_through) + "%d0 = OpCompositeExtract %float %d 0\n%look = OpCompositeConstruct %v2 %d0 %f0\n" + sample("%t", table, "%look") +
            "%t0 = OpCompositeExtract %float %t 0\n%k_p = OpAccessChain %p_f %cb %u0 %u2 %u0\n%k = OpLoad %float %k_p\n%a = OpExtInst %float %glsl Fma %t0 %k %f1\n";
 }
 
@@ -411,6 +486,39 @@ void refused(const std::string& name, const Text& t, const std::string& want, bo
     CHECK(!ok && m == before && set == 77 && binding == 77);
     if (why.find(want) == std::string::npos) {
         std::fprintf(stderr, "%s: refused for \"%s\", not \"%s\"\n", name.c_str(), why.c_str(), want.c_str());
+        ++g_failures;
+    }
+}
+
+// The same for a scene through a filter: the image at binding `want` and the sampler at `sampler`.
+void filtered_accepted(const std::string& name, const Text& t, u32 want, u32 sampler, spv_target_env env = SPV_ENV_VULKAN_1_0, u32 worked = 0) {
+    g_case = name + ", filtered";
+    const std::vector<u32> before = assemble(text_of(t), env);
+    if (before.empty()) return;
+    CHECK(valid(before));
+    for (const bool aside : {false, true}) {
+        std::vector<u32> m = before;
+        u32 set = 0, binding = 0;
+        std::string why;
+        merge_draws::Filtered through{112};
+        const bool ok = merge_draws::with_copy(m, set, binding, &why, aside, &through);
+        if (!ok) std::fprintf(stderr, "%s: refused: %s\n", g_case.c_str(), why.c_str());
+        CHECK(ok && set == 1 && binding == want && through.set == 1 && through.binding == sampler);
+        if (ok) check_rewrite(before, m, set, binding, aside, worked, &through);
+    }
+}
+void filtered_refused(const std::string& name, const Text& t, const std::string& want, u32 word = 112) {
+    g_case = name + ", filtered";
+    const std::vector<u32> before = assemble(text_of(t), t.halves ? SPV_ENV_VULKAN_1_2 : SPV_ENV_VULKAN_1_0);
+    if (before.empty()) return;
+    CHECK(valid(before));
+    std::vector<u32> m = before;
+    u32 set = 77, binding = 77;
+    std::string why;
+    merge_draws::Filtered through{word, 77, 77};
+    CHECK(!merge_draws::with_copy(m, set, binding, &why, false, &through) && m == before && set == 77 && binding == 77 && through.set == 77 && through.binding == 77);
+    if (why.find(want) == std::string::npos) {
+        std::fprintf(stderr, "%s: refused for \"%s\", not \"%s\"\n", g_case.c_str(), why.c_str(), want.c_str());
         ++g_failures;
     }
 }
@@ -545,6 +653,54 @@ int main() {
         t.small_halves = false;
         t.body = second(0, 1, 2) + pairs + "%rgba = OpCompositeConstruct %v4 %r_ %g_ %b_ %a_\n";
         refused("small halves lost", t, "made a half in a way");
+    }
+    // The scene through a filter: the copy's sampler goes in the place of the colour image's own.
+    {
+        Text t;
+        t.own = true;
+        t.body = second(0, 1, 2, "%own") + put;
+        filtered_accepted("the game's second draw", t, 16, 49);
+        accepted("a sampler of its own", t, 16);
+        t.all = true;
+        filtered_accepted("SPIR-V 1.5: every variable named", t, 16, 49, SPV_ENV_VULKAN_1_2);
+        t.all = false;
+        t.body = second(2, 0, 1, "%own") + put;
+        filtered_accepted("the colour's image is the last", t, 18, 49);
+        t.body = second(0, 1, 2, "%smp", "%own") + put;
+        filtered_refused("the colour's sampler the table's too", t, "no sampler to itself");
+        t.body = second(0, 1, 2, "%own", "%own") + put;
+        filtered_refused("the colour's sampler the depth's too", t, "no sampler to itself");
+        t.body = second(0, 1, 2) + put;
+        filtered_refused("one sampler for all", t, "no sampler to itself");
+        t.globals = "%own2 = OpVariable %p_sampler UniformConstant\n";
+        t.decorations = "OpDecorate %own2 DescriptorSet 1\nOpDecorate %own2 Binding 50\n";
+        t.body = second(0, 1, 2, "%own") + sample("%again", 0, "%st", "%own2") + put;
+        filtered_refused("the colour through two samplers", t, "no sampler to itself");
+        t.globals.clear(), t.decorations.clear();
+        t.body = kPlace + sample("%d", 1) + "%a = OpCompositeExtract %float %d 0\n%rgba = OpCompositeConstruct %v4 %f0 %f0 %f0 %a\n";
+        filtered_refused("an image it does not read", t, "no sampler to itself");
+        t.body = second(0, 1, 2, "%own") + put;
+        t.decorations = "OpDecorate %uv Flat\n";
+        filtered_refused("coordinates not worked out across the triangle", t, "no texture coordinates");
+        t.interface = "%uv %out %also";
+        t.decorations = "OpDecorate %also Location 1\n";
+        t.globals = "%also = OpVariable %p_in Input\n";
+        filtered_accepted("another input behind them", t, 16, 49);
+        t.interface = "%uv %out %also";
+        t.decorations = "OpDecorate %also Location 0\nOpDecorate %also Component 0\n";
+        t.globals = "%p_in2 = OpTypePointer Input %v2\n%also = OpVariable %p_in2 Input\n";
+        t.moved = true;
+        filtered_refused("two numbers there, the four elsewhere", t, "no texture coordinates");
+        t.moved = false;
+        t.interface = "%uv %out";
+        t.globals.clear();
+        t.decorations.clear();
+        filtered_refused("no word of the formats", t, "no word", 113);
+        t.halves = t.all = true;
+        t.body = second(0, 1, 2, "%own") + pairs + "%rgba = OpCompositeConstruct %v4 %r_ %g_ %b_ %a_\n";
+        filtered_accepted("pairs of halves", t, 16, 49, SPV_ENV_VULKAN_1_2, spv::OpExtInst);
+        t.small_halves = false;
+        filtered_refused("small halves lost", t, "made a half in a way");
     }
     // An id that has the number of an instruction or an index beside it: %80 comes from the colour's image, and NMax is
     // GLSL's 80; %3 too, and the alpha's place is 3.

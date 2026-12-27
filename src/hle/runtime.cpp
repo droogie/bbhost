@@ -418,7 +418,7 @@ void hle_patch_guest(ElfImage* image) {
     params_install(image);
     lua_events_install(image);
     event_flags_install(image);
-    player_data_install(image);
+    player_data_install(image, &world_gauge_rates);
     world_chr_install(image);
     // How often the distant characters move (engine/chr_rate.h).
     chr_rate_install(image);

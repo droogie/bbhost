@@ -5,7 +5,9 @@
 // end of each such copy the two must hold the same texels. Every texel whose
 // fetched bits differ adds one to the compare's slot. A fetch converts the
 // stored texel the same way for both images, so equal texels give equal bits
-// (NaNs included).
+// (NaNs included). With `within` above 0 it is a texel with a channel further
+// than that from the other's that counts (BBHOST_GRADING_TABLE=compare: a pixel
+// may round to the neighbouring colour there, and no further).
 //
 // Compiled offline (tools/build_shaders.sh) into imagecompare.spv.h.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -21,12 +23,14 @@ layout(push_constant) uniform Params {
     uint width;
     uint height;
     uint slot;
+    float within;
 };
 
 void main() {
     const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
     if (xy.x >= int(width) || xy.y >= int(height)) return;
-    const uvec4 a = floatBitsToUint(texelFetch(sampler2D(image_a, any_sampler), xy, 0));
-    const uvec4 b = floatBitsToUint(texelFetch(sampler2D(image_b, any_sampler), xy, 0));
-    if (any(notEqual(a, b))) atomicAdd(counts[slot], 1u);
+    const vec4 a = texelFetch(sampler2D(image_a, any_sampler), xy, 0);
+    const vec4 b = texelFetch(sampler2D(image_b, any_sampler), xy, 0);
+    const bool differ = within > 0.0 ? any(greaterThan(abs(a - b), vec4(within))) : any(notEqual(floatBitsToUint(a), floatBitsToUint(b)));
+    if (differ) atomicAdd(counts[slot], 1u);
 }

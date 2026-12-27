@@ -83,9 +83,15 @@ inline constexpr Rva CHR_DATA_MODULE_REFRESH_EFFECT_STATS_FN{0x1a572e0};
 inline constexpr Rva CHR_DATA_MODULE_INITIALIZE_NPC_STATS_FN{0x1a56c00};
 inline constexpr std::size_t CHR_DATA_MODULE_UNCONFIRMED_HP_LIKE_128_OFFSET = 0x128;
 inline constexpr std::size_t CHR_DATA_MODULE_UNCONFIRMED_HP_LIKE_12C_OFFSET = 0x12c;
+inline constexpr std::size_t CHR_DATA_MODULE_STAMINA_OFFSET = 0x134;
+inline constexpr std::size_t CHR_DATA_MODULE_MAX_STAMINA_OFFSET = 0x138;
+inline constexpr std::size_t CHR_DATA_MODULE_BASE_STAMINA_OFFSET = 0x13c;
 inline constexpr std::size_t CHR_DATA_MODULE_NAME_OFFSET = 0x158;
 inline constexpr std::size_t CHR_DATA_MODULE_NAME_SIZE = 0x20;
 inline constexpr std::size_t CHR_DATA_MODULE_FLAGS_OFFSET = 0x200;
+// Set: WorldChrMan leaves the character out of the full update (its lists,
+// RVA 0x19173b0, and the choice of update intervals before them).
+inline constexpr std::uint16_t CHR_DATA_MODULE_NOT_UPDATED_BIT = 0x0400;
 inline constexpr std::size_t CHR_DATA_MODULE_MAP_CONTEXT_PREFIX_SIZE = 0x344;
 inline constexpr std::size_t CHR_DATA_MODULE_MAP_CONTEXT_INDEX_BASE_OFFSET = 0x29c;
 inline constexpr std::size_t CHR_DATA_MODULE_MAP_CONTEXT_BLOCK_ID_OFFSET = 0x340;
@@ -468,7 +474,13 @@ struct alignas(16) SprjChrPhysicsModule {
     // Second contact record; how it differs from the first is not established.
     CSHitFloorInfo secondary_floor_info;
     CSSlopeCtrl slope_ctrl;
-    std::uint8_t _unk1d0[0x200];
+    std::uint8_t _unk1d0[0x10];
+    // Where the character stands: x, y, z.
+    float position[4];
+    std::uint8_t _unk1f0[0x190];
+    // Bit 0: see WorldChrMan::standing_ground_check.
+    std::uint8_t standing_flags;
+    std::uint8_t _unk381[0x4f];
 
     static constexpr const RuntimeClassSymbol& RUNTIME_CLASS = SPRJ_CHR_PHYSICS_MODULE_RUNTIME_CLASS;
 };
@@ -615,11 +627,18 @@ struct SprjChrDataModule {
     Unknown<0xbc> _unk34;
     ChrIns* related_chr;
     std::int32_t hp;
+    // Made anew from base_hp, with what runes and SpEffects do to it, each time the
+    // character moves: a maximum that is to last goes into the base. Stamina alike.
     std::int32_t max_hp;
-    Unknown<0x28> _unk100;
+    std::int32_t base_hp;
+    Unknown<0x24> _unk104;
     std::int32_t unconfirmed_hp_like_128;
     std::int32_t unconfirmed_hp_like_12c;
-    Unknown<0x28> _unk130;
+    Unknown<0x04> _unk130;
+    std::int32_t stamina;  // from -50 (a swing too many) to max_stamina
+    std::int32_t max_stamina;
+    std::int32_t base_stamina;
+    Unknown<0x18> _unk140;
     ChrDataModuleName name;
     Unknown<0x88> _unk178;
     std::uint16_t flags;
@@ -791,6 +810,8 @@ BB_OFFSET(SprjChrPhysicsModule, slope_ctrl, 0x190);
 static_assert(offsetof(SprjChrPhysicsModule, slope_ctrl) + offsetof(CSSlopeCtrl, floor_info) == 0x1b0,
               "SprjChrPhysicsModule::slope_ctrl.floor_info");
 BB_OFFSET(SprjChrPhysicsModule, _unk1d0, 0x1d0);
+BB_OFFSET(SprjChrPhysicsModule, position, 0x1e0);
+BB_OFFSET(SprjChrPhysicsModule, standing_flags, 0x380);
 
 BB_SIZE(SprjChrModuleBase, CHR_MODULE_BASE_SIZE);
 BB_SIZE(ChrDataModule, CHR_DATA_MODULE_PREFIX_SIZE);
@@ -806,6 +827,10 @@ BB_OFFSET(ChrDataModule, hp, CHR_DATA_MODULE_HP_OFFSET);
 BB_OFFSET(ChrDataModule, max_hp, CHR_DATA_MODULE_MAX_HP_OFFSET);
 BB_OFFSET(ChrDataModule, unconfirmed_hp_like_128, CHR_DATA_MODULE_UNCONFIRMED_HP_LIKE_128_OFFSET);
 BB_OFFSET(ChrDataModule, unconfirmed_hp_like_12c, CHR_DATA_MODULE_UNCONFIRMED_HP_LIKE_12C_OFFSET);
+BB_OFFSET(ChrDataModule, base_hp, CHR_DATA_MODULE_BASE_HP_OFFSET);
+BB_OFFSET(ChrDataModule, stamina, CHR_DATA_MODULE_STAMINA_OFFSET);
+BB_OFFSET(ChrDataModule, max_stamina, CHR_DATA_MODULE_MAX_STAMINA_OFFSET);
+BB_OFFSET(ChrDataModule, base_stamina, CHR_DATA_MODULE_BASE_STAMINA_OFFSET);
 BB_OFFSET(ChrDataModule, name, CHR_DATA_MODULE_NAME_OFFSET);
 BB_OFFSET(ChrDataModule, flags, CHR_DATA_MODULE_FLAGS_OFFSET);
 BB_OFFSET(ChrDataModuleName, length, 0x10);

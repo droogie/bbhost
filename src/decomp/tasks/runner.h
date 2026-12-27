@@ -47,6 +47,9 @@ std::string task_loop_longest(double ms);
 void task_loop_capped(std::uint64_t ticks);
 void task_loop_called(std::uint64_t ticks);
 
+// Those ticks a millisecond, by the host's clock.
+double task_loop_ticks_per_ms();
+
 // The points of a frame: before a group's first task and after its last one,
 // once a frame each, whether or not the group has any task in it. `fn` is
 // called on the game's main thread at the points asked for, with the frame's

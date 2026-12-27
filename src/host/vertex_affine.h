@@ -13,9 +13,10 @@
 // worked out there and then; what is left must be sums and products of numbers from the constant buffers, with x, y and z
 // in them to the first degree. Anything else (skinning, wind, a position the vertex's number decides, a branch, a write to
 // memory, which a triangle left out would leave out too) and there is no recipe: read() says why, and the mesh is drawn whole.
+// A mesh drawn several times at once has a matrix more for each: which rows it reads may rest on the instance's number.
 //
-// evaluate() then gives, for one draw's constant buffers and one part, the matrix; planes() the screen's four sides in the
-// mesh's own space; and past() which of them a box lies past.
+// evaluate() then gives, for one draw's constant buffers, one part and one instance, the matrix; planes() the screen's four
+// sides in the mesh's own space; and past() which of them a box lies past.
 //
 // The answer must never be wrong in one direction: a run left out that would have been seen is a hole. The GPU works in
 // 32-bit floats and rounds, and so do we. Beside each number of the matrix goes the sum of the magnitudes that made it, and a
@@ -43,6 +44,7 @@ struct Recipe {
     int part = -1;
     std::uint8_t part_dword = 0, part_shift = 0, part_bits = 0;
     std::uint32_t buffers = 0;  // bit k: it reads constant buffer k (TranslateResult::buffers)
+    bool by_instance = false;   // which dwords it reads rests on the instance's number
     // Which words of the Shape it was made with, bit n each: another draw's recipe is the same when these are.
     std::uint32_t formats_read = 0, strides_read = 0, w3_read = 0;
 
@@ -52,11 +54,11 @@ struct Recipe {
     struct Constant {
         float value;
     };
-    struct Whole {  // a dword of a constant buffer used as a whole number
-        std::uint32_t buffer, at;
+    struct Whole {  // dword at + instance x instance_step of a constant buffer, used as a whole number
+        std::uint32_t buffer, at, instance_step;
     };
-    struct Load {  // dword at + part x part_step + whole[a] x a_step + whole[b] x b_step of a buffer (-1: none)
-        std::uint32_t buffer, at, part_step;
+    struct Load {  // dword at + part x part_step + instance x instance_step + whole[a] x a_step + whole[b] x b_step of a buffer (-1: none)
+        std::uint32_t buffer, at, part_step, instance_step;
         std::int32_t a, b;
         std::uint32_t a_step, b_step;
     };
@@ -84,8 +86,9 @@ struct Matrix {
     float at[4][4];   // clip x, y, z and w: what stands before x, y, z and 1
     float sum[4][4];  // the magnitudes that were added up for each
 };
+// `instance`: gl_InstanceIndex, the draw's first instance counted in.
 // False: a buffer is missing or too short for what the recipe reads, or a number is not finite.
-bool evaluate(const Recipe& r, const Buffer* buffers, std::uint32_t part, Matrix& out);
+bool evaluate(const Recipe& r, const Buffer* buffers, std::uint32_t part, std::uint32_t instance, Matrix& out);
 
 struct Box {
     float middle[3], half[3];

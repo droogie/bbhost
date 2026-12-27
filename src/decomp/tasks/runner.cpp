@@ -471,6 +471,7 @@ void task_loop_capped(std::uint64_t ticks) {
 void task_loop_called(std::uint64_t ticks) {
     if (ticks < kSlept) g_now[kTaskCalls] += ticks;
 }
+double task_loop_ticks_per_ms() { return ticks_per_ms(); }
 
 void task_loop_points(TaskPointFn fn) { g_point_fn.store(fn, std::memory_order_release); }
 bool task_loop_point(int group, bool after, bool on) {

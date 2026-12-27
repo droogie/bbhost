@@ -7,7 +7,9 @@
 // itself (packs and compressed exports, a word decoded, a pack under a partial
 // EXEC, a pack read as an integer, a vertex shader with no half math, a
 // constant converted, a compute shader) with what the printer refuses of such
-// a lift. Each lift is printed, the source checked for the spellings that
+// a lift, and a packed export's rounding by its target, which a pipeline sets:
+// of a colour that varies, and of a constant one, where DXC leaves the setting
+// out. Each lift is printed, the source checked for the spellings that
 // keep its instructions, and - where DXC is installed (host/dxc.h) -
 // compiled: valid SPIR-V with the lift's interface and operations.
 // Synthetic programs only: no game shader is read.
@@ -664,6 +666,69 @@ void native_half_rtz() {
     gcn::set_native_half_rtz(false);
 }
 
+// The specialization constants a module declares, by their ids.
+std::vector<std::uint32_t> spec_ids(const std::vector<std::uint32_t>& w) {
+    std::vector<std::uint32_t> ids;
+    for (std::size_t i = 5; i < w.size() && (w[i] >> 16);) {
+        const std::uint32_t len = w[i] >> 16;
+        if ((w[i] & 0xffff) == spv::OpDecorate && len == 4 && w[i + 2] == spv::DecSpecId) ids.push_back(w[i + 3]);
+        i += len;
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+// A packed export on a device that does not round halves itself: rounded for
+// what the target holds, which a pipeline sets (gcn::kWideTargetSpecId). DXC's
+// module of a colour that varies has the setting. Of one that is a half
+// already (1 and 0: a mask, an outline) it does not, since both ways round it
+// the same, and that is no other interface. A setting the lift does not have
+// is one, and a source that lost one it reads is not printed.
+void target_rounding() {
+    const std::vector<std::uint32_t> setting{gcn::kWideTargetSpecId};
+    std::vector<std::uint32_t> lifts[2], dxc[2];
+    for (const bool constant : {false, true}) {
+        Asm a;
+        if (constant) {
+            a.vop1(1, 2, kOne);  // v_mov_b32
+            a.vop1(1, 3, kZero);
+        } else {
+            a.interp(2, 0, 0);
+            a.interp(3, 0, 1);
+        }
+        a.vop2(47, 4, kV + 2, 3);  // v_cvt_pkrtz_f16_f32
+        exp_mrt0_compr(a, 4, 4);
+        a.w.push_back(kEndpgm);
+        const gcn::LiftResult l = lift_ps(a.w);
+        lifts[constant] = l.spirv;
+        CHECK(spec_ids(l.spirv) == setting);
+        through_hlsl(l, constant ? "a constant colour, packed" : "a colour, packed", {"[[vk::constant_id(112)]] const uint spec112 = 255u;"}, false, nullptr,
+                     &dxc[constant]);
+    }
+    if (g_have_dxc) {
+        CHECK(spec_ids(dxc[false]) == setting);
+        CHECK(spec_ids(dxc[true]).empty());
+        CHECK(gcn::hlsl_interface_diff(dxc[true], lifts[true]) == "specialization constant 112 added");
+    }
+    spv::Module m;
+    m.capability(spv::CapShader);
+    m.memory_model(0, 1);
+    const spv::Id t_void = m.type_void(), t_f32 = m.type_float(32), t_v4f = m.type_vector(t_f32, 4);
+    const spv::Id out = m.global_variable(m.type_pointer(spv::ScOutput, t_v4f), spv::ScOutput);
+    m.decorate(out, spv::DecLocation, {0});
+    (void)m.spec_const_u32(255, 112);
+    const spv::Id fn = m.begin_function(t_void, m.type_function(t_void, {}));
+    m.label();
+    const spv::Id f = m.const_f32(0.5f);
+    m.store(out, m.emit(spv::OpCompositeConstruct, t_v4f, {f, f, f, f}));
+    m.emit_void(spv::OpReturn, {});
+    m.end_function();
+    m.entry_point(spv::EmFragment, fn, "main", {out});
+    m.execution_mode(fn, spv::ExOriginUpperLeft);
+    const gcn::HlslResult h = gcn::emit_hlsl(m.assemble());
+    CHECK(!h.ok() && !h.errors.empty() && h.errors[0].find("specialization constant") != std::string::npos);
+}
+
 }  // namespace
 
 // A typed load by index (tbuffer_load_format_xyzw idxen) from a V# in a
@@ -748,6 +813,7 @@ int main() {
     typed_load_bounds();
     image_store_bounds();
     native_half_rtz();
+    target_rounding();
     std::printf("gcn_hlsl_test: %d lifts printed, %d compiled by DXC%s\n", g_printed, g_compiled, g_have_dxc ? "" : " (no DXC)");
     if (g_failures) {
         std::fprintf(stderr, "gcn_hlsl_test: %d check(s) failed\n", g_failures);

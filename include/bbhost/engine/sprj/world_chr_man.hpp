@@ -199,7 +199,18 @@ struct WorldChrMan {
     std::uint32_t net_world_chr_sync_refresh_state;
     WorldAreaChr world_area_chr[WORLD_CHR_MAN_WORLD_AREA_CHR_COUNT];
     WorldBlockChr world_block_chr[WORLD_CHR_MAN_WORLD_BLOCK_CHR_COUNT];
-    Unknown<0x60> _unk5f70;
+    Unknown<0x54> _unk5f70;
+    // Whether bit 0 of +0x380 is set in the physics module of any character on
+    // full_update_list. While it is, a character that stands still, without
+    // that bit and updated every frame, has the ground under it looked for
+    // again each frame (RVA 0x1a4a730).
+    std::uint8_t standing_ground_check;
+    // Written by the collision transition's preparation (RVA 0x13cabd0): with
+    // the first set, the next update writes 1 and the second byte into
+    // ChrIns::map_collision_transition_state of the characters updated every
+    // frame, then clears both.
+    std::uint8_t collision_transition_ready[2];
+    Unknown<0x09> _unk5fc7;
     // One native-owned allocation per active set, with capacity * 0x18 bytes.
     // Indexed by compact registration position, not ChrSet selector. Entries
     // borrow actors; the finalization boundary frees only the arrays.
@@ -293,6 +304,8 @@ BB_OFFSET(WorldChrMan, net_world_chr_sync_refresh_state, 0xa6c);
 BB_OFFSET(WorldChrMan, world_area_chr, WORLD_CHR_MAN_WORLD_AREA_CHR_OFFSET);
 BB_OFFSET(WorldChrMan, world_block_chr, WORLD_CHR_MAN_WORLD_BLOCK_CHR_OFFSET);
 BB_OFFSET(WorldChrMan, _unk5f70, 0x5f70);
+BB_OFFSET(WorldChrMan, standing_ground_check, 0x5fc4);
+BB_OFFSET(WorldChrMan, collision_transition_ready, 0x5fc5);
 static_assert(offsetof(WorldChrMan, _unk5f70) + 0x250 == 0x61c0, "WorldChrMan update lists");
 BB_OFFSET(WorldChrMan, character_update_arrays, WORLD_CHR_MAN_CHARACTER_UPDATE_ARRAYS_OFFSET);
 BB_OFFSET(WorldChrMan, full_update_list, WORLD_CHR_MAN_FULL_UPDATE_LIST_OFFSET);

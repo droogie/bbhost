@@ -2,7 +2,6 @@
 
 #include "core/config.h"
 #include "core/elf.h"
-#include "core/portable.h"
 #include "core/thunk.h"
 #include "engine/addr.h"
 #include "engine/event_flags.h"
@@ -23,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -37,7 +37,6 @@ constexpr const char* kArchive = "dvdroot_ps4/script/talk/m24_02_00_00.talkesdbn
 constexpr const char* kScript = "t242307.esd";
 constexpr std::uint32_t kAltarBlock = 0x18020000;  // m24_02_00_00: the Altar of Despair's map
 constexpr std::uint64_t kApplyStats = 0x2013d00;   // the level-up's apply (the YES of "Spend ... Blood Echoes")
-constexpr std::uint64_t kWorldChrMan = 0x593e878;  // main player ChrIns at +0x60
 constexpr std::int64_t kEchoCap = 999999999;       // the game's own limit
 constexpr int kMenuWaitFrames = 120;               // the level-up menu not open by then: give up on it
 constexpr const char* kStats[6] = {"vitality", "endurance", "strength", "skill", "bloodtinge", "arcane"};
@@ -77,10 +76,6 @@ int g_moves_said = 0;
 
 std::uint64_t slot(std::uint64_t bn) { return g_slide + (bn - kPreferredGuestSlide); }
 void* code(std::uint64_t a) { return reinterpret_cast<void*>(static_cast<std::uintptr_t>(a)); }
-template <typename T>
-bool rd(std::uint64_t at, T* out) {
-    return host_read_safe(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(at)), out, sizeof(T));
-}
 
 std::optional<std::vector<std::uint8_t>> read_file(const fs::path& p) {
     std::ifstream f(p, std::ios::binary);
@@ -129,16 +124,8 @@ void apply(const Build& b) {
 
 // Lowering vitality, the apply takes the drop in maximum hit points off the
 // current ones, which can leave the hunter at 0 - dead at the altar. Rebirth
-// leaves them whole instead: the character's hit points and the record's.
-void heal() {
-    std::uint64_t man = 0, chr = 0, mods = 0, hp = 0;
-    std::int32_t max = 0;
-    if (!rd(slot(kWorldChrMan), &man) || !man || !rd(man + 0x60, &chr) || !chr || !rd(chr + 0x3b0, &mods) || !mods ||
-        !rd(mods + 0x20, &hp) || !hp || !rd(hp + 0xfc, &max) || max <= 0)
-        return;
-    std::memcpy(code(hp + 0xf8), &max, sizeof max);
-    player_stat_set("hp", max);
-}
+// leaves them whole instead.
+void heal() { player_stat_set("hp", std::numeric_limits<std::int32_t>::max()); }
 
 // The echoes for one level, as the level-up screen prices it (sub_1f2f5e0):
 // CalcCorrectGraph row 200's init_inclination_soul, adjustment_value,

@@ -238,9 +238,9 @@ std::atomic<std::uint64_t> g_picture{0};  // hle_video_set_picture: w << 32 | h,
 // Hands a frame to the presenter (host/window.cpp): the display buffer, cut to
 // the picture the game draws in it (hle_video_set_picture).
 void show_frame(int buffer, std::uint64_t display_va, unsigned dw, unsigned dh, const PresentFlip& flip) {
-    if (const std::uint64_t pic = g_picture.load(std::memory_order_relaxed)) {
-        dw = std::min(dw, static_cast<unsigned>(pic >> 32));
-        dh = std::min(dh, static_cast<unsigned>(pic & 0xffffffffu));
+    if (unsigned w = 0, h = 0; hle_video_picture(&w, &h)) {
+        dw = std::min(dw, w);
+        dh = std::min(dh, h);
     }
     host_present(buffer, display_va, dw, dh, flip);
 }
@@ -562,14 +562,14 @@ void present_flip(int buffer, std::uint64_t display_va, unsigned dw, unsigned dh
         ++next_f12;
         host_gpu_request_dump();
     }
-    // BBHOST_RT_REFILL_TEST=1: the re-created-target check, once the device is busy.
-    static bool refill_test = [] {
-        const char* e = std::getenv("BBHOST_RT_REFILL_TEST");
+    // BBHOST_CLEARS_TEST=1: the clears' self-test, once the device is busy.
+    static bool clears_test = [] {
+        const char* e = std::getenv("BBHOST_CLEARS_TEST");
         return e && e[0] == '1';
     }();
-    if (refill_test && count >= 120) {
-        refill_test = false;
-        host_gpu_refill_selftest();
+    if (clears_test && count >= 120) {
+        clears_test = false;
+        host_gpu_clears_selftest();
     }
     // F12: the images and the draw list in the folder the request made.
     if (std::string dir; host_gpu_take_dump_request(&dir) && display_va) {
@@ -1252,6 +1252,12 @@ GUEST_ABI int hle_video_status(int handle, void* st) {
 
 void hle_video_set_picture(unsigned w, unsigned h) {
     g_picture.store(w && h ? static_cast<std::uint64_t>(w) << 32 | h : 0, std::memory_order_relaxed);
+}
+bool hle_video_picture(unsigned* w, unsigned* h) {
+    const std::uint64_t pic = g_picture.load(std::memory_order_relaxed);
+    *w = static_cast<unsigned>(pic >> 32);
+    *h = static_cast<unsigned>(pic & 0xffffffffu);
+    return pic != 0;
 }
 
 std::uint64_t hle_video_flip_count() { return g_flips_done.load(); }

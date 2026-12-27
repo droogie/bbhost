@@ -167,8 +167,8 @@ const char* make(const Source& s, Mesh& out) {
     return nullptr;
 }
 
-void keep(const Mesh& m, const vertex_affine::Planes* planes, std::int32_t base, std::vector<Range>& out) {
-    out.clear();
+void keep(const Mesh& m, const vertex_affine::Planes* planes, std::int32_t base, std::uint32_t instance, std::vector<Range>& out) {
+    const std::size_t before = out.size();
     unsigned off = 15;                      // the sides all of it lies past
     bool seen[kMostParts], every = true;    // the parts no side cuts: none of their pieces has to be asked about
     for (std::size_t k = 0; k < m.parts.size(); ++k) {
@@ -180,7 +180,7 @@ void keep(const Mesh& m, const vertex_affine::Planes* planes, std::int32_t base,
     const std::uint32_t end = m.triangles * 3;
     if (off) return;
     if (every) {
-        out.push_back({0, end, base});
+        out.push_back({0, end, base, instance});
         return;
     }
     for (std::size_t i = 0; i < m.pieces.size();) {
@@ -191,8 +191,8 @@ void keep(const Mesh& m, const vertex_affine::Planes* planes, std::int32_t base,
         }
         if (off) continue;
         const std::uint32_t first = run * kRun * 3, after = std::min(end, first + kRun * 3);
-        if (!out.empty() && out.back().first + out.back().count == first) out.back().count = after - out.back().first;
-        else out.push_back({first, after - first, base});
+        if (out.size() > before && out.back().first + out.back().count == first) out.back().count = after - out.back().first;
+        else out.push_back({first, after - first, base, instance});
     }
 }
 

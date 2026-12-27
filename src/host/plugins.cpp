@@ -44,6 +44,7 @@
 #include "hle/np.h"
 #include "host/audio_crush.h"
 #include "host/bindings.h"
+#include "host/chr_hooks.h"
 #include "host/chr_sets.h"
 #include "host/options.h"
 #include "host/plugin_files.h"
@@ -1294,11 +1295,12 @@ int api_screen_shapes(const char* name, const BbScreenTri* tris, std::size_t n) 
 
 // Version 31: the game's draws one by one (host/draw_hooks.h, hle/gx_trace.cpp).
 int shader_owner(const char* name);
+bool too_early(const char* name, const char* call) {
+    if (g_early) host_log("plugin: %s: %s before the image phase - refused (from bb_plugin_image on)", name ? name : "", call);
+    return g_early;
+}
 int api_on_task(const char* name, const char* group, std::uint32_t when, BbTaskFn fn, void* user) {
-    if (g_early) {
-        host_log("plugin: %s: on_task before the image phase - refused (from bb_plugin_image on)", name ? name : "");
-        return 1;
-    }
+    if (too_early(name, "on_task")) return 1;
     if (!known(name).here) {  // it would be called whether its plugin is on or off
         host_log("plugin: on_task: no plugin's name is \"%s\" - refused", name ? name : "");
         return 1;
@@ -1309,21 +1311,21 @@ int api_on_task(const char* name, const char* group, std::uint32_t when, BbTaskF
 // Plugin API 32's lines of the scripts (host/script_hooks.h): for a plugin
 // that says it changes the game, whose worlds are its own online.
 bool changes_the_game(const char* name) { return (known(name).flags & BB_PLUGIN_GAMEPLAY) != 0; }
-bool script_line_early(const char* name, const char* call) {
-    if (g_early) host_log("plugin: %s: %s before the image phase - refused (from bb_plugin_image on)", name ? name : "", call);
-    return g_early;
-}
 int api_event_instruction(const char* name, std::int32_t bank, std::int32_t id, BbEventInstructionFn fn, void* user) {
-    return script_line_early(name, "event_instruction") ? 1 : script_hooks::event_instruction(name, changes_the_game(name), bank, id, fn, user);
+    return too_early(name, "event_instruction") ? 1 : script_hooks::event_instruction(name, changes_the_game(name), bank, id, fn, user);
 }
 int api_event_condition(const char* name, std::int32_t bank, std::int32_t id, BbEventConditionFn fn, void* user) {
-    return script_line_early(name, "event_condition") ? 1 : script_hooks::event_condition(name, changes_the_game(name), bank, id, fn, user);
+    return too_early(name, "event_condition") ? 1 : script_hooks::event_condition(name, changes_the_game(name), bank, id, fn, user);
 }
 int api_talk_function(const char* name, std::int32_t id, BbTalkFn fn, void* user) {
-    return script_line_early(name, "talk_function") ? 1 : script_hooks::talk_function(name, changes_the_game(name), id, fn, user);
+    return too_early(name, "talk_function") ? 1 : script_hooks::talk_function(name, changes_the_game(name), id, fn, user);
 }
 int api_talk_command(const char* name, std::int32_t id, BbTalkFn fn, void* user) {
-    return script_line_early(name, "talk_command") ? 1 : script_hooks::talk_command(name, changes_the_game(name), id, fn, user);
+    return too_early(name, "talk_command") ? 1 : script_hooks::talk_command(name, changes_the_game(name), id, fn, user);
+}
+// Version 33: a character's own time (host/chr_hooks.h).
+int api_on_chr_update(const char* name, BbChrUpdateFn fn, void* user) {
+    return too_early(name, "on_chr_update") ? 1 : chr_hooks::add(name, changes_the_game(name), fn, user);
 }
 
 int api_on_draw(const char* name, BbDrawFn fn, void* user) { return draw_hooks::add(name, name ? shader_owner(name) : 0, fn, user); }
@@ -1979,6 +1981,7 @@ const BbHostApi g_api = {
     &api_screen_shapes,
     &api_on_draw, &api_draw_texture_name, &api_draw_state, &api_draw_state_make,
     &api_on_task, &api_event_instruction, &api_event_condition, &api_talk_function, &api_talk_command,
+    &api_on_chr_update,
 };
 
 std::string read_file(const std::string& path) {
@@ -2160,6 +2163,7 @@ void drop_plugin(const Plugin& p, ImageChanges* changes) {
     draw_hooks::drop_plugin(p.name);
     task_hooks::drop_plugin(p.name);
     script_hooks::drop_plugin(p.name);
+    chr_hooks::drop_plugin(p.name);
     let_go(p.name);
     const auto its = [&](const auto& c) { return its_own(p, reinterpret_cast<const void*>(c.fn)); };
     {
@@ -2331,6 +2335,7 @@ void plugins_load() {
             draw_hooks::plugin_on(p.name, false);
             task_hooks::plugin_on(p.name, false);
             script_hooks::plugin_on(p.name, false);
+            chr_hooks::plugin_on(p.name, false);
         }
         if (const int aa = render_api::aa_of_flags(flags); aa != kAaNone) {
             std::lock_guard<std::mutex> lk(g_aa_mu);
@@ -2513,6 +2518,7 @@ void plugins_frame() {
             draw_hooks::plugin_on(r.name, on);
             task_hooks::plugin_on(r.name, on);
             script_hooks::plugin_on(r.name, on);
+            chr_hooks::plugin_on(r.name, on);
             aa_update();
         } else if (r.kept) {
             const std::string raw = toml_value(r.value);

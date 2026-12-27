@@ -4,8 +4,13 @@
 // by a hair, crossed, degenerate, behind the eye and past the depth range.
 #include "host/full_write.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
+#include <limits>
 
 namespace {
 
@@ -190,6 +195,86 @@ void texel_mapping() {
         in.pos[1][3] = 2.0f;  // w not 1: not linear in the window
         CHECK_EQ(full_write::texel_exact(in, plain), 0);
     }
+    // One triangle over the screen, as the game draws its passes: made from the size in floats, its far corner is a unit in the
+    // last place off at 1920 and at 3840 across. What counts is how far off that leaves the picture's own pixels.
+    const auto one = [&](std::uint32_t w, std::uint32_t h, float far_x, float far_y, float u0, float u2, int prim = full_write::kPrimTriangleList) {
+        Input in = base();
+        in.width = w;
+        in.height = h;
+        in.vp_x = 0;
+        in.vp_y = static_cast<float>(h);
+        in.vp_w = static_cast<float>(w);
+        in.vp_h = -static_cast<float>(h);
+        verts(in, prim, {{-1, -1}, {-1, far_y}, {far_x, -1}});
+        const float uv[3][2] = {{u0, 1}, {u0, -1}, {u2, 1}};
+        return full_write::off_over_target(in, uv);
+    };
+    for (const std::uint32_t w : {1920u, 3840u}) {
+        const std::uint32_t h = w * 9 / 16;
+        CHECK_EQ(one(w, h, 3.0f, 3.0f, 0.0f, 2.0f) < 1e-12, 1);
+        const double across = one(w, h, 3.00000024f, 3.0f, 0.0f, 2.0f), down = one(w, h, 3.0f, 3.00000024f, 0.0f, 2.0f);
+        CHECK_EQ(across > 5.9e-8 && across < 6.1e-8, 1);  // (half of the corner's 1.2e-7)
+        CHECK_EQ(down > 5.9e-8 && down < 6.1e-8, 1);
+        CHECK_EQ(one(w, h, 3.00000048f, 3.0f, 0.0f, 2.0f) > 1e-7, 1);  // two units
+        CHECK_EQ(one(w, h, 3.0f, 3.0f, 1.5e-7f, 2.0f) > 1e-7, 1);      // the picture's own left edge off
+        CHECK_EQ(std::isinf(one(w, h, -1.0f, 3.0f, 0.0f, 2.0f)), 1);   // no area
+        CHECK_EQ(std::isinf(one(w, h, 3.0f, 3.0f, 0.0f, std::numeric_limits<float>::quiet_NaN())), 1);
+    }
+    // A rectangle list's fourth corner is off by what the two beside it are together.
+    {
+        Input in = base();
+        in.width = 1920;
+        in.height = 1080;
+        in.vp_x = in.vp_y = 0;
+        in.vp_w = 1920;
+        in.vp_h = 1080;
+        verts(in, full_write::kPrimRectList, {{-1, -1}, {1, -1}, {-1, 1}});
+        const float uv[3][2] = {{0, 0}, {1.0f, 8e-8f}, {0, 1.0000001f}};
+        CHECK_EQ(full_write::texel_exact(in, uv, 1.5e-7), 0);
+        CHECK_EQ(full_write::texel_exact(in, uv, 2.1e-7), 1);
+    }
+    // Any triangle over the target: no pixel's centre is further off than told, and one at the edge almost that far.
+    std::uint32_t seed = 12;
+    const auto lot = [&] {  // -1 to 1
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<double>(seed >> 8) / (1 << 23) - 1.0;
+    };
+    int near = 0;
+    for (int round = 0; round < 400; ++round) {
+        constexpr int W = 96, H = 54;
+        Input in = base();
+        in.width = W;
+        in.height = H;
+        in.vp_x = in.vp_y = 0;
+        in.vp_w = W;
+        in.vp_h = H;
+        const double p[3][2] = {{-1.5 + 0.4 * lot(), -1.5 + 0.4 * lot()}, {-1.5 + 0.4 * lot(), 5 + lot()}, {5 + lot(), -1.5 + 0.4 * lot()}};
+        verts(in, full_write::kPrimTriangleList, {{static_cast<float>(p[0][0]), static_cast<float>(p[0][1])}, {static_cast<float>(p[1][0]), static_cast<float>(p[1][1])},
+                                                   {static_cast<float>(p[2][0]), static_cast<float>(p[2][1])}});
+        float uv[3][2];
+        for (int v = 0; v < 3; ++v)
+            for (int axis = 0; axis < 2; ++axis) uv[v][axis] = static_cast<float>((in.pos[v][axis] + 1.0) / 2.0 + 0.01 * lot());
+        const double told = full_write::off_over_target(in, uv);
+        double most = 0;
+        // Each pixel's centre from the plane through the three corners' coordinates: by the two edges from the first.
+        const double e1[2] = {in.pos[1][0] - static_cast<double>(in.pos[0][0]), in.pos[1][1] - static_cast<double>(in.pos[0][1])};
+        const double e2[2] = {in.pos[2][0] - static_cast<double>(in.pos[0][0]), in.pos[2][1] - static_cast<double>(in.pos[0][1])};
+        const double det = e1[0] * e2[1] - e1[1] * e2[0];
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const double own[2] = {(x + 0.5) / W, (y + 0.5) / H};
+                const double d[2] = {own[0] * 2 - 1 - in.pos[0][0], own[1] * 2 - 1 - in.pos[0][1]};
+                const double a = (d[0] * e2[1] - d[1] * e2[0]) / det, b = (e1[0] * d[1] - e1[1] * d[0]) / det;
+                for (int axis = 0; axis < 2; ++axis) {
+                    const double c = uv[0][axis] + a * (static_cast<double>(uv[1][axis]) - uv[0][axis]) + b * (static_cast<double>(uv[2][axis]) - uv[0][axis]);
+                    most = std::max(most, std::fabs(c - own[axis]));
+                }
+            }
+        }
+        CHECK_EQ(most <= told * (1 + 1e-9), 1);
+        near += most > 0.95 * told;
+    }
+    CHECK_EQ(near > 380, 1);
     // An image of another size: where it is said to be known, no coordinate a rounding could give finds another texel.
     int known = 0, unknown = 0;
     for (std::uint32_t size : {4u, 720u, 800u, 1080u, 1280u, 1440u, 1920u, 2560u}) {
@@ -232,12 +317,70 @@ void texel_mapping() {
     CHECK_EQ(fits(1280, 800, 1280, 600), 1);
 }
 
+// Another size through a linear filter: where it is said to be steady, no coordinate as far off as an interpolation may end finds
+// another step of the filter, or another texel.
+void filtered_sizes() {
+    const float plain[4][2] = {{0, 1}, {1, 1}, {0, 0}, {1, 0}};
+    const auto over = [&](std::uint32_t W, std::uint32_t H) {
+        Input in = base();
+        in.width = W;
+        in.height = H;
+        in.vp_x = in.vp_y = 0;
+        in.vp_w = static_cast<float>(W);
+        in.vp_h = static_cast<float>(H);
+        verts(in, full_write::kPrimTriangleStrip, {{-1, 1}, {1, 1}, {-1, -1}, {1, -1}});
+        return in;
+    };
+    int steady = 0, not_steady = 0;
+    for (std::uint32_t size : {4u, 720u, 800u, 1080u, 1280u, 1440u, 1920u, 2560u, 3840u, 5120u}) {
+        const Input in = over(size, size);
+        for (std::uint32_t texels = 1; texels <= size + size / 2; texels += size < 1000 ? 1 : 7) {
+            // (each way by itself, the other one's at the picture's own size, which is steady)
+            const bool across = full_write::filter_steady(in, plain, texels, size), down = full_write::filter_steady(in, plain, size, texels);
+            CHECK_EQ(across, down);
+            int moved = 0;
+            for (std::uint32_t x = 0; x < size; ++x) {
+                const double u = (x + 0.5) / size;
+                const auto step = [&](double v) { return std::floor((v * texels - 0.5) * 256 + 0.5); };
+                moved += step(u - 4.9e-7) != step(u + 4.9e-7);
+            }
+            if (across) CHECK_EQ(moved, 0);
+            across ? ++steady : ++not_steady;
+        }
+    }
+    CHECK_EQ(steady > 100 && not_steady > steady, 1);
+    const auto fits = [&](std::uint32_t W, std::uint32_t H, std::uint32_t w, std::uint32_t h) {
+        return full_write::filter_steady(over(W, H), plain, w, h) ? 1 : 0;
+    };
+    CHECK_EQ(fits(1280, 800, 960, 600), 1);
+    CHECK_EQ(fits(1280, 800, 640, 400), 1);
+    CHECK_EQ(fits(1280, 800, 1280, 800), 1);
+    // The size itself: up to 4K, not above it (an RTX 4070 finds another step there: kApart).
+    CHECK_EQ(fits(3840, 2160, 3840, 2160), 1);
+    CHECK_EQ(fits(2160, 3840, 2160, 3840), 1);
+    CHECK_EQ(fits(4096, 2160, 4096, 2160), 0);
+    CHECK_EQ(fits(5120, 2160, 5120, 2160), 0);
+    CHECK_EQ(fits(2160, 5120, 2160, 5120), 0);
+    CHECK_EQ(fits(3840, 2160, 2880, 1620), 1);
+    CHECK_EQ(fits(1920, 1080, 1280, 720), 1);
+    CHECK_EQ(fits(3840, 2160, 2560, 1440), 0);  // (two thirds: a sixth of a step from the middle, too near at that size)
+    CHECK_EQ(fits(1280, 800, 853, 533), 0);
+    CHECK_EQ(fits(1280, 800, 0, 600), 0);
+    // Coordinates that are not the pixel's own place to a ten-millionth.
+    float off[4][2];
+    std::memcpy(off, plain, sizeof(off));
+    off[1][0] += 5e-7f;
+    CHECK_EQ(full_write::texel_exact(over(1280, 800), off), 1);
+    CHECK_EQ(full_write::filter_steady(over(1280, 800), off, 960, 600), 0);
+}
+
 }  // namespace
 
 int main() {
     state_rules();
     geometry_cases();
     texel_mapping();
+    filtered_sizes();
     if (g_failures) {
         std::fprintf(stderr, "full_write_test: %d failures\n", g_failures);
         return 1;

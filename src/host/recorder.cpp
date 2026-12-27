@@ -89,7 +89,7 @@ const char* stream::op_name(stream::Op op) {
                                         "copy queries",   "timestamp",    "bind pipeline",  "bind sets",     "push constants", "update sets",
                                         "dispatch",       "clear depth",  "copy image",     "dispatch indirect", "marker",
                                         "push buffers",   "list draw",    "list run",       "update buffer",
-                                        "marker window",  "held draw"};
+                                        "marker window",  "held draw",    "host draw"};
     static_assert(sizeof(names) / sizeof(names[0]) == static_cast<std::size_t>(stream::Op::kCount), "a name for every op");
     const auto k = static_cast<std::size_t>(op);
     return k < static_cast<std::size_t>(stream::Op::kCount) ? names[k] : "?";
@@ -1169,6 +1169,14 @@ void replay_block(const Block& b) {
             vkCmdUpdateBuffer(cmd, r->buffer, r->offset, r->size, p + round8(sizeof(*r)));
             break;
         }
+        case Op::kHostDraw: {
+            const auto* r = reinterpret_cast<const stream::HostDraw*>(p);
+            op_marker(cmd, Op::kHostDraw, r->vertices, r->area.extent.width, r->area.extent.height);
+            vkCmdSetViewport(cmd, 0, 1, &r->viewport);
+            vkCmdSetScissor(cmd, 0, 1, &r->area);
+            vkCmdDraw(cmd, r->vertices, 1, 0, 0);
+            break;
+        }
         case Op::kCount: break;
         }
         at += h->bytes / 8;
@@ -1619,6 +1627,7 @@ std::string recorder_op_note_text_locked(const gpu_markers::Note& n) {
     case Op::kDispatch: std::snprintf(w, sizeof(w), "the host's own, %llux%llux%llu groups", a, b, c); break;
     case Op::kDispatchIndirect: std::snprintf(w, sizeof(w), "the host's own, arguments in buffer 0x%llx at %llu", a, b); break;
     case Op::kPushBuffers: std::snprintf(w, sizeof(w), "buffer 0x%llx and %llu more into set %llu", a, c ? c - 1 : 0, b); break;
+    case Op::kHostDraw: std::snprintf(w, sizeof(w), "%llu vertices over %llux%llu", a, b, c); break;
     case Op::kForeignSubmit: std::snprintf(w, sizeof(w), "the presenter's command buffer, its %s", a ? "end" : "start"); break;
     case Op::kMarkerWindow: std::snprintf(w, sizeof(w), "the markers' window %llu %s", a, b ? "begins" : "ends"); break;
     default: break;
@@ -2467,6 +2476,19 @@ void Rec::dispatch_indirect(VkBuffer buffer, VkDeviceSize offset) {
     after_op();
 }
 
+void Rec::draw(const VkViewport& viewport, const VkRect2D& area, std::uint32_t vertices) {
+    if (!stream_on()) {
+        const VkCommandBuffer cmd = in_place(REC_SITE);
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &area);
+        return vkCmdDraw(cmd, vertices, 1, 0, 0);
+    }
+    before_op(REC_SITE);
+    std::uint8_t* at = append_record(Op::kHostDraw, sizeof(stream::HostDraw));
+    *put_struct<stream::HostDraw>(at) = stream::HostDraw{viewport, area, vertices, 0};
+    after_op();
+}
+
 #undef REC_SITE
 
 }  // namespace gpu
@@ -3013,17 +3035,23 @@ const bool g_render_min = [] {
     return e && e[0] == '1';
 }();
 
-// A draw of some ranges of its index list, in the list's order: in one call where the device has VK_EXT_multi_draw.
+// A draw of some ranges of its index list, instance by instance and in the list's order: what is left of an instance in one
+// call where the device has VK_EXT_multi_draw.
 void record_draw_ranges(VkCommandBuffer cmd, const DrawCall& c) {
-    static_assert(sizeof(mesh_runs::Range) == sizeof(VkMultiDrawIndexedInfoEXT) && offsetof(mesh_runs::Range, first) == offsetof(VkMultiDrawIndexedInfoEXT, firstIndex) &&
-                  offsetof(mesh_runs::Range, count) == offsetof(VkMultiDrawIndexedInfoEXT, indexCount) &&
-                  offsetof(mesh_runs::Range, base) == offsetof(VkMultiDrawIndexedInfoEXT, vertexOffset));
-    if (c.nranges > 1 && g.cmd_draw_multi_indexed) {
-        g.cmd_draw_multi_indexed(cmd, c.nranges, reinterpret_cast<const VkMultiDrawIndexedInfoEXT*>(c.ranges), c.instances, 0, sizeof(VkMultiDrawIndexedInfoEXT),
-                                 nullptr);
-        return;
+    using mesh_runs::Range;
+    static_assert(offsetof(Range, first) == offsetof(VkMultiDrawIndexedInfoEXT, firstIndex) && offsetof(Range, count) == offsetof(VkMultiDrawIndexedInfoEXT, indexCount) &&
+                  offsetof(Range, base) == offsetof(VkMultiDrawIndexedInfoEXT, vertexOffset) && sizeof(Range) % 4 == 0);
+    for (const Range *r = c.ranges, *const end = r + c.nranges; r != end;) {
+        const Range* next = c.instances > 1 ? r + 1 : end;
+        while (next != end && next->instance == r->instance) ++next;
+        if (next - r > 1 && g.cmd_draw_multi_indexed) {
+            g.cmd_draw_multi_indexed(cmd, static_cast<std::uint32_t>(next - r), reinterpret_cast<const VkMultiDrawIndexedInfoEXT*>(r), 1, r->instance, sizeof(Range),
+                                     nullptr);
+        } else {
+            for (const Range* k = r; k != next; ++k) vkCmdDrawIndexed(cmd, k->count, 1, k->first, k->base, k->instance);
+        }
+        r = next;
     }
-    for (std::uint32_t k = 0; k < c.nranges; ++k) vkCmdDrawIndexed(cmd, c.ranges[k].count, c.instances, c.ranges[k].first, c.ranges[k].base, 0);
 }
 
 void record_draw_call(VkCommandBuffer cmd, const DrawCall& c, const VkViewport* viewport) {

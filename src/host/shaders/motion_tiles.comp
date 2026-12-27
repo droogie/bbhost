@@ -1,0 +1,93 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// Which tiles of the picture the two passes of the motion blur have to draw
+// (BBHOST_MOTION_TILES; host/motion_tiles.h says why the others need not be): a
+// workgroup looks at one tile. Where a texel of the velocity map that the tile's
+// pixels read may move one of them, both passes draw the tile, and the first
+// pass also the tiles the second reads from there.
+//
+// A tile is marked by raising its word to this sort's number, or to the number
+// and 1 where it moves: older marks are smaller, and nothing has to be cleared.
+//
+// Compiled offline (tools/build_shaders.sh) into motion_tiles.spv.h.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform texture2D velocity;  // by the view the blur's draws bind
+layout(set = 0, binding = 1, std430) buffer Marks {
+    uint marked;  // tiles marked, of all sorts so far (the reader takes differences)
+    uint moving;  // and those of them that move
+    uint all;     // the number of the last sort in which a tile's pixels read too far for marks: every tile is the first pass's
+    uint unused;
+    uint tile[];
+};
+layout(push_constant) uniform Sort {
+    vec4 speed;    // a texel s is the motion s.xy * speed.xy + speed.zw
+    vec4 reach;    // and its pixels read up to |s.xy * reach.xy + reach.zw| pixels away in the second pass
+    uvec2 size;    // the picture, in pixels
+    uvec2 texels;  // the velocity map
+    uvec2 tiles;   // the picture, in tiles
+    vec2 ratio;    // texels a pixel
+    float still;   // below it, |x| + |y| of the motion, nothing moves
+    uint shift;    // a tile's side is 1 << shift pixels
+    uint number;
+    uint most;     // the tiles marked on each side of one at most
+};
+
+shared uint moves;
+shared uint far_x;
+shared uint far_y;
+
+void main() {
+    const uint id = gl_LocalInvocationIndex;
+    const uvec2 own = gl_WorkGroupID.xy;
+    const uvec2 p0 = own << shift, p1 = min((own + 1u) << shift, size);
+    if (id == 0u) {
+        moves = 0u;
+        far_x = 0u;
+        far_y = 0u;
+    }
+    barrier();
+
+    // Every texel the sampler can take for a pixel of the tile: a pixel's middle lies between texel
+    // (p + 0.5) * ratio - 0.5, rounded down, and the next one. (The rounding of p * ratio stays inside
+    // the half texel these two leave.) Past the map's edge the sampler mirrors or keeps the edge: the
+    // same texels.
+    const uvec2 lo = uvec2(max(ivec2(floor(vec2(p0) * ratio)) - 1, ivec2(0)));
+    const uvec2 hi = min(uvec2(ceil(vec2(p1) * ratio)), texels - 1u);
+    const uvec2 n = hi - lo + 1u;
+    bool here = false;
+    uvec2 far = uvec2(0u);
+    for (uint k = id; k < n.x * n.y; k += 64u) {
+        const vec2 s = texelFetch(velocity, ivec2(lo + uvec2(k % n.x, k / n.x)), 0).xy;
+        // No number, or an infinite one: asked of its bits, which no driver's shortcuts change.
+        const bool odd = any(greaterThanEqual(floatBitsToUint(s) & 0x7fffffffu, uvec2(0x7f800000u)));
+        const vec2 v = abs(s * speed.xy + speed.zw);
+        if (odd || !(v.x + v.y < still)) here = true;
+        // Two texels more for the sampler's own, one for the map's rounding.
+        far = max(far, odd ? uvec2(0xffffu) : uvec2(min(abs(s * reach.xy + reach.zw), vec2(65535.0))) + 3u);
+    }
+    if (here) atomicOr(moves, 1u);
+    atomicMax(far_x, far.x);
+    atomicMax(far_y, far.y);
+    barrier();
+    if (moves == 0u) return;
+
+    const uint at = own.y * tiles.x + own.x;
+    if (id == 0u) {
+        if (atomicMax(tile[at], number | 1u) < number) atomicAdd(marked, 1u);
+        atomicAdd(moving, 1u);
+    }
+    // The tiles its pixels read in the second pass.
+    const ivec2 reaches = ivec2(int(far_x), int(far_y));
+    const uvec2 a = uvec2(max(ivec2(p0) - reaches, ivec2(0))) >> shift;
+    const uvec2 b = uvec2(min(ivec2(p1) - 1 + reaches, ivec2(size) - 1)) >> shift;
+    const uvec2 box = b - a + 1u;
+    if (any(greaterThan(box, uvec2(2u * most + 1u)))) {
+        if (id == 0u) atomicMax(all, number);
+        return;
+    }
+    for (uint k = id; k < box.x * box.y; k += 64u) {
+        const uint c = (a.y + k / box.x) * tiles.x + a.x + k % box.x;
+        if (c != at && atomicMax(tile[c], number) < number) atomicAdd(marked, 1u);
+    }
+}

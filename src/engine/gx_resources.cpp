@@ -43,6 +43,7 @@
 #include "decomp/gx/resources.h"
 #include "decomp/gx/upload_heap.h"
 #include "engine/addr.h"
+#include "engine/buffers_at.h"
 #include "engine/graphics_patch.h"
 #include "engine/live_table.h"
 #include "engine/loading.h"
@@ -291,6 +292,21 @@ std::map<std::uint64_t, std::uint64_t> g_by_memory;        // memory base -> hol
 alignas(64) std::atomic<std::uint64_t> g_shape_gen{1};
 alignas(64) std::atomic<std::uint64_t> g_write_seq{1};
 std::atomic<std::uint64_t> g_gen_next{1};  // GxResourceInfo::gen
+
+// GX's buffers by where their memory starts, for what the threads that record
+// the frame ask at every copy back to one, without g_mu (engine/buffers_at.h):
+// written with g_by_memory, which changes through memory_taken and memory_left
+// alone.
+constinit buffers_at::Table g_buffer_at{1u << 17};
+const int g_buffer_table = buffers_at::mode_of(std::getenv("BBHOST_GX_BUFFER_TABLE"));
+std::atomic<std::uint64_t> g_buffer_at_checked{0}, g_buffer_at_differed{0};  // compare
+buffers_at::Word buffer_word(const GxResourceInfo& r) { return buffers_at::word_of(r.alive, r.type, r.usage, r.bind, r.bytes); }
+void memory_taken(std::uint64_t memory, std::uint64_t key, const GxResourceInfo& r) {
+    buffers_at::taken(g_by_memory, g_buffer_at, memory, key, buffer_word(r), g_shape_gen, !loading_in_world());
+}
+void memory_left(std::map<std::uint64_t, std::uint64_t>::iterator m) {
+    buffers_at::left(g_by_memory, g_buffer_at, m, g_shape_gen, !loading_in_world());
+}
 
 // Counters.
 std::atomic<std::uint64_t> g_created[5] = {}, g_created_with_data[5] = {}, g_created_bytes[5] = {};
@@ -852,7 +868,6 @@ void register_holder(std::uint64_t key, std::uint64_t holder, Kind kind, bool in
     // A texture's texels, from the first subresource's data (D3D11_SUBRESOURCE_DATA::pSysMem): the file they came from.
     std::uint64_t texels = 0;
     if (kind == kTexture && data && rd(data, &texels)) e.info.origin = texture_origin_of(texels, &e.info.name);
-    if (kind == kTexture && !initial_data && gx_nodata_census()) e.info.nodata_hash = gx_memory_hash(e.info.memory, e.info.bytes);
     e.info.write_seq = initial_data ? g_write_seq.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
     const unsigned t = e.info.type < 5 ? e.info.type : 0;
     g_created[t].fetch_add(1, std::memory_order_relaxed);
@@ -929,7 +944,7 @@ void register_entry(std::uint64_t key, Entry& e) {
         // The holder's address reused before its destructor was seen.
         g_replaced_holder.fetch_add(1, std::memory_order_relaxed);
         if (auto m = g_by_memory.find(old->second.info.memory); m != g_by_memory.end() && m->second == key)
-            run_lookups::erase_moved(g_by_memory, m, g_shape_gen);
+            memory_left(m);
         g_gens.ended(old->second.info.gen, e.created_flip);
         run_lookups::erase_moved(g_by_holder, old, g_shape_gen);
     }
@@ -977,7 +992,7 @@ void register_entry(std::uint64_t key, Entry& e) {
                 run_lookups::erase_moved(g_by_holder, old, g_shape_gen);
             }
         }
-        run_lookups::set_moved(g_by_memory, e.info.memory, key, g_shape_gen);
+        memory_taken(e.info.memory, key, e.info);
     }
     g_gens.born(e.info.gen, e.created_flip);
     run_lookups::emplace_moved(g_by_holder, key, e, g_shape_gen);
@@ -1111,7 +1126,7 @@ void unregister_holder(std::uint64_t holder) {
             buffer_gen = it->second.info.gen;
         }
         if (auto m = g_by_memory.find(it->second.info.memory); m != g_by_memory.end() && m->second == holder)
-            run_lookups::erase_moved(g_by_memory, m, g_shape_gen);
+            memory_left(m);
         g_gens.ended(it->second.info.gen, hle_video_flip_count());
         run_lookups::erase_moved(g_by_holder, it, g_shape_gen);
         g_last_copy.erase(holder);
@@ -1162,10 +1177,10 @@ void note_map(std::uint64_t holder, std::uint64_t type, std::uint64_t mapped_out
                 moved_bytes = e.info.bytes;
             }
             if (auto m = g_by_memory.find(e.info.memory); m != g_by_memory.end() && m->second == holder)
-                run_lookups::erase_moved(g_by_memory, m, g_shape_gen);
+                memory_left(m);
             e.info.memory = memory;
             run_lookups::shape_moved(g_shape_gen);
-            run_lookups::set_moved(g_by_memory, memory, holder, g_shape_gen);
+            memory_taken(memory, holder, e.info);
         }
         if (e.info.type >= 2 && e.info.type <= 4) {
             texture_memory = e.info.memory;
@@ -1192,7 +1207,7 @@ void note_map(std::uint64_t holder, std::uint64_t type, std::uint64_t mapped_out
             if (result != 0 || !mapped) {
                 g_map_failed[mt].fetch_add(1, std::memory_order_relaxed);
             } else {
-                unsigned where = 3;
+                unsigned where = 3;  // (which resource's it is, BBHOST_RESOURCE_CENSUS says: a walk of the whole index)
                 std::uint32_t other_bytes = 0;
                 std::uint8_t other_bind = 0;
                 if (mapped >= e.info.memory && mapped < e.info.memory + e.info.bytes) {
@@ -1200,7 +1215,7 @@ void note_map(std::uint64_t holder, std::uint64_t type, std::uint64_t mapped_out
                     own_memory = e.info.memory;
                     own_bytes = e.info.bytes;
                     own_gen = e.info.gen;
-                } else if (auto c = g_by_memory.upper_bound(mapped); c != g_by_memory.begin()) {
+                } else if (auto c = g_census ? g_by_memory.upper_bound(mapped) : g_by_memory.begin(); c != g_by_memory.begin()) {
                     --c;
                     if (auto h = g_by_holder.find(c->second); h != g_by_holder.end() && h->second.info.alive &&
                                                               mapped < h->second.info.memory + h->second.info.bytes) {
@@ -1541,10 +1556,10 @@ void yebis_written(std::uint64_t object, bool after_map = false, bool tell_cache
         if (now && now != e.info.memory) {
             g_map_moved.fetch_add(1, std::memory_order_relaxed);
             if (auto m = g_by_memory.find(e.info.memory); m != g_by_memory.end() && m->second == key)
-                run_lookups::erase_moved(g_by_memory, m, g_shape_gen);
+                memory_left(m);
             e.info.memory = now;
             run_lookups::shape_moved(g_shape_gen);
-            run_lookups::set_moved(g_by_memory, now, key, g_shape_gen);
+            memory_taken(now, key, e.info);
             e.yebis_flip = ~0ull;  // (its object read again on the new memory)
         }
         memory = e.info.memory;
@@ -1891,7 +1906,6 @@ void register_yebis_2d(std::uint64_t object, bool initial_data) {
     e.info.created_submit = hle_gnm_submitted_total();
     e.info.initial_data = initial_data;
     e.info.write_seq = initial_data ? g_write_seq.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
-    if (!initial_data && gx_nodata_census()) e.info.nodata_hash = gx_memory_hash(e.info.memory, e.info.bytes);
     g_yebis_registered.fetch_add(1, std::memory_order_relaxed);
     {
         // Two live textures of YEBIS's on one memory: the registry keeps the
@@ -2665,7 +2679,7 @@ void gx_resources_memory_released(std::uint64_t va, std::size_t len) {
                 run_lookups::shape_moved(g_shape_gen);
             }
             const auto here = it++;
-            run_lookups::erase_moved(g_by_memory, here, g_shape_gen);
+            memory_left(here);
             ++n;
         }
     }
@@ -2968,12 +2982,22 @@ bool gx_view_resource(std::uint64_t view, GxResourceInfo* out) {
     return view && rd(view + 0x08, &holder) && gx_resource_by_holder(holder, out);
 }
 
-bool gx_constant_buffer_at(std::uint64_t memory) {
+std::uint64_t gx_buffer_at(std::uint64_t memory) {
+    buffers_at::Word w = 0;
+    if (g_buffer_table != buffers_at::kLocked) w = buffers_at::at(g_buffer_at, memory);
+    if (g_buffer_table == buffers_at::kTable) return w;
     std::lock_guard<std::mutex> lk(g_mu);
-    auto m = g_by_memory.find(memory);
-    if (m == g_by_memory.end()) return false;
-    auto h = g_by_holder.find(m->second);
-    return h != g_by_holder.end() && h->second.info.alive && h->second.info.type == 1 && h->second.info.bind == 0x4;
+    const auto m = g_by_memory.find(memory);
+    const auto h = m == g_by_memory.end() ? g_by_holder.end() : g_by_holder.find(m->second);
+    const buffers_at::Word locked = h == g_by_holder.end() ? 0 : buffer_word(h->second.info);
+    if (g_buffer_table == buffers_at::kCompare) {
+        g_buffer_at_checked.fetch_add(1, std::memory_order_relaxed);
+        if (w != locked && g_buffer_at_differed.fetch_add(1, std::memory_order_relaxed) < 8) {
+            host_log("gx-resources: compare: the buffer at 0x%llx is 0x%llx by the table, 0x%llx by the registry", static_cast<unsigned long long>(memory),
+                     static_cast<unsigned long long>(w), static_cast<unsigned long long>(locked));
+        }
+    }
+    return locked;
 }
 
 int gx_middleware_at(std::uint64_t va, std::size_t bytes) {
@@ -3029,36 +3053,6 @@ void gx_resources_bytes_by_kind(std::uint64_t va, std::uint64_t bytes, std::uint
         }
         out[k] += hi - lo;
     }
-}
-
-std::uint64_t gx_memory_hash(std::uint64_t va, std::uint64_t bytes) {
-    if (!va || !bytes || !hle_kernel_va_mapped(va, bytes)) return 0;
-    const auto* p = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(va));
-    std::uint64_t h = 1469598103934665603ull ^ bytes;
-    auto mix = [&](const std::uint8_t* q, std::size_t n) {
-        std::size_t i = 0;
-        for (; i + 8 <= n; i += 8) {
-            std::uint64_t v;
-            std::memcpy(&v, q + i, 8);
-            h = (h ^ v) * 1099511628211ull;
-        }
-        for (; i < n; ++i) h = (h ^ q[i]) * 1099511628211ull;
-    };
-    if (bytes <= (256u << 10)) {
-        mix(p, bytes);
-    } else {
-        const std::uint64_t step = bytes / 4096;
-        for (std::uint64_t off = 0; off + 64 <= bytes; off += step) mix(p + off, 64);
-    }
-    return h ? h : 1;
-}
-
-bool gx_nodata_census() {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_TEX_NODATA");
-        return e && std::strcmp(e, "census") == 0;
-    }();
-    return on;
 }
 
 std::uint64_t gx_write_seq_now() { return g_write_seq.load(std::memory_order_relaxed); }
@@ -3182,8 +3176,13 @@ void gx_resources_report() {
             for (unsigned k = 0; k < 4; ++k) sum += w[k] = g_map_where[m][k].load();
             if (!sum) continue;
             char buf[200];
-            std::snprintf(buf, sizeof(buf), " type %u: its own memory %llu, another buffer's %llu, a texture's %llu, no resource's %llu, failed %llu;",
-                          m, w[0], w[1], w[2], w[3], static_cast<ull>(g_map_failed[m].load()));
+            if (g_census) {
+                std::snprintf(buf, sizeof(buf), " type %u: its own memory %llu, another buffer's %llu, a texture's %llu, no resource's %llu, failed %llu;",
+                              m, w[0], w[1], w[2], w[3], static_cast<ull>(g_map_failed[m].load()));
+            } else {
+                std::snprintf(buf, sizeof(buf), " type %u: its own memory %llu, elsewhere %llu, failed %llu;", m, w[0], w[3],
+                              static_cast<ull>(g_map_failed[m].load()));
+            }
             where += buf;
         }
         host_log("gx-resources: buffer Maps told to the shadow %llu, constant buffers' not %llu; a renamed copy freed by its buffer's next "
@@ -3194,6 +3193,16 @@ void gx_resources_report() {
                  g_ring_exact ? "" : " (not told by allocation: BBHOST_SHADOW_RING_EXACT=0 or the shadow off)",
                  static_cast<ull>(g_ring_maps_passed.load()), static_cast<ull>(g_ring_allocs_told.load()),
                  static_cast<ull>(g_ring_allocs_constant.load()));
+        std::string compared;
+        if (g_buffer_table == buffers_at::kCompare) {
+            char buf[120];
+            std::snprintf(buf, sizeof(buf), "; compare: %llu answers checked against the registry's, %llu differing",
+                          static_cast<ull>(g_buffer_at_checked.load()), static_cast<ull>(g_buffer_at_differed.load()));
+            compared = buf;
+        }
+        host_log("gx-resources: buffers by where their memory starts (BBHOST_GX_BUFFER_TABLE=%d): %s; %u in a table of %u, swept %u times%s",
+                 g_buffer_table, g_buffer_table == buffers_at::kLocked ? "asked under the registry's lock" : "asked without the registry's lock",
+                 g_buffer_at.used(), g_buffer_at.slots(), g_buffer_at.sweeps(), compared.c_str());
         host_log("gx-resources: where a buffer's Map hands the CPU its writes:%s ring allocations seen %llu (%llu MiB), upload pool "
                  "blocks %llu (%llu MiB)",
                  where.empty() ? " none;" : where.c_str(), static_cast<ull>(g_ring_calls.load()), static_cast<ull>(g_ring_bytes.load() >> 20),

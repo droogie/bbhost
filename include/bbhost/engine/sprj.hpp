@@ -15,6 +15,7 @@
 #include "bbhost/engine/sprj/chr_module.hpp"
 #include "bbhost/engine/sprj/chr_set.hpp"
 #include "bbhost/engine/sprj/chr_sync.hpp"
+#include "bbhost/engine/sprj/cloth.hpp"
 #include "bbhost/engine/sprj/dark_sight.hpp"
 #include "bbhost/engine/sprj/dbg_event.hpp"
 #include "bbhost/engine/sprj/debug_cam.hpp"

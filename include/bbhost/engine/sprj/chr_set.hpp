@@ -12,6 +12,9 @@ inline constexpr std::size_t CHR_SET_ENTRIES_OFFSET = 0x08;
 inline constexpr std::size_t CHR_SET_ENTRY_CHR_OFFSET = 0x00;
 inline constexpr std::size_t CHR_SET_ENTRY_TRANSITION_STATE_FLAGS_OFFSET = 0x20;
 inline constexpr std::uint64_t CHR_SET_ENTRY_TRANSITION_OCCUPANCY_BIT = 1ull << 1;
+inline constexpr std::size_t CHR_SET_ENTRY_LOAD_STATE_OFFSET = 0x10;
+inline constexpr std::int32_t CHR_SET_ENTRY_LOADED = 4;
+inline constexpr std::uint64_t CHR_SET_ENTRY_NOT_UPDATED_BIT = 1;
 inline constexpr std::size_t CHR_SET_ENTRY_BACKREAD_STATE_OFFSET = 0x14;
 inline constexpr std::size_t CHR_SET_ENTRY_BACKREAD_GROUP_BINDING_OFFSET = 0x30;
 inline constexpr std::uint64_t CHR_SET_ENTRY_AREA_BACKREAD_MANAGED_BIT = CHR_SET_ENTRY_TRANSITION_OCCUPANCY_BIT;
@@ -33,7 +36,10 @@ struct ChrBackreadGroupBinding {
 template <typename T>
 struct ChrSetEntry {
     T* chr;  // null when the slot is empty
-    Unknown<0x0c> _unk08;
+    Unknown<0x08> _unk08;
+    // CHR_SET_ENTRY_LOADED: the character is there to be updated. The other
+    // values are unnamed.
+    std::int32_t load_state;
     // Backread state selected by WorldChrMan. The observed disabled value is
     // 4; the complete enum remains unknown.
     std::int32_t backread_state;
@@ -61,6 +67,12 @@ struct ChrSetEntry {
     bool backread_group_active() const { return backread_group_binding && backread_group_binding->is_active(); }
     // Mirrors the native scheduling condition for an area-managed actor.
     bool scheduled_for_current_area() const { return !area_backread_managed() || backread_group_active(); }
+    // Whether the native update takes the character at all: the test before
+    // every per-character step of WorldChrMan's update.
+    bool updated() const {
+        return (transition_state_flags & CHR_SET_ENTRY_NOT_UPDATED_BIT) == 0 && scheduled_for_current_area() &&
+               load_state == CHR_SET_ENTRY_LOADED;
+    }
 };
 
 // Character set used by the early WorldChrMan prefix.
@@ -97,6 +109,7 @@ BB_SIZE(ChrBackreadGroupBinding, CHR_BACKREAD_GROUP_BINDING_SIZE);
 BB_OFFSET(Set, capacity, CHR_SET_CAPACITY_OFFSET);
 BB_OFFSET(Set, entries, CHR_SET_ENTRIES_OFFSET);
 BB_OFFSET(Entry, chr, CHR_SET_ENTRY_CHR_OFFSET);
+BB_OFFSET(Entry, load_state, CHR_SET_ENTRY_LOAD_STATE_OFFSET);
 BB_OFFSET(Entry, backread_state, CHR_SET_ENTRY_BACKREAD_STATE_OFFSET);
 BB_OFFSET(Entry, transition_state_flags, CHR_SET_ENTRY_TRANSITION_STATE_FLAGS_OFFSET);
 BB_OFFSET(Entry, backread_group_binding, CHR_SET_ENTRY_BACKREAD_GROUP_BINDING_OFFSET);

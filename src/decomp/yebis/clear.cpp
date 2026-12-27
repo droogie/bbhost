@@ -149,7 +149,7 @@ One g_view_put_back = nullptr;
 __attribute__((always_inline)) inline bool clear_token(u64 cb, u64 view, u64 rt, u64 colour) {
     if (!load<u32>(rt) || !((load<u32>(rt + 0x10) >> 2) & 0x1f)) return false;  // no memory, or no format (CB_COLOR_BASE, _INFO.FORMAT)
     std::uint32_t body[3 + kGxClearWords];
-    body[0] = MUTANT(5) ? kGxFillMagic : kGxClearMagic;
+    body[0] = MUTANT(5) ? kGxCopyMagic : kGxClearMagic;
     body[1] = body[2] = 0;
     for (u32 k = 0; k < 5; ++k) body[3 + k] = load<u32>(rt + 4ull * k);
     for (u32 k = 0; k < 4; ++k) body[8 + k] = load<u32>(colour + 4ull * (MUTANT(6) ? 3 - k : k));

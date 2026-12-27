@@ -74,12 +74,13 @@ int mutant() {
 
 bool cut(const Draw& d, Cut& out) {
     Tally& t = tally();
+    const std::uint64_t triangles = std::uint64_t{d.count / 3} * d.instances;
     t.add(kAsked);
-    t.add(kTriangles, d.count / 3);
+    t.add(kTriangles, triangles);
     out.homes = 0;
     const auto whole = [&](Count why) {
         t.add(why);
-        if (why != kAll) t.add(why == kRecipe ? kUnread : kUntold, d.count / 3);
+        if (why != kAll) t.add(why == kRecipe ? kUnread : kUntold, triangles);
         out.ranges.clear();
         out.homes = 0;
         return false;
@@ -127,20 +128,23 @@ bool cut(const Draw& d, Cut& out) {
             out.home[out.homes++] = {s.home, h->number};
         }
     }
+    out.ranges.clear();
     vertex_affine::Planes sides[mesh_runs::kMostParts];
-    for (std::size_t k = 0; k < runs->parts.size(); ++k) {
-        vertex_affine::Matrix m;
-        if (!vertex_affine::evaluate(*r, bytes, runs->parts[k], m)) return whole(kNumbers);
-        if (mutant() == 1 || mutant() == 3)
-            for (float& w : m.at[3]) w *= mutant() == 1 ? 0.8f : 0.99f;
-        if (!vertex_affine::planes(m, runs->reach, sides[k])) return whole(kNumbers);
+    for (std::uint32_t instance = 0; instance < d.instances; ++instance) {
+        for (std::size_t k = 0; k < runs->parts.size() && (!instance || r->by_instance); ++k) {
+            vertex_affine::Matrix m;
+            if (!vertex_affine::evaluate(*r, bytes, runs->parts[k], instance, m)) return whole(kNumbers);
+            if (mutant() == 1 || mutant() == 3)
+                for (float& w : m.at[3]) w *= mutant() == 1 ? 0.8f : 0.99f;
+            if (!vertex_affine::planes(m, runs->reach, sides[k])) return whole(kNumbers);
+        }
+        mesh_runs::keep(*runs, sides, d.base, instance, out.ranges);
     }
-    mesh_runs::keep(*runs, sides, d.base, out.ranges);
-    std::uint32_t kept = 0;
+    std::uint64_t kept = 0;
     for (const mesh_runs::Range& x : out.ranges) kept += x.count / 3;
-    if (kept == runs->triangles || out.ranges.size() > kMostRanges) return whole(kAll);
+    if (kept == triangles || out.ranges.size() > kMostRanges) return whole(kAll);
     t.add(kept ? kCut : kNothing);
-    t.add(kLeftOut, runs->triangles - kept);
+    t.add(kLeftOut, triangles - kept);
     t.add(kRanges, out.ranges.size());
     return true;
 }

@@ -159,6 +159,9 @@ gives the Binary Ninja address.
   (v32): lines of the maps' event scripts and the NPCs' talk scripts that the
   game does not have, carried out by the plugin
   ([below](#lines-of-the-scripts-v32)).
+- `on_chr_update(name, fn, user)` (v33): how long each character's frame is, for
+  the plugin to change: one character slowed, hurried or held still
+  ([below](#a-characters-own-time-v33)).
 - `param_row`, `param_get`, `param_set`, `param_ids` (v2, v8): param rows by
   table name and id, and fields by the game's own field names, checked against
   the paramdefs the game ships.
@@ -167,7 +170,12 @@ gives the Binary Ninja address.
   state as numbered flags (bosses killed, doors opened, NPC progress), and a
   callback for every flag a setter changes.
 - `player_stat_get`, `player_stat_set` (v3): level, echoes, insight, the six
-  attributes, HP and stamina, and the save's counters, by name.
+  attributes, HP and stamina, and the save's counters, by name. HP and stamina are
+  set on the character in the world and kept within their maximum; 0 HP kills the
+  hunter. A maximum is set as it comes out with the runes and effects that are on,
+  and lasts until the next loading screen or level-up; `on_world_load` is the place
+  to set it again. Raising the maximum HP gives as much HP as it adds, as a rune
+  does: set `hp` after `max_hp`.
 - `player_position`, `camera_get` (v5), `player_block` (v6): where the player
   and the camera are, and the map block.
 - `player_warp` (v6) and `lamp_warp` (v7): move the player within a block or
@@ -776,6 +784,52 @@ An instruction says in `call->then` how its event goes on:
 Where the changed scripts go: [modding](modding.md#event-scripts-and-talk-scripts).
 `examples/plugins/script_lines` has a few lines of each kind.
 
+## A character's own time (v33)
+
+In each frame the game gives every character the seconds that have passed for
+it, and what the character does goes by them: its AI, its moves and falls, its
+animations and attacks, its stamina, the effects on it. The short pause as a
+blow lands is the game holding some of that back. A plugin can change it for
+any character:
+
+```c
+/* Everybody but the player at half speed. */
+static void half(BbChrUpdate* update, void* user) {
+    if (!update->chr->is_player) update->step *= 0.5f;
+}
+
+api->on_chr_update("mine", half, NULL);
+```
+
+- `fn` is called with each character whose turn it is in this frame, before any
+  of them begins it. `update->chr` says who it is, in `chr_list`'s fields. The
+  player and those near have their turn in every frame. The game updates some
+  of those far away only in every second or fifth frame, with the time of all
+  of those frames. `update->game_step` is what it gave.
+- Multiply `update->step` rather than set it: with several plugins each finds
+  it as the one before left it. 0 is a step like any other, and the character
+  stands still. One below 0, or no number, is not taken, and the log says so
+  once.
+- What a character has shot, thrown or cast goes by the game's own time, and so
+  does all that is no character. `set_time_scale` is for the whole game.
+- `fn` is on the game's main thread. It may read, change a character's values
+  and call the game, but not load or remove characters or maps: do that from
+  `on_frame`.
+- `name` is the plugin's `BbPluginInfo` name, and the plugin must say that it
+  changes the game (`BB_PLUGIN_GAMEPLAY`): online its worlds are then its own.
+- The same `fn` and `user` again change nothing. `fn` `NULL` takes away the one
+  with that `user`, and once that returns it is not running and is not called
+  again. One that throws a C++ exception is caught where the host can catch it,
+  named in the log and not called until it is registered again.
+- It returns 1 for a plugin without the flag or another bad argument, and 2
+  where the characters' frame is the game's own (another eboot than 1.09's,
+  `BBHOST_DECOMP=0`). From `bb_plugin_image` on, on any thread.
+- What the callbacks take in a frame stands in the log at exit, as `the plugins`
+  in the line of [the characters' frame](decomp.md#characters-srcdecompchr).
+
+`examples/plugins/own_time` gives everybody but the player, or the characters of
+one model, a speed of their own, and can stop them while the player stands.
+
 ## In-game menus (v29)
 
 A plugin can have menus that are the game's own: pages of its options dialog,
@@ -1287,7 +1341,7 @@ C++ plugins can use `include/bbhost/`:
 
 | Header | Contents |
 |---|---|
-| `bbhost/sdk.hpp` | `bb::Plugin`: the API with lambdas (`every_frame`, `on_task`, `on_world_load`, `on_event_flag`, `on_camera`), typed params, characters, flags, stats, messages, `loading_screen()` (on a host older than v12 it makes the same test from the game's memory), `gravity()`, `call("SYMBOL", args...)`; `bb::Rng` |
+| `bbhost/sdk.hpp` | `bb::Plugin`: the API with lambdas (`every_frame`, `on_task`, `on_chr_update`, `on_world_load`, `on_event_flag`, `on_camera`), typed params, characters, flags, stats, messages, `loading_screen()` (on a host older than v12 it makes the same test from the game's memory), `gravity()`, `call("SYMBOL", args...)`; `bb::Rng` |
 | `bbhost/params.hpp` | a struct for every param row type and a tag for every table, generated from the game's own paramdefs, with offsets checked by `static_assert` |
 | `bbhost/engine/` | engine layouts and addresses for 1.09: characters, the world, matchmaking and sessions, GX, YEBIS and more |
 
@@ -1321,6 +1375,8 @@ extern "C" BB_PLUGIN_EXPORT int bb_plugin_image(const BbHostApi* api) {
   each once `loading_screen()` is 0. Count waits in seconds, not frames: a
   loading screen can flip hundreds of times a second.
 - Physics and time: `gravity()` and the time scale.
+- The time of some characters only (a slowing spell, haste, a freeze):
+  `on_chr_update`.
 - Something at a certain point of every frame (after the characters have moved,
   before the drawing): `on_task`.
 - Something a map's event script or an NPC's talk should do and the game has no

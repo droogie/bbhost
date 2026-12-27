@@ -4,6 +4,7 @@
 #include "core/portable.h"
 #include "core/host_clock.h"
 #include "engine/graphics_patch.h"
+#include "engine/scene_copy.h"
 #include "engine/rebirth.h"
 #include "engine/sound_wake.h"
 #include "engine/frame_rate.h"
@@ -818,7 +819,6 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
         const std::string prof = host_gpu_profile_report();
         if (!prof.empty()) host_log("  gpu profile:%s", prof.c_str());
         if (const std::string busy = host_gpu_busy_report(); !busy.empty()) host_log("  %s", busy.c_str());
-        host_log("  fill: %s", host_gpu_fill_stats().c_str());
         if (const std::string r = host_gpu_target_copy_report(); !r.empty()) host_log("  %s", r.c_str());
         // The guest's clock reads and sync slow paths a second (hle/kernel.cpp),
         // and the pacing: the frame limiter's margin and spin
@@ -862,9 +862,12 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
         if (const std::string r = rebirth_report(); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = graphics_glare_report(); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = unread_maps_report(); !r.empty()) host_log("  %s", r.c_str());
+        if (const std::string r = scene_copy::report(); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = host_gpu_post_tiles_report(false); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = host_gpu_glow_regions_report(false); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = host_gpu_merge_draws_report(); !r.empty()) host_log("  %s", r.c_str());
+        if (const std::string r = host_gpu_grading_table_report(); !r.empty()) host_log("  %s", r.c_str());
+        if (const std::string r = host_gpu_motion_tiles_report(false); !r.empty()) host_log("  %s", r.c_str());
         // The sound thread's passes against the frames, while its wake or its
         // census is placed (engine/sound_wake.h).
         if (const std::string r = sound_wake_report(); !r.empty()) host_log("  %s", r.c_str());

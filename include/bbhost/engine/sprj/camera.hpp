@@ -148,13 +148,27 @@ struct ChrCamOwner {
     Unknown<0x10c8> _unk088;
 };
 
-// Camera-related fields of the WorldChrManDbg singleton.
+// The camera and character-update fields of the WorldChrManDbg singleton.
 struct WorldChrManDbg {
-    Unknown<0x100> _unk000;
+    Unknown<0x14> _unk000;
+    // This frame's characters by ChrIns::update_interval: 0, 2, 5 and any
+    // other above 0. Counted as the update lists are made.
+    std::int32_t interval_0_count;
+    std::int32_t interval_2_count;
+    std::int32_t interval_5_count;
+    std::int32_t other_interval_count;
+    // The nearest characters that move every frame (10), and the nearest that
+    // move every second frame at least, on the screen or not (20). Farther
+    // ones move every second frame on the screen and every fifth off it.
+    // WorldChrMan's update gives the intervals out by these two.
+    std::int32_t every_frame_limit;
+    std::int32_t second_frame_limit;
+    Unknown<0xd4> _unk02c;
     // Unidentified debug context next to the camera override; the native camera
     // caller at RVA 0x193bdee does not consume it.
     Unknown<1>* unknown_context_100;
-    // Nullable ChrIns override. Null selects WorldChrMan::main_player.
+    // Nullable ChrIns override. Null selects WorldChrMan::main_player. The
+    // cloth is shared out by the distance from it too (SprjCloth).
     ChrIns* camera_follow_override;
     Unknown<0x30> _unk110;
 
@@ -204,6 +218,9 @@ BB_OFFSET(ChrCamOwner, camera_helper, 0x78);
 BB_OFFSET(ChrCamOwner, camera_reset_requested, 0x80);
 BB_OFFSET(ChrCamOwner, active_mode, 0x84);
 BB_SIZE(WorldChrManDbg, WORLD_CHR_MAN_DBG_SIZE);
+BB_OFFSET(WorldChrManDbg, interval_0_count, 0x14);
+BB_OFFSET(WorldChrManDbg, every_frame_limit, 0x24);
+BB_OFFSET(WorldChrManDbg, second_frame_limit, 0x28);
 BB_OFFSET(WorldChrManDbg, unknown_context_100, 0x100);
 BB_OFFSET(WorldChrManDbg, camera_follow_override, 0x108);
 static_assert(WorldChrManDbg::SINGLETON_PTR.rva == 0x553e880, "WorldChrManDbg::SINGLETON_PTR");

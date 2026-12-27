@@ -10,6 +10,7 @@
 #include "core/portable.h"
 #include "engine/frame_rate.h"
 #include "engine/graphics_patch.h"
+#include "engine/scene_copy.h"
 #include "core/host_clock.h"
 #include "core/tally.h"
 #include "host/frame_stats.h"
@@ -295,8 +296,8 @@ thread_local std::uint32_t t_last_token_id = 0;
 std::atomic<std::uint64_t> g_tokens_lost{0};
 bool id_token_magic(std::uint32_t m) {
     switch (m) {
-        case kGxNativeMagic: case kGxCopyMagic: case kGxFillMagic: case kGxUploadMagic: case kGxImageCopyMagic:
-        case kGxClearMagic: case kGxCountCopyMagic: case kGxScaleformMagic: case kGxDispatchMagic: case kGxYebisMagic:
+        case kGxNativeMagic: case kGxCopyMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic:
+        case kGxCountCopyMagic: case kGxScaleformMagic: case kGxDispatchMagic: case kGxYebisMagic:
             return true;
         default:
             return false;
@@ -493,41 +494,6 @@ bool defer_if_in_command_buffer(std::uint64_t va, const void* src, std::size_t n
                  static_cast<unsigned long long>(va), static_cast<unsigned long long>(value), n);
     }
     return false;
-}
-
-// The command buffers recently handed to us. Anything that writes over one of
-// them is erasing packets - the game would never do that on hardware, so a hit
-// here means we decoded some destination address wrongly.
-std::mutex g_cb_ranges_mu;
-std::array<std::pair<std::uint64_t, std::uint64_t>, 64> g_cb_ranges{};
-std::size_t g_cb_ranges_next = 0;
-
-void note_command_buffer(std::uint64_t base, std::size_t bytes) {
-    if (!base || !bytes) return;
-    std::lock_guard<std::mutex> lk(g_cb_ranges_mu);
-    g_cb_ranges[g_cb_ranges_next++ % g_cb_ranges.size()] = {base, base + bytes};
-}
-
-bool overlaps_command_buffer(std::uint64_t va, std::size_t bytes, std::uint64_t* which) {
-    std::lock_guard<std::mutex> lk(g_cb_ranges_mu);
-    for (const auto& r : g_cb_ranges) {
-        if (r.first && va < r.second && va + bytes > r.first) {
-            if (which) *which = r.first;
-            return true;
-        }
-    }
-    return false;
-}
-
-void warn_if_over_command_buffer(const char* what, std::uint64_t va, std::size_t bytes) {
-    std::uint64_t which = 0;
-    if (!overlaps_command_buffer(va, bytes, &which)) return;
-    static std::atomic<int> logs{0};
-    if (logs.fetch_add(1) < 12) {
-        host_log("gnm exec: %s writes 0x%llx..0x%llx, which is inside a command buffer at 0x%llx - that erases packets",
-                 what, static_cast<unsigned long long>(va), static_cast<unsigned long long>(va + bytes),
-                 static_cast<unsigned long long>(which));
-    }
 }
 
 // Which addresses the CP writes, and which ones a WAIT_REG_MEM gave up on.
@@ -864,8 +830,7 @@ int list_split_of(std::uint32_t op, const std::uint32_t* b, std::size_t n) {
                     return kSplitLabel;  // where the label was (decomp/gx/block_release.cpp, decomp/gx/arena_retire.cpp)
                 case kGxListMagic: return kSplitCall;  // a list's spans follow (host/gxvk_list_token.h)
                 case kGxYebisMagic: case kGxScaleformMagic: return kSplitOtherDraw;
-                case kGxCopyMagic: case kGxFillMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic:
-                case kGxCountCopyMagic:
+                case kGxCopyMagic: case kGxUploadMagic: case kGxImageCopyMagic: case kGxClearMagic: case kGxCountCopyMagic:
                     return kSplitCopy;
                 case kGxDispatchMagic: return kSplitDispatch;
                 default: return kSplitNone;
@@ -1357,8 +1322,6 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
                 g_copy_nops.fetch_add(1, std::memory_order_relaxed);
                 hle_gx_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             }
-            // A GX fill's token.
-            if (n >= 3 && b[0] == kGxFillMagic) hle_gx_fill_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxUploadMagic) hle_gx_upload_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxImageCopyMagic) hle_gx_image_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
             if (n >= 3 && b[0] == kGxClearMagic) {
@@ -1830,7 +1793,6 @@ void cp_thread(Queue* q, int id) {
         cpu_profile_tick(profile);
         t_cp_job_seq = job.seq;
         host_gpu_set_write_tag(job.round_seq, &t_cur_op);
-        for (const auto& cb : job.cbs) note_command_buffer(reinterpret_cast<std::uintptr_t>(cb.first), cb.second);
         std::size_t next_program = 0, next_range = 0;
         for (std::size_t i = 0; i < job.cbs.size(); ++i) {
             // Stage 4b.5: a GX list's spans from here, its program the job's - run in their place (S6.1).
@@ -2382,9 +2344,12 @@ void hle_gnm_exec_histogram() {
     }
     host_gpu_report();
     if (const std::string r = unread_maps_report(); !r.empty()) host_log("graphics: %s", r.c_str());
+    if (const std::string r = scene_copy::report(); !r.empty()) host_log("graphics: %s", r.c_str());
     if (const std::string r = host_gpu_post_tiles_report(true); !r.empty()) host_log("render: %s", r.c_str());
     if (const std::string r = host_gpu_glow_regions_report(true); !r.empty()) host_log("render: %s", r.c_str());
     if (const std::string r = host_gpu_merge_draws_report(); !r.empty()) host_log("render: %s", r.c_str());
+    if (const std::string r = host_gpu_grading_table_report(); !r.empty()) host_log("render: %s", r.c_str());
+    if (const std::string r = host_gpu_motion_tiles_report(true); !r.empty()) host_log("render: %s", r.c_str());
     slow_calls::final_report();
     list_resolve::report(true);
     gxvk_lists::report(true);
@@ -2400,11 +2365,6 @@ void hle_gnm_exec_histogram() {
             }
         }
     }
-}
-
-
-void hle_gnm_warn_if_command_buffer(const char* what, std::uint64_t va, std::size_t bytes) {
-    warn_if_over_command_buffer(what, va, bytes);
 }
 
 void hle_gnm_wait_report() {

@@ -188,7 +188,7 @@ draw (`t_elide_bound_n`), not one of Native+'s passes:
 
 - the same recording (`g.record_serial`);
 - nobody else took the renderer's lock since (`mu_taken == acquires + 1`);
-- no target made or resized (`g_rt_gen`), no HTILE fill (`g_pending_htile_gen`);
+- no target made or resized (`g_rt_gen`);
 - the pipeline and images generations above unchanged;
 - the same flip;
 - the fingerprint equal (the GX thread's, and the targets' answer);

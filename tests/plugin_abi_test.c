@@ -1,13 +1,13 @@
-/* The plugin API's version 32 structures as a C compiler lays them out - the
+/* The plugin API's version 33 structures as a C compiler lays them out - the
  * layout plugins are built against, which a host may append to and never
  * move: their sizes, the places of the fields read most, and the API table's
  * version 27 calls right after version 26's camera_zoom - the frame's three,
  * then the shaders' five, followed by version 28's camera target hook and
  * version 29's world pause, controller, world state and menus, ending with
  * its cutscene(), version 30's screen_shapes(), version 31's draws -
- * on_draw(), draw_texture_name(), draw_state() and draw_state_make() - and
+ * on_draw(), draw_texture_name(), draw_state() and draw_state_make() -
  * version 32's on_task() and its lines of the scripts, ending with
- * talk_command().
+ * talk_command(), and version 33's on_chr_update().
  * Built as C99, so the header stays C. */
 #include "bbhost_plugin.h"
 
@@ -74,7 +74,11 @@ _Static_assert(offsetof(BbHostApi, event_condition) == offsetof(BbHostApi, event
                "event_condition after event_instruction");
 _Static_assert(offsetof(BbHostApi, talk_function) == offsetof(BbHostApi, event_condition) + sizeof(void*), "talk_function after event_condition");
 _Static_assert(offsetof(BbHostApi, talk_command) == offsetof(BbHostApi, talk_function) + sizeof(void*), "talk_command after talk_function");
-_Static_assert(sizeof(BbHostApi) == offsetof(BbHostApi, talk_command) + sizeof(void*), "talk_command ends the API table");
+_Static_assert(offsetof(BbHostApi, on_chr_update) == offsetof(BbHostApi, talk_command) + sizeof(void*), "on_chr_update after talk_command");
+_Static_assert(sizeof(BbHostApi) == offsetof(BbHostApi, on_chr_update) + sizeof(void*), "on_chr_update ends the API table");
+_Static_assert(sizeof(BbChrUpdate) == 24 && offsetof(BbChrUpdate, chr) == 8 && offsetof(BbChrUpdate, step) == 16 &&
+                   offsetof(BbChrUpdate, game_step) == 20,
+               "BbChrUpdate");
 _Static_assert(sizeof(BbEventCall) == 64 && offsetof(BbEventCall, bank) == 4 && offsetof(BbEventCall, map) == 12 &&
                    offsetof(BbEventCall, line) == 24 && offsetof(BbEventCall, args_size) == 28 && offsetof(BbEventCall, args) == 32 &&
                    offsetof(BbEventCall, calls) == 40 && offsetof(BbEventCall, waited) == 44 && offsetof(BbEventCall, step) == 48 &&
