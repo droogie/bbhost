@@ -161,6 +161,7 @@ enum SettingId {
     kSsrQuality,
     kHdMotionBlur,
     kHdMotionBlurRes,
+    kColourPrecision,
     kUpscaler,
     kTaaStrength,
     kUpscaleQuality,
@@ -639,6 +640,13 @@ Setting g_set[kSettingCount] = {
      "own size), High all of it. It follows the render resolution, Resolution and upscaling both. Needs HD motion blur on. "
      "Changes at once.",
      false},
+    // The lit scene's format (engine/patch_manifest.cpp scene_colour_manifest),
+    // which the performance patch made the small one for everybody until v0.3.1.
+    {"colour_precision", "Colour precision", {"Auto", "Full", "Reduced"}, 0,
+     "How finely the lit scene's colours are kept until they are brought to the screen's range. Reduced halves their size, "
+     "which is a little faster where the graphics chip shares the computer's memory; slow gradients, in fog or a dark sky, "
+     "can show faint steps. Changes at once.",
+     false},
     // The temporal upscaler (host/upscaler.h, Numity1504's bridge): its
     // picture in place of the game's after the 3D, before the post effects.
     // Off by default; the order of the values is the settings object's
@@ -954,6 +962,7 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kDynamicShadows},
     {Row::Option, nullptr, kShadowResolution},
     {Row::Option, nullptr, kShadowDistance},
+    {Row::Option, nullptr, kColourPrecision},
     {Row::Option, nullptr, kTextScale},
     {Row::Option, nullptr, kShaders},  // (F10's alone: the setup window's Shaders page has it)
     {Row::Option, nullptr, kBindless},
@@ -1326,9 +1335,10 @@ bool output_of(unsigned* w, unsigned* h) {
 // Screen space reflections' patch in once they are on, at the Reflection
 // quality's size (it stays until the next start: the pass itself is a switch
 // of the renderer's, engine/renderer_switches.h; a quality changed while it is
-// in makes it again), HD motion blur's sizes and the velocity map's format and
-// size made again from the settings (engine/patch_manifest.cpp) - and the
-// targets made again at the same size when the game's code changed for them.
+// in makes it again), HD motion blur's sizes, the velocity map's format and
+// size and the lit scene's format made again from the settings
+// (engine/patch_manifest.cpp) - and the targets made again at the same size
+// when the game's code changed for them.
 void targets_follow_settings(const char* what) {
     const HostSettings hs = host_settings();
     bool rebuild = false, changed = false;
@@ -1340,6 +1350,7 @@ void targets_follow_settings(const char* what) {
     }
     if (patch_manifest_refresh_live("hd-motion-blur", hs.hd_motion_blur, &changed, &why)) rebuild |= changed;
     if (patch_manifest_refresh_live("velomap-16f", true, &changed, &why)) rebuild |= changed;
+    if (patch_manifest_refresh_live("scene-colour", patch_scene_colour_reduced(), &changed, &why)) rebuild |= changed;
     if (rebuild && live_resolution_available()) live_resolution_rebuild();
     host_log("graphics: %s changed: %s", what, rebuild ? "the scene's targets made again" : "no target changes");
 }
@@ -1477,13 +1488,14 @@ void apply(int id) {
         case kSsrQuality:
         case kHdMotionBlur:
         case kHdMotionBlurRes:
+        case kColourPrecision:
         case kMotionVectors: {
             // The patches that make the scene's targets - Screen space
             // reflections, HD motion blur's sizes, the velocity map's format
-            // and size - made again from the settings and the targets with
-            // them (targets_follow_settings). Only once the game runs: the
-            // start's own applies come before the manifests go in, which take
-            // the settings themselves.
+            // and size, the lit scene's format - made again from the settings
+            // and the targets with them (targets_follow_settings). Only once
+            // the game runs: the start's own applies come before the
+            // manifests go in, which take the settings themselves.
             static int was[kSettingCount];
             static bool seeded = false;
             if (!seeded) {
@@ -1801,6 +1813,7 @@ void rebuild_settings() {
     h.ssr_half = index_of(kSsrQuality) == 1;
     h.hd_motion_blur = on_of(kHdMotionBlur);
     h.hd_motion_blur_res = std::clamp(index_of(kHdMotionBlurRes), 0, 2);
+    h.colour_precision = std::clamp(index_of(kColourPrecision), 0, 2);
     {
         const int u = index_of(kUpscaler);
         h.upscaler = u == 1 ? 4 : u == 2 ? 3 : u == 3 ? 2 : u == 4 ? 1 : 0;  // the menu's TAA, FSR 3, FSR 4, DLSS
@@ -2226,6 +2239,8 @@ void host_options_load() {
             g_set[id].index = e[0] == '0' ? 0 : 1;  // these are {"Off","On"}
         }
     }
+    // BBHOST_COLOUR_PRECISION=auto, full or reduced over the file.
+    if (const char* e = std::getenv("BBHOST_COLOUR_PRECISION"); e && e[0]) g_set[kColourPrecision].index = e[0] == 'f' ? 1 : e[0] == 'r' ? 2 : 0;
     // BBHOST_FRAMEGEN=1 or 0: Frame generation on or off over the file.
     if (const char* e = std::getenv("BBHOST_FRAMEGEN"); e && e[0]) g_set[kFrameGeneration].index = e[0] == '0' ? 0 : 1;
 #if !defined(_WIN32)
@@ -2441,6 +2456,11 @@ const char* const* value_tips(int id, bool dlss) {
         "Medium: half the render size each way, the game's own size.",
         "High: the render size itself. The cleanest blur, the dearest.",
     };
+    static const char* const kColourTips[] = {
+        "Auto: Reduced on smaller integrated graphics, such as the Steam Deck's, and Full on everything else.",
+        "Full: 16 bits a colour, as the game keeps them.",
+        "Reduced: 11 bits a colour, 10 for blue. About 2% more frames on a Steam Deck.",
+    };
     static const char* const kTextureTips[] = {
         "Lowest: textures at an eighth of their width and height (0.125x), a sixty-fourth of the video memory - a 1024x2048 texture is 128x256.",
         "Low: textures at a quarter of their width and height (0.25x), a sixteenth of the video memory - a 1024x2048 texture is 256x512.",
@@ -2474,6 +2494,7 @@ const char* const* value_tips(int id, bool dlss) {
         case kUpscaleQuality: return dlss ? kDlssTips : kFsrTips;
         case kDlssPreset: return kPresetTips;
         case kHdMotionBlurRes: return kHdBlurTips;
+        case kColourPrecision: return kColourTips;
         case kTextureQuality:
         case kSfxTextureQuality: return kTextureTips;
         case kCharMotion: return kCharMotionTips;

@@ -2606,6 +2606,28 @@ the Forbidden Woods and 0.33 ms at Rom's lake on a Steam Deck. With
 second at any frame rate: `decomp/gx/water_gate.cpp`), and the exit report
 counts them.
 
+## Colour precision
+
+The game keeps the lit scene in RGBA16F, 16 bits a channel, until the tone
+map: the target every light and every blended surface is added to, the copy of
+it that glass, water and distorted air read, and the two of the reflections.
+**Colour precision** (Graphics > DETAIL) can make them R11G11B10F, which holds
+the same range in 4 bytes a pixel for 8 (`scene-colour`,
+`engine/patch_manifest.cpp`: one byte of the game's code):
+
+| Setting | The lit scene |
+|---|---|
+| Auto (the default) | `Reduced` on a smaller integrated GPU, `Full` on everything else |
+| Full | RGBA16F, as the game makes it |
+| Reduced | R11G11B10F: steps of 1.6% of a value, 3.1% in blue, so a slow gradient in fog or a dark sky can show them |
+
+A Steam Deck's GPU reads and writes the computer's own memory, and there
+`Reduced` saves 0.16 ms a frame: 1.8% more frames over five places. From
+v0.2.27 to v0.3.1 everybody had it. A change makes the scene's targets again
+while the game runs; a plugin's 8-bit colour (`scene_colour_bits`) goes over
+it, and `BBHOST_COLOUR_PRECISION=auto`, `full` or `reduced` over the setting
+for one run.
+
 ## Screen space reflections
 
 The game shipped with its reflection pass switched off. **Screen space

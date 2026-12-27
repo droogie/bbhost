@@ -137,7 +137,8 @@ int main() {
     // Nor does one take an effect of the game's out (engine/renderer_switches.h):
     // the places where the scene renderer's set-up turns the reflections'
     // neighbours on, the skin's target and the debug menu's "Force Disable" of
-    // it, the sea wave's threshold, YEBIS's light shafts.
+    // it, the sea wave's threshold, YEBIS's light shafts. Nor the lit scene's
+    // format, which Colour precision decides.
     {
         const std::vector<patch_file::Site> perf = {
 #include "engine/performance_v3_sites.inc"
@@ -150,7 +151,8 @@ int main() {
         constexpr Span kEffects[] = {{0x026c4659, 8, "the sea waves' switch"},          {0x026c4c68, 8, "skin lighting's switch"},
                                      {0x026c4fd0, 8, "the water interaction's switch"}, {0x026c513f, 8, "the light scattering's switch"},
                                      {0x026c4bf8, 4, "skin lighting's target"},         {0x058b0870, 1, "skin lighting's Force Disable"},
-                                     {0x026a9579, 4, "the sea waves' threshold"},       {0x00fd3420, 0xa4, "the light shafts' enable"}};
+                                     {0x026a9579, 4, "the sea waves' threshold"},       {0x00fd3420, 0xa4, "the light shafts' enable"},
+                                     {0x026c4074, 4, "the lit scene's format"}};
         int over = 0;
         for (const patch_file::Site& s : perf) {
             CHECK(s.expect.size() == s.bytes.size() && !s.bytes.empty());
@@ -171,7 +173,7 @@ int main() {
             }
         }
         CHECK(over == 0);
-        CHECK(perf.size() == 163);  // the list's 177 less the camera blur's force, Model detail's, the three copies and the effects' nine
+        CHECK(perf.size() == 162);  // the list's 177 less the camera blur's force, Model detail's, the three copies, the effects' nine and the lit scene's format
     }
 
     // What a player starts from turns nothing on.

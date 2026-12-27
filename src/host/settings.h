@@ -150,6 +150,10 @@ struct HostSettings {
     // camera blur on.
     bool hd_motion_blur = false;
     int hd_motion_blur_res = 2;
+    // Colour precision, the lit scene's format (engine/patch_manifest.cpp's
+    // scene-colour): 0 Auto, 1 Full (16 bits a channel, the game's own), 2
+    // Reduced (11, 11 and 10).
+    int colour_precision = 0;
     // The temporal upscaler (host/upscaler.h): 0 off, 1 DLSS, 2 FSR (4 where
     // it can run), 3 FSR 3, 4 TAA (bbhost's own, at the Resolution's size); and its quality, 0 native AA (DLAA, FSR native
     // AA), 1 Quality, 2 Balanced, 3 Performance. Follow the settings live.

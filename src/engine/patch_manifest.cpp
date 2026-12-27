@@ -10,6 +10,8 @@
 #include "engine/render_scale.h"
 #include "gcn/container.h"
 #include "hle/fs.h"
+#include "host/gpu.h"
+#include "host/memory_policy.h"
 #include "host/options.h"
 #include "host/ruleset.h"
 #include "host/scene_look.h"
@@ -82,6 +84,7 @@ bool option_on(const std::string& option, bool* known) {
     if (option == "graphics.ssr") return host_settings().ssr;  // F10 > GRAPHICS, read once
     if (option == "graphics.hd_motion_blur") return host_settings().hd_motion_blur;  // F10 > GRAPHICS, read once
     if (option == "graphics.shadow_resolution") return shadow_resolution_on();  // F10 > GRAPHICS (and Performance mode), read once
+    if (option == "graphics.colour_precision") return patch_scene_colour_reduced();  // F10 > GRAPHICS, then live
     if (option == "camera.fov_wide") return host_settings().fov_scale > 1.0f;  // then live (engine/camera.cpp)
     if (option == "graphics.render_scale") return render_scale_plan(nullptr);  // Upscaling and its quality, read once
     if (option == "plugin.scene_rgba8") return scene_look_colour_8bit();  // a plugin's scene_colour_bits (the Bloodborne PS1's), then live
@@ -296,6 +299,7 @@ Manifest performance_mode_manifest() {
 // as the game has them; the sea waves of one chalice dungeon (s128, s141); the
 // renderer's light scattering (s151), whose blend is 0 in every area; and the
 // water interaction (s150), which engine/renderer_switches.h holds off itself.
+// The lit scene's format (s137) is Colour precision's (scene_colour_manifest).
 // The copies were three calls of
 // GX's texture copy (sub_268f180) in the scene renderer (sub_26a0a30) made
 // NOPs: the scene's depth into DepthRenderTarget (+0xf48, the engine's own
@@ -537,13 +541,41 @@ Manifest velomap_manifest() {
     return m;
 }
 
+// scene-colour, Colour precision (graphics.colour_precision): the lit scene
+// kept in R11G11B10F. The scene context's Initialize (sub_26c39f0) picks one
+// format for the target the lights and the blended surfaces are added to
+// (+0x188; multisampled +0x760), the copy of it glass, water and distorted air
+// read (+0x1060) and the reflections' two (+0x1078, +0xe40): `mov r12d, 0xa`
+// (0x26c4073), RGBA16F, with the renderer's quality at 0, as it always is.
+// Here it is 0x1a, the format Dark Souls III's PC version makes the same
+// target in: 4 bytes a pixel for 8 and the same range, in steps of 1.6% (3.1%
+// in blue), and no alpha. The glow's image and skin lighting's, whose alpha
+// their passes read, keep the game's format. On a Steam Deck 0.16 ms a frame
+// less, 1.8% more frames (five places); a graphics card has the bandwidth, so
+// Auto takes it on a smaller integrated GPU alone. The performance patch had it
+// for everybody until v0.3.1. Before scene-rgba8, whose byte stands over it;
+// live, the targets made again with it (host/options.cpp
+// targets_follow_settings).
+Manifest scene_colour_manifest() {
+    Manifest m;
+    m.name = "scene-colour";
+    m.title = "Reduced colour precision";
+    m.eboot = kEboot109Sha256;
+    m.description = "the lit scene in R11G11B10F, half the size of the game's RGBA16F";
+    m.option = "graphics.colour_precision";
+    m.order = 9200;
+    m.sites.push_back(Site{"scene-format", 0x026c4074, {0x0a}, {0x1a}, true, {}});
+    return m;
+}
+
 // scene-rgba8, the scene's colour targets in 8 bits a channel (plugin API 18
 // scene_colour_bits: the Bloodborne PS1's 8-bit colour): Kyo's "rgba8f color space
 // (Perf Increase)" patch, site for site (its file, patches/rgba8f-color-space.toml,
 // left the patch list 2026-11-06). The
 // scene context's Initialize (sub_26c39f0) makes its colour targets in the
-// formats these bytes name - the game's 0x0a, RGBA16F, which the Performance
-// patch makes 0x1a (R11G11B10F) and, at 0x26c4b6f, 0x18 (R10G10B10A2) - and
+// formats these bytes name - the game's 0x0a, RGBA16F, which Colour precision
+// and the Performance patch make 0x1a (R11G11B10F) in places and the latter, at
+// 0x26c4b6f, 0x18 (R10G10B10A2) - and
 // here they are all 0x1c, RGBA8; the 0x1c at 0x26c4984, which the Performance
 // patch makes 0x1a, goes back to it. Two sites the Performance patch writes the
 // same way already (the flag at 0x26c1084, the jne at 0x26c4ac6). After every
@@ -856,6 +888,7 @@ std::vector<Manifest> built_in_manifests() {
     out.push_back(shadow_resolution_manifest());
     out.push_back(hd_motion_blur_manifest());
     out.push_back(velomap_manifest());
+    out.push_back(scene_colour_manifest());
     out.push_back(scene_rgba8_manifest());
     out.push_back(old_hunters_manifest());
     out.push_back(dpad_first_item_manifest());
@@ -1394,6 +1427,11 @@ bool patch_manifest_refresh_live(const std::string& name, bool on, bool* changed
     if (!ok) host_log("patch: %s: made again %s at the next start - %s", name.c_str(), on ? "on" : "off", w.c_str());
     if (why) *why = w;
     return ok;
+}
+
+bool patch_scene_colour_reduced() {
+    const int set = host_settings().colour_precision;
+    return set == 2 || (set == 0 && host_gpu_memory_policy().device == memory_policy::Device::kIntegrated);
 }
 
 bool shadow_resolution_known(bool* applied) {

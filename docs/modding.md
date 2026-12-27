@@ -443,7 +443,7 @@ wants one keeps its file in their own patches folder.
 
 The Performance patch (Kyo's Performance Patch v3, Velomap and Decals On) is
 built in and always on (`performance = false` under `[patches]` leaves it
-out, for a test). It writes the list's sites but fourteen: its camera blur's
+out, for a test). It writes the list's sites but fifteen: its camera blur's
 force and its Model detail force (the Motion blur and Model detail settings
 decide those); since v0.2.35, the three that turned the scene
 renderer's own depth and G-buffer copies into NOPs (`0x26a10c0`,
@@ -455,7 +455,9 @@ shafts and skin lighting, which are settings under Graphics > EFFECTS now
 ([rendering.md](rendering.md#light-shafts-and-skin-lighting)), the swell of one
 chalice dungeon's sea, a light scattering whose strength is 0 in every area,
 and the water interaction, which bbhost holds off itself
-([rendering.md](rendering.md#the-water-interaction)).
+([rendering.md](rendering.md#the-water-interaction)); and the one that made the
+lit scene's format the smaller one, which **Colour precision** decides
+([rendering.md](rendering.md#colour-precision)).
 
 | File | Patch |
 |---|---|
