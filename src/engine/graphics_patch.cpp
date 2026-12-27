@@ -1869,7 +1869,6 @@ constexpr std::uint8_t kTileCtorWas[2][10] = {{0xc7, 0x83, 0xa8, 0x78, 0x00, 0x0
 GuestMemory g_tile_mem{};
 std::uint64_t g_tile_ctor[2] = {0, 0};  // the immediates' addresses, slid (0: not ours to write)
 std::mutex g_tile_mu;
-bool g_task_steal = false;                          // BBHOST_TASK_TUNE=s (task_tune_install, task_steal_tick, below)
 
 // The tile for a frame of fw x fh (the window, the display in fullscreen, or
 // the render size headless): the frame over the tiles a side, or a fixed
@@ -2038,32 +2037,41 @@ void lod_bias_install(ElfImage* image) {
     }
 }
 
-// BBHOST_TASK_TUNE (experiment, from the community "Performance Patch v3"):
-// "g" sets the render job granularities in .data - EntityDrawTask 4 -> 1
-// (0x5522750), InstanceTask 2 -> 1 (0x553acd4), Matrix 5 -> 30 (0x553ac90) -
-// and "s" turns on the graphics manager's render task stealing (+0x78bd).
-void task_tune_install(ElfImage* image) {
-    const char* e = std::getenv("BBHOST_TASK_TUNE");
-    if (!e || !*e) return;
-    const auto at = [&](std::uint64_t bn) { return image->mem.slide + (bn - kPreferredGuestSlide); };
-    if (std::strchr(e, 'g')) {
-        struct W { std::uint64_t bn; std::uint32_t was, now; } const ws[] = {{0x5522750, 4, 1}, {0x553acd4, 2, 1}, {0x553ac90, 5, 30}};
-        for (const W& w : ws) {
-            auto* p = static_cast<std::uint32_t*>(guest_ptr(image->mem, at(w.bn)));
-            if (*p != w.was || !guest_protect_rw(&image->mem, at(w.bn) & ~0xfffull, 0x1000)) continue;
-            *p = w.now;
-            host_log("graphics: task granularity 0x%llx %u -> %u (BBHOST_TASK_TUNE)", static_cast<unsigned long long>(w.bn), w.was, w.now);
-        }
+// ---- The render jobs' task stealing ---------------------------------------------
+//
+// "Enable Task Stealing" is the game's own, in its debug menu, and off: the
+// GraphicsManager's +0x78bd, which its constructor clears (sub_26958d0: mov
+// byte [rbx+0x78bd], 0 at 0x2695cfe), nothing else writes, and each render
+// queue is given (0x26b0e1c). Off, a run of draws long enough to be cut becomes
+// equal parts, each fixed beforehand to one of the threads that record it. On,
+// it is one job in about as many parts, and a thread done early takes half of
+// what another still has (src/decomp/gx/render_queue.cpp): the same draws in
+// the same order in the frame. What bbhost's own queue does above 60 fps is
+// built on it, and it was on in the Performance patch bbhost had built in from
+// v0.2.27 to v0.3.1. BBHOST_TASK_STEALING=0: off, as the game has it.
+constexpr std::uint64_t kTaskStealingCtor = 0x2695cfe;
+void task_stealing_install(ElfImage* image) {
+    if (const char* e = std::getenv("BBHOST_TASK_STEALING"); e && e[0] == '0') {
+        host_log("graphics: the render jobs' task stealing off, as the game has it (BBHOST_TASK_STEALING=0)");
+        return;
     }
-    g_task_steal = std::strchr(e, 's') != nullptr;
-}
-
-// BBHOST_TASK_TUNE=s: the render task stealing held on in the live manager
-// each view (the experiment's switch rode on the light grid's per-frame
-// write, which is gone now that the grid is set at its source).
-void task_steal_tick() {
-    const std::uint64_t gm = g_graphics_manager ? *g_graphics_manager : 0;
-    if (gm) *reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(gm + 0x78bd)) = 1;
+    static constexpr std::uint8_t kClears[6] = {0xc6, 0x83, 0xbd, 0x78, 0x00, 0x00};  // and the byte it writes
+    const std::uint64_t at = image->mem.slide + (kTaskStealingCtor - kPreferredGuestSlide);
+    auto* p = static_cast<std::uint8_t*>(guest_ptr(image->mem, at));
+    if (std::memcmp(p, kClears, sizeof kClears) != 0) {
+        host_log("graphics: refused, 0x%llx is not where the GraphicsManager's constructor clears its task stealing",
+                 static_cast<unsigned long long>(kTaskStealingCtor));
+        return;
+    }
+    if (p[6] == 0) {  // (a player's patch file may have set it)
+        if (!guest_protect_rwx(&image->mem, at & ~0xfffull, 0x1000)) {
+            host_log("graphics: cannot unprotect the GraphicsManager's constructor; the render jobs' task stealing stays off");
+            return;
+        }
+        p[6] = 1;
+        guest_protect_rx(&image->mem, at & ~0xfffull, 0x1000);
+    }
+    host_log("graphics: the render jobs' task stealing on (the game's own option; BBHOST_TASK_STEALING=0: off)");
 }
 
 void light_grid_install(ElfImage* image) {
@@ -2133,7 +2141,6 @@ GUEST_ABI std::int64_t render_view_hook(std::uint64_t, const std::uint64_t* save
     camera_tick();
     lod_bias_tick();
     onepass_probe_tick();
-    if (g_task_steal) task_steal_tick();
     if (g_graphics_manager) light_grid_render_size_tick();
     drawparam_probe(reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(saved[5])),
                     reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(saved[0])));
@@ -2609,7 +2616,7 @@ void live_install(ElfImage* image) {
     g_slide = image->mem.slide;
     light_grid_install(image);
     lod_bias_install(image);
-    task_tune_install(image);
+    task_stealing_install(image);
     const auto at = [&](std::uint64_t bn) { return image->mem.slide + (bn - kPreferredGuestSlide); };
     const std::uint64_t ca = at(kCaCopy);
     {
