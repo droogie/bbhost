@@ -343,20 +343,6 @@ struct ComputePipeline {
     // optimized one once it is there (adopt_optimized_compute).
     bool standin = false;
     std::uint64_t opt_seen = 0;
-    // A "copy" shader: buffer_load_format_x from one user-data V# and
-    // buffer_store_format_x to another, nothing else. A copy out of a
-    // render target becomes an image copy into a snapshot image.
-    bool copy = false;
-    int copy_src_sgpr = -1, copy_dst_sgpr = -1;
-    // The two copy shapes that move *images*, which the buffer copy
-    // above does not cover. Both read their offsets and extent from a constant
-    // buffer, so recognising the shape is only half of it - the dispatch still
-    // has to read those to know what to copy.
-    //   image -> image, a 2D sub-rectangle (a040875f, 8,100 dispatches a run)
-    //   buffer -> 1D array image at an offset (306ce628, 9,560)
-    bool image_blit = false;     // MIMG load + MIMG store, nothing else
-    bool buffer_to_image = false;  // MUBUF load + MIMG store
-    int img_src_sgpr = -1;       // the source V#'s user SGPR, for buffer_to_image
     bool untraced_stores_logged = false;
     bool gds_overlap_checked = false;     // GDS counters: whether a V# of the program covers a counter word, looked at once
     // Its module is the program's typed lift (gcn::lift_compute_shader,
@@ -741,8 +727,8 @@ struct Gpu {
     std::map<std::uint64_t, ComputePipeline> pipelines;
     // Stats
     std::atomic<std::uint64_t> dispatches{0}, failures{0}, translated{0}, dummy_images{0};
-    // Dispatches that ran a shader (not a recognised copy), and of
-    // them those whose module was the program's typed lift.
+    // Dispatches that ran a shader, and of them those whose module was the
+    // program's typed lift.
     std::atomic<std::uint64_t> shader_dispatches{0}, lifted_dispatches{0};
     std::atomic<std::uint64_t> transfer_batches{0};  // barrier pairs the transfers above needed
     std::atomic<std::uint64_t> rt_replacements{0};   // render targets re-created (each idles the device)
@@ -2872,9 +2858,6 @@ void glitch_watch_note_locked(const char* fmt, ...) __attribute__((format(printf
 // `touched`, when given, collects the guest ranges (address, bytes) it read.
 bool resolve_resource(const gcn::ResourcePath& path, const std::uint32_t* user, int ndw, std::uint32_t* out,
                       std::vector<std::pair<std::uint64_t, std::uint64_t>>* touched = nullptr);
-// BBHOST_WATCH_CHANGED_CB: the constant buffer the renderer is watching (0 when
-// none), so copy dispatches into it can be logged.
-inline std::atomic<std::uint64_t> g_watch_cb_lo{0}, g_watch_cb_hi{0};
 
 // Shader liveness (shader_liveness.cpp): bit n set when the translated module
 // still reads the user-data table or block at slot n after dead-code
@@ -3600,9 +3583,8 @@ void render_pipeline_work(std::uint64_t out[12]);
 void compute_pipeline_work(std::uint64_t out[2]);
 // A shader copies a render target's memory elsewhere: copy the image into a snapshot at dst
 // (or into the target there of its shape); a copy one smaller destination long gets the
-// source's top-left overlap (copy_overlap_locked). `via` names the copy in the log ("copy
-// token", "copy dispatch"); a copy from a target it refuses is counted and logged once per
-// pair (render_target_copy_report).
+// source's top-left overlap (copy_overlap_locked). `via` names the copy in the log; a copy
+// from a target it refuses is counted and logged once per pair (render_target_copy_report).
 bool render_copy_target_locked(std::uint64_t src_base, std::uint64_t dst_base, std::size_t bytes, const char* via);
 // The 5-second report's line: copies into images, and the ones refused by reason.
 std::string render_target_copy_report();

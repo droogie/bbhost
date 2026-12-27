@@ -7299,71 +7299,6 @@ void bind_dummy_images(VkDescriptorSet set, const gcn::TranslateResult& meta, st
 
 namespace {
 
-void detect_copy(const gcn::Program& prog, ComputePipeline& pl) {
-    int src = -1, dst = -1;
-    bool other_memory = false;
-    for (const gcn::Inst& in : prog.insts) {
-        switch (in.enc) {
-            case gcn::Enc::MUBUF:
-                if (in.op == 0 && src < 0) src = in.srsrc;            // buffer_load_format_x
-                else if (in.op == 4 && dst < 0) dst = in.srsrc;       // buffer_store_format_x
-                else other_memory = true;
-                break;
-            case gcn::Enc::SMRD: case gcn::Enc::MTBUF: case gcn::Enc::MIMG: case gcn::Enc::DS:
-                other_memory = true;
-                break;
-            default:
-                break;
-        }
-    }
-    if (other_memory || src < 0 || dst < 0 || src + 3 >= 16 || dst + 3 >= 16) return;
-    pl.copy = true;
-    pl.copy_src_sgpr = src;
-    pl.copy_dst_sgpr = dst;
-}
-
-// The two shapes that move images. The buffer copy above insists on
-// MUBUF in and MUBUF out and treats every other memory encoding as
-// disqualifying; these two read their rectangle from a constant buffer, so
-// SMRD has to be allowed. Nothing else may touch memory - the point of
-// recognising a dispatch is that its whole effect is the copy.
-void detect_image_copy(const gcn::Program& prog, ComputePipeline& pl) {
-    int mimg_loads = 0, mimg_stores = 0, mubuf_loads = 0, src_sgpr = -1;
-    bool other_memory = false;
-    for (const gcn::Inst& in : prog.insts) {
-        switch (in.enc) {
-            case gcn::Enc::MIMG:
-                if (in.op == 0 || in.op == 1) ++mimg_loads;        // image_load(_mip)
-                else if (in.op == 8 || in.op == 9) ++mimg_stores;  // image_store(_mip)
-                else other_memory = true;
-                break;
-            case gcn::Enc::MUBUF:
-                // buffer_load_format_{x,xy,xyz,xyzw} are ops 0..3.
-                if (in.op <= 3 && mubuf_loads == 0) {
-                    ++mubuf_loads;
-                    src_sgpr = in.srsrc;
-                } else {
-                    other_memory = true;
-                }
-                break;
-            case gcn::Enc::SMRD:  // the rectangle comes from a constant buffer
-                break;
-            case gcn::Enc::MTBUF: case gcn::Enc::DS:
-                other_memory = true;
-                break;
-            default:
-                break;
-        }
-    }
-    if (other_memory || mimg_stores != 1) return;
-    if (mimg_loads == 1 && mubuf_loads == 0) {
-        pl.image_blit = true;
-    } else if (mimg_loads == 0 && mubuf_loads == 1 && src_sgpr >= 0 && src_sgpr + 3 < 16) {
-        pl.buffer_to_image = true;
-        pl.img_src_sgpr = src_sgpr;
-    }
-}
-
 // ---- compute shaders compiled when GX creates them ----
 // A dispatch's pipeline is keyed by its program, COMPUTE_PGM_RSRC1/2, the
 // thread counts, and the dimensions and sampler modes of what it binds. The
@@ -8356,13 +8291,6 @@ ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std
         return pl;
     }
     const gcn::TranslateOptions o = compute_options(d.rsrc1, d.rsrc2, d.threads, dims, sampler_modes);
-    detect_copy(prog, pl);
-    detect_image_copy(prog, pl);
-    if (pl.image_blit) host_log("gpu: shader %s copies a rectangle from one image to another", name.c_str());
-    if (pl.buffer_to_image) {
-        host_log("gpu: shader %s copies the V# in user[%d:%d] into an image", name.c_str(), pl.img_src_sgpr, pl.img_src_sgpr + 3);
-    }
-    if (pl.copy) host_log("gpu: shader %s copies the V# in user[%d:%d] to user[%d:%d] (render targets become snapshots)", name.c_str(), pl.copy_src_sgpr, pl.copy_src_sgpr + 3, pl.copy_dst_sgpr, pl.copy_dst_sgpr + 3);
     // A key with edited shaders' salt (host/shader_overrides.h) was never
     // compiled ahead: built here, its pipelines the run's own, never recorded.
     const RunOnlyCache run_only(salt != 0);
@@ -12147,22 +12075,18 @@ const bool g_dispatch_cost = [] {
     const char* e = std::getenv("BBHOST_DISPATCH_COST");
     return e && e[0] == '1';
 }();
-// The rest of the dispatch: its inputs prepared (recognised shapes, images
-// prefetched, imports, the counters' starts), the open render pass and the
-// pending transfers closed, its parameters and descriptor set, its commands
-// recorded, and what it wrote noted (store shadows, writebacks, the barrier).
+// The rest of the dispatch: its inputs prepared (images prefetched, imports,
+// the counters' starts), the open render pass and the pending transfers closed,
+// its parameters and descriptor set, its commands recorded, and what it wrote
+// noted (store shadows, writebacks, the barrier).
 enum DispatchPart { kDpLock, kDpProgram, kDpTables, kDpPaths, kDpPipeline, kDpPrepare, kDpFlush, kDpSet, kDpRecord, kDpAfter, kDpParts };
 const char* const kDispatchPartName[kDpParts] = {"lock", "program lookup", "page tables", "paths and dims", "key and pipeline",
                                                  "inputs and counters", "pass end and transfers", "parameters and set", "recording",
                                                  "what it wrote"};
-// What the dispatches actually are. The whole class is at L0,
-// and slice 2 was worth measuring before building - it turned out mostly done.
-// Counted by shader, and separately the ones that never reach a shader at all
-// because they are recognised as a copy.
+// What the dispatches are, counted by shader.
 std::mutex g_dispatch_census_mu;
 std::map<std::string, std::uint64_t> g_dispatch_census;
-std::atomic<std::uint64_t> g_dispatch_copies{0}, g_dispatch_shaders{0};
-std::atomic<std::uint64_t> g_dispatch_image_blits{0}, g_dispatch_buf_to_image{0};
+std::atomic<std::uint64_t> g_dispatch_shaders{0};
 std::atomic<std::uint64_t> g_dispatch_ns[kDpParts] = {}, g_dispatch_n{0}, g_dispatch_pt_ns{0}, g_dispatch_pt_slow{0},
     g_dispatch_pt_slow_ns{0};
 struct DispatchStamp {
@@ -12398,56 +12322,6 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
         return false;
     }
     stamp.to(kDpPipeline);
-    // Counted before anything acts on them: the first question is whether the
-    // shapes are recognised on exactly the dispatches the census said, and
-    // nothing else.
-    if (pl.image_blit) g_dispatch_image_blits.fetch_add(1, std::memory_order_relaxed);
-    if (pl.buffer_to_image) g_dispatch_buf_to_image.fetch_add(1, std::memory_order_relaxed);
-    if (pl.copy) {
-        const std::uint32_t* sv = &d.user_data[pl.copy_src_sgpr];
-        const std::uint32_t* dv = &d.user_data[pl.copy_dst_sgpr];
-        const std::uint64_t src = static_cast<std::uint64_t>(sv[0]) | (static_cast<std::uint64_t>(sv[1] & 0xff) << 32);
-        const std::uint64_t dst = static_cast<std::uint64_t>(dv[0]) | (static_cast<std::uint64_t>(dv[1] & 0xff) << 32);
-        const std::uint32_t stride = (dv[1] >> 16) & 0x3fff;
-        const std::size_t bytes = static_cast<std::size_t>(dv[2]) * (stride ? stride : 1);
-        const std::uint64_t watch_lo = g_watch_cb_lo.load(std::memory_order_relaxed);
-        const std::uint64_t watch_hi = g_watch_cb_hi.load(std::memory_order_relaxed);
-        const std::uint64_t watch_alias = watch_hi ? hle_kernel_gpu_alias(watch_lo) : 0;
-        const bool into_watch = watch_hi && ((dst < watch_hi && dst + bytes > watch_lo) ||
-                                             (watch_alias && dst < watch_alias + (watch_hi - watch_lo) && dst + bytes > watch_alias));
-        if (into_watch) {
-            static std::atomic<std::uint64_t> hits{0};
-            const std::uint64_t hit = hits.fetch_add(1);
-            if (hit < 12 || (hit & (hit + 1)) == 0) {
-                host_log("gpu: copy dispatch %s writes the watched constant buffer [0x%llx,0x%llx): 0x%llx -> 0x%llx %zu bytes "
-                         "(copy %llu, flip %llu)",
-                         pl.name.c_str(), static_cast<unsigned long long>(watch_lo), static_cast<unsigned long long>(watch_hi),
-                         static_cast<unsigned long long>(src), static_cast<unsigned long long>(dst), bytes,
-                         static_cast<unsigned long long>(hit + 1), static_cast<unsigned long long>(hle_video_flip_count()));
-            }
-        }
-        static std::set<std::uint64_t> seen;
-        if (seen.size() < 60 && seen.insert(src).second) {
-            host_log("gpu: copy dispatch %s: 0x%llx -> 0x%llx %zu bytes (stride %u)%s", pl.name.c_str(), static_cast<unsigned long long>(src),
-                     static_cast<unsigned long long>(dst), bytes, stride, find_render_target(src) ? " (render target)" : "");
-        }
-        hle_gnm_warn_if_command_buffer("copy dispatch", dst, bytes);
-        kept_clears_before_copy_locked(dst, src, bytes, 0, 0);
-        const bool as_image = render_copy_target_locked(src, dst, bytes, "copy dispatch");
-        const int on_surfaces = mark_surfaces_dirty_locked(dst, bytes, !as_image, "copy dispatch");  // an image copy writes no memory
-        if (as_image) {
-            tex_event(dst, bytes, "copy dispatch %s 0x%llx -> 0x%llx 0x%zx bytes: render target copied as an image", pl.name.c_str(),
-                      static_cast<unsigned long long>(src), static_cast<unsigned long long>(dst), bytes);
-            g.dispatches.fetch_add(1);
-            g_dispatch_copies.fetch_add(1, std::memory_order_relaxed);
-            return true;
-        }
-        if (on_surfaces || find_render_target(src)) {
-            tex_event(dst, bytes, "copy dispatch %s 0x%llx -> 0x%llx 0x%zx bytes: as memory%s", pl.name.c_str(),
-                      static_cast<unsigned long long>(src), static_cast<unsigned long long>(dst), bytes,
-                      find_render_target(src) ? " (FROM A RENDER TARGET)" : "");
-        }
-    }
     static thread_local StageImages stage_images;
     prefetch_stage_images(pl.meta, d.user_data, stage_images);
     if (copy_census::on()) {
@@ -16795,9 +16669,6 @@ void host_gpu_report() {
         std::vector<std::pair<std::uint64_t, std::string>> by_count;
         for (const auto& [n, c] : g_dispatch_census) by_count.emplace_back(c, n);
         std::sort(by_count.rbegin(), by_count.rend());
-        host_log("gpu:   recognised as an image copy: %llu image-to-image, %llu buffer-to-image (they still run their shader)",
-                 static_cast<unsigned long long>(g_dispatch_image_blits.load()),
-                 static_cast<unsigned long long>(g_dispatch_buf_to_image.load()));
         host_log("gpu: %s", indirect_clamp_report().c_str());
         host_log("gpu: %s", landing.c_str());
         host_log("gpu: %s", landing_reused.c_str());
@@ -16820,9 +16691,8 @@ void host_gpu_report() {
         }
         if (!label_reads.empty()) host_log("gpu: %s", label_reads.c_str());
         host_log("gpu: %s", lift.c_str());
-        host_log("gpu: dispatch census: %llu reached a shader over %zu programs, %llu were a copy (no shader runs for those)",
-                 static_cast<unsigned long long>(g_dispatch_shaders.load()), g_dispatch_census.size(),
-                 static_cast<unsigned long long>(g_dispatch_copies.load()));
+        host_log("gpu: dispatch census: %llu over %zu programs", static_cast<unsigned long long>(g_dispatch_shaders.load()),
+                 g_dispatch_census.size());
         for (std::size_t k = 0; k < by_count.size() && k < 16; ++k) {
             host_log("gpu:   %8llu %s", static_cast<unsigned long long>(by_count[k].first), by_count[k].second.c_str());
         }

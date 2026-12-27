@@ -813,14 +813,14 @@ const std::string* g_pass_profile_name = nullptr;  // the profile name of the dr
 std::atomic<std::uint64_t> g_rt_created{0}, g_untraced_draws{0}, g_clears{0}, g_rt_copies{0};
 // ---- Copies out of a render target that stay in memory ----
 // A copy whose source is a render target reaches the destination's image only
-// here. One refused here is copied as guest memory (host_gpu_copy_guest, or
-// the copy dispatch's own pass), which the target's draws never wrote, so the
-// destination's image - what samplers read - keeps what it held before, and
-// nothing said so. That was half of the 4K and ultrawide black world: a copy
-// one 3840x2160 surface long out of a 5120x2160 display buffer was refused,
-// and the colour grading drew the stale intermediate over the picture. Each
-// refusal is counted by its reason (the 5-second report's "target copies"
-// line), and each source, destination and reason is logged once.
+// here. One refused here is copied as guest memory (host_gpu_copy_guest),
+// which the target's draws never wrote, so the destination's image - what
+// samplers read - keeps what it held before, and nothing said so. That was half
+// of the 4K and ultrawide black world: a copy one 3840x2160 surface long out of
+// a 5120x2160 display buffer was refused, and the colour grading drew the stale
+// intermediate over the picture. Each refusal is counted by its reason (the
+// 5-second report's "target copies" line), and each source, destination and
+// reason is logged once.
 enum CopyRefusal : int {
     kCopyRefusedSmaller,      // fewer bytes than the source target holds
     kCopyRefusedUndrawn,      // a target nothing has drawn into yet
@@ -16371,7 +16371,7 @@ void report_walk_census_locked() {
     // Compute: the lean variant's module words are kept with it, a program's own in its meta - scanned here, once.
     std::uint64_t no_lean = 0, no_lean_walks = 0, no_lean_used = 0;
     for (const auto& [key, pl] : g.pipelines) {
-        if (pl.pending || pl.failed || pl.copy || pl.image_blit || pl.buffer_to_image) continue;  // (the host performs those shapes)
+        if (pl.pending || pl.failed) continue;
         if (pl.lean) {
             const std::vector<std::uint32_t>& w = pl.lean->meta.spirv;
             const walk_census::Scan sc = walk_census::scan(w.data(), w.size());
@@ -29143,8 +29143,6 @@ static bool draw_impl(const GpuDraw& d) {
                     }();
                     static std::atomic<bool> watched{false};
                     if (watch_changed && !watched.exchange(true)) {
-                        g_watch_cb_lo.store(addr);
-                        g_watch_cb_hi.store(addr + bytes);
                         // Nothing wrote buffer 9 through its CPU address
                         // (two watch runs); GX updates it with GPU copies. Watch
                         // another CPU mapping of the same physical

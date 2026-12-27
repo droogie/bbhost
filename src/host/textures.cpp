@@ -2114,7 +2114,7 @@ std::atomic<std::uint64_t> g_watch_uploads{0}, g_watch_sooner_ms{0}, g_watch_mis
 // The census: what explains each upload. A surface's memory belongs
 // to a GX resource (engine/gx_resources.h) or not; a re-upload is explained
 // when GX wrote the resource since the last upload (a creation with initial
-// data, a Map), when the command processor did (a copy dispatch, the
+// data, a Map), when the command processor did (a copy token, the
 // dirty mark), or by nothing the hooks saw - the writers the content hashes
 // exist for. Zero unexplained over a walk is what lets the hashes go for
 // registered resources.

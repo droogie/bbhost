@@ -541,8 +541,7 @@ void host_gpu_home_made(std::uint64_t holder, std::uint64_t memory, std::uint32_
                         std::uint32_t spare);
 void host_gpu_home_end(std::uint64_t holder, int why);
 void host_gpu_home_covered(std::uint64_t va, std::uint64_t bytes, int why);
-// A GX buffer copy reached as a copy token, handled as the compute copy
-// path handles a recognised copy shader: marks the destination's surfaces
+// A GX buffer copy reached as a copy token: marks the destination's surfaces
 // dirty; when the source is a render target, copies its image into the
 // destination's; otherwise records buffer copies in command order, split where
 // either range crosses imports. False when a piece cannot be located or source
@@ -668,7 +667,7 @@ std::uint64_t host_gpu_ring_place(const void* data, std::size_t bytes, std::size
 // GX's ClearRenderTargetView or ClearDepthStencilView, in the view's own
 // terms (a clear token, hle/gx_trace.cpp): the view's registry id and the
 // target words a draw binding that view carries (GpuDrawInputs::color /
-// z_info..htile_base), the view's extent, and the value. The command
+// z_info..depth_size), the view's extent, and the value. The command
 // processor clears the image a draw binding the view would draw into, in
 // stream order - D3D11's Clear*View, which Dark Souls III PC's GX calls.
 struct GpuClearView {
@@ -676,23 +675,22 @@ struct GpuClearView {
     std::uint32_t view_id = 0;    // gx_object_id of the view (0: not seen made)
     std::uint32_t extent = 0;     // gx_view_extent: (width << 16) | height, 0 when not known
     std::uint32_t gen = 0;        // gx_view_gen: the view's resource's generation, 0 when not known
-    // Colour: CB_COLOR BASE, PITCH, SLICE, VIEW, INFO; the view's own mip,
-    // first slice and slice count; whether CMASK fast clears it (CB_COLOR_INFO
-    // FAST_CLEAR, where GX fills CMASK instead of the surface).
+    // Colour: CB_COLOR BASE, PITCH, SLICE, VIEW, INFO; whether CMASK fast
+    // clears it (CB_COLOR_INFO FAST_CLEAR, where GX fills CMASK instead of the
+    // surface).
     std::uint32_t color[5] = {};
-    std::uint32_t mip = 0, first_slice = 0, slices = 1;
     bool fast_clear = false;
     float rgba[4] = {};
     // Depth: DB_Z_INFO, DB_STENCIL_INFO, DB_Z_READ_BASE, DB_DEPTH_SIZE,
-    // DB_DEPTH_VIEW, DB_HTILE_DATA_BASE; D3D11's flags (1 depth, 2 stencil);
-    // the depth and stencil arguments; whether the view has HTILE
+    // DB_DEPTH_VIEW; D3D11's flags (1 depth, 2 stencil); the depth and stencil
+    // arguments; whether the view has HTILE
     // (DB_Z_INFO.TILE_SURFACE_ENABLE) and whether its HTILE words leave the
     // stencil state out (DB_STENCIL_INFO.TILE_STENCIL_DISABLE); the output
     // merger's depth and stencil clears (ctx+0xb650, +0xb654: what its commit
     // writes to DB_DEPTH_CLEAR / DB_STENCIL_CLEAR), from which GX's own pass
     // builds its HTILE word. render.cpp depth_clear_planes says what GX's
     // clear leaves from these.
-    std::uint32_t z_info = 0, stencil_info = 0, z_read_base = 0, depth_size = 0, depth_view = 0, htile_base = 0;
+    std::uint32_t z_info = 0, stencil_info = 0, z_read_base = 0, depth_size = 0, depth_view = 0;
     std::uint32_t flags = 0;
     float depth_value = 0.0f, om_depth = 0.0f;
     std::uint32_t stencil = 0, om_stencil = 0;
@@ -1130,8 +1128,8 @@ void host_gpu_hang_report();
 // Total texture uploads so far: the delta per flip window says whether a
 // streamed surface (a movie frame) is reaching the GPU at the rate it changes.
 std::uint64_t host_gpu_texture_uploads();
-// Of them, the uploads of what a copy (a copy token, a copy dispatch) wrote into a GX texture's memory - the movies'
-// planes, two for each frame the player gives the game (tools/movie_check.py).
+// Of them, the uploads of what a copy token wrote into a GX texture's memory - the movies' planes, two for each frame the
+// player gives the game (tools/movie_check.py).
 std::uint64_t host_gpu_texture_uploads_copied();
 // Content-hash work (the streamed-texture re-check), cumulative.
 std::uint64_t host_gpu_texture_hashes();

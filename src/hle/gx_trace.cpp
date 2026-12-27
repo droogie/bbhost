@@ -2978,11 +2978,8 @@ std::uint64_t native_clear_rtv(const std::uint64_t* f) {
     const std::uint64_t view = rt - 0x10;
     c.view_id = gx_object_id(view);
     for (int k = 0; k < 5; ++k) c.color[k] = rd32(rt + 4 * static_cast<std::uint64_t>(k));
-    c.mip = rd32(rt + 0x34);
-    c.first_slice = rd32(rt + 0x38);
-    c.slices = rd32(rt + 0x3c);
     c.fast_clear = (rd32(rt + 0x10) >> 13) & 1;  // CB_COLOR_INFO.FAST_CLEAR: what 0x1486d60 reads
-    c.extent = clear_view_extent(view, res, c.mip);
+    c.extent = clear_view_extent(view, res, rd32(rt + 0x34));  // (the view's level)
     c.gen = static_cast<std::uint32_t>(gx_view_gen(view));
     if (!safe_read(value, c.rgba, sizeof(c.rgba))) return 0;
     // A CMASK fast clear ignores the value on the console: the tiles read as
@@ -3025,7 +3022,6 @@ std::uint64_t native_clear_dsv(const std::uint64_t* f) {
     c.z_read_base = rd32(rt + 8);
     c.depth_size = rd32(rt + 0x18);
     c.depth_view = rd32(rt + 0x20);
-    c.htile_base = rd32(rt + 0x24);
     c.htile = (c.z_info >> 29) & 1;                   // DB_Z_INFO.TILE_SURFACE_ENABLE (0x1472730)
     c.tile_stencil_off = (c.stencil_info >> 29) & 1;  // DB_STENCIL_INFO.TILE_STENCIL_DISABLE (0x1472750)
     c.stencil = static_cast<std::uint32_t>(f[2]) & 0xff;

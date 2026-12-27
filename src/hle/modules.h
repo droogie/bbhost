@@ -146,9 +146,6 @@ std::string hle_gx_source_window();
 void hle_gnm_label_report();
 // Addresses whose waits timed out, against how often we wrote them.
 void hle_gnm_wait_report();
-// Diagnostic: warn when a GPU-side write lands on a recently submitted command
-// buffer (which would erase packets the command processor has not read yet).
-void hle_gnm_warn_if_command_buffer(const char* what, std::uint64_t va, std::size_t bytes);
 void hle_gnm_dump_recent_writes(std::uint64_t near, unsigned count);
 // Crash diagnostics: the recorded CP writes over [va, va + bytes) or of `value`.
 void hle_gnm_find_writes(std::uint64_t va, std::uint64_t bytes, std::uint64_t value);

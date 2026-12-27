@@ -3055,8 +3055,6 @@ void gx_resources_bytes_by_kind(std::uint64_t va, std::uint64_t bytes, std::uint
     }
 }
 
-
-
 std::uint64_t gx_write_seq_now() { return g_write_seq.load(std::memory_order_relaxed); }
 
 std::uint64_t gx_write_seq_overlapping(std::uint64_t va, std::size_t bytes, bool* any_resource) {
