@@ -25975,9 +25975,9 @@ bool look_samplers(const DrawState& s, const GfxPipeline& pl, StageImages& si) {
 // copy - the post chain's first pass, at the output size - stretches the 3D
 // itself, and its own sampler is nearest (at the game's one size it never
 // mattered), which made the 3D blocky. The render-sized targets it samples
-// are filtered linearly instead. A plugin's look keeps its nearest
-// (look_samplers). False in a run part's draw that stopped for a sampler to
-// be made in order.
+// are filtered linearly instead, clamped at the picture's edges (the game's
+// sampler repeats). A plugin's look keeps its nearest (look_samplers). False
+// in a run part's draw that stopped for a sampler to be made in order.
 bool stretch_samplers(const DrawState& s, const GfxPipeline& pl, StageImages& si) {
     // Every draw asks: the render scale's flag first (one load, false at the
     // Resolution of the window), the pipeline's name only under it.
@@ -25996,7 +25996,7 @@ bool stretch_samplers(const DrawState& s, const GfxPipeline& pl, StageImages& si
             if (rt && !rt->depth && rt->width == rs.render_w && rt->height == rs.render_h) small = true;
         }
         if (!small) continue;
-        const VkSampler l = sampler_linear(si.samplers[k]);
+        const VkSampler l = sampler_stretching(si.samplers[k]);
         if (!l) return false;  // a run part's draw: made in order
         si.samplers[k] = l;
         static std::atomic<bool> told{false};

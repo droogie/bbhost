@@ -4890,9 +4890,10 @@ VkSampler sampler_anisotropic(VkSampler base, int level) {
 }
 
 namespace {
-// sampler_nearest and sampler_linear: `base` with its texel filter changed,
-// each its own memo and map (a template's statics are per instance).
-template <bool kLinear>
+// sampler_nearest and sampler_stretching: `base` with its texel filter changed
+// (and the second's edges clamped), each its own memo and map (a template's
+// statics are per instance).
+template <bool kStretching>
 VkSampler sampler_filtered(VkSampler base) {
     if (!base) return base;
     // The answer for this thread's last few, in front of the map (samplers
@@ -4917,13 +4918,18 @@ VkSampler sampler_filtered(VkSampler base) {
         // would take the hardware's four-sample blend away.
         if (rec != g_sampler_records.end() && !rec->second.compareEnable) {
             const VkSamplerCreateInfo& was = rec->second;
-            const bool change = kLinear ? was.magFilter != VK_FILTER_LINEAR || was.minFilter != VK_FILTER_LINEAR
-                                        : was.magFilter != VK_FILTER_NEAREST || was.minFilter != VK_FILTER_NEAREST ||
-                                              was.mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST || was.anisotropyEnable;
+            const auto clamps = [](VkSamplerAddressMode m) { return m == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; };
+            const bool change = kStretching ? was.magFilter != VK_FILTER_LINEAR || was.minFilter != VK_FILTER_LINEAR ||
+                                                  !clamps(was.addressModeU) || !clamps(was.addressModeV)
+                                            : was.magFilter != VK_FILTER_NEAREST || was.minFilter != VK_FILTER_NEAREST ||
+                                                  was.mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST || was.anisotropyEnable;
             if (change) {
                 VkSamplerCreateInfo sci = was;
-                if (kLinear) {
-                    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;  // the mip mode and anisotropy as they were
+                if (kStretching) {
+                    // The mip mode and anisotropy as they were. The edges clamped: the game's sampler repeats, which its nearest
+                    // filter never shows, but a linear one mixes the picture's first row into its last one and the other way round.
+                    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+                    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
                 } else {
                     sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
                     sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -4946,7 +4952,7 @@ VkSampler sampler_filtered(VkSampler base) {
 }  // namespace
 
 VkSampler sampler_nearest(VkSampler base) { return sampler_filtered<false>(base); }
-VkSampler sampler_linear(VkSampler base) { return sampler_filtered<true>(base); }
+VkSampler sampler_stretching(VkSampler base) { return sampler_filtered<true>(base); }
 
 // The reader path (under cache_rw's shared lock: a pool thread's list-mode
 // draw): the sampler made for these words, null when it is not made yet.
