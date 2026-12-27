@@ -910,6 +910,39 @@ places. In a run through twelve places with the camera turning,
 `BBHOST_MESH_RUNS=2` found none of 2.7 million cut draws to have lost anything
 that would have been seen. Other GPUs have not been measured yet.
 
+**The walls first.** The game sends what its camera sees in an order of its own,
+and much of what is drawn is covered again by something nearer: in Old Yharnam
+the main geometry pass shades every pixel three times over. A pixel that is
+hidden from the start costs next to nothing, because the GPU tests its depth
+before it shades it. So on a smaller integrated GPU under Linux (a Steam Deck)
+the depth of the walls and floors is drawn ahead of the pass, without shading
+anything; `BBHOST_DEPTH_FIRST=1` has any GPU do it and `=0` none. What counts as
+a wall is told on the CPU, from the runs of 128 triangles the meshes are cut
+into (above) and the matrices of the draw: a run whose triangles fill at least
+six pixels each. Nothing is asked of the GPU for it, and nothing is taken over
+from the frame before.
+The pass itself is drawn as it was, in the game's order and with the walls in
+their places, and leaves the same picture to the last bit. For that a wall may
+go first only as long as each draw up to its own lets its fragments through by
+being nearer, or whatever their depth is, and one that writes its depth writes
+over all that was drawn before it: `host/depth_first.h` has the reason why
+this is enough, and the test beside it draws both orders pixel by pixel. The
+first draw that is not so, such as a decal laid over a wall, ends it for the
+pass. The wall's own depth has to come out the same both times, so it is drawn
+with the very vertex shader of its draw, and only where the pixel shader has no
+say in what is covered (leaves and fences, which are cut out of their triangles,
+never go first).
+A wall is known when its draw is recorded, and by then the pass has begun. So the
+recording is cut there: the pass begins in one command buffer, the walls', and
+goes on in the next (Vulkan's suspended and resumed render passes), with nothing
+flushed and nothing waited for between the two. The thread that records the
+draws puts their walls into the first as it comes to them.
+In frames, without a cap: on a Steam Deck 3 to 11% more at 960x600 (the 60 fps
+profile's settings, four places) and 1 to 3% at 1280x800, on an RTX 3070 Ti
+about 2% at 3840x2160, on a Radeon 680M under Windows about 1% at 1280x800. It
+costs the recording of some 60 more draws a frame. Compared with the pass as it
+comes, on a Steam Deck over twelve places: 17,503 passes, 0 differing.
+
 **Triangles the driver leaves out.** Mesa's driver for AMD cards goes on from
 there: from the RX 5000 series on, and on the Steam Deck, it has the vertex
 stage itself drop the triangles that face away, lie off the screen or fall
@@ -2543,6 +2576,7 @@ another thread before the capture read it.
 | `BBHOST_MOTION_TILES=0`, `=compare` | the motion blur's two draws over the whole screen (by default over the tiles something moves in, and those the second draw reads there, alone: **The motion blur, where something moves**, above). `compare` draws by tiles, and each pass whole as well, into images of its own, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_MOTION_TILES_MUTANT=1` leaves the tiles out that the second draw only reads from, which `compare` must catch; `=2` takes every second draw for one that is not as expected, so that the first is completed each time, and 0 may differ then. `BBHOST_TEST_FILTER_STEPS=1` takes the device's filter for one that goes in steps of 1/256 of a texel: only to run this, and the depth of field's first pair at a smaller 3D resolution, on a software device under the validation layer |
 | `BBHOST_GRADING_TABLE=0`, `=compare` | the colour grading's table read as the game makes it, in 32-bit floats (by default a copy of it in 16-bit fractions: **The colour grading's table**, above). `compare` draws the pass both ways and compares the two on the GPU: some pixels one step of 255 apart (a few in a billion on a Steam Deck, one in some two hundred on an NVIDIA card), and 0 by more, belong in the exit report's line (with `BBHOST_TOOLING=1` as well) |
 | `BBHOST_MESH_RUNS=0`, `=1`, `=2` | the world's meshes drawn whole, or without what of them is off the screen (**Scenery outside the view**, above: the default on a smaller integrated GPU under Linux with `VK_EXT_multi_draw`; the others draw them whole). With `2` each draw is followed by what it left out, in an occlusion query of its own and in front of everything drawn so far: 0 draws with samples on the screen belong in the exit report's line, which names the pipelines of others. `BBHOST_MESH_RUNS_MUTANT=1` takes the screen for a fifth narrower and lower than it is and `=3` for a hundredth, which `2` must catch; `=2` does not ask at a draw's place whether the constants it was cut by are still the same |
+| `BBHOST_DEPTH_FIRST=0`, `=1`, `=compare` | the main geometry pass drawn as the game has it, or with the depth of its walls ahead of it (**The walls first**, above: the default on a smaller integrated GPU under Linux). `compare` draws the pass a second time as the game has it, into images of its own, and compares all of the two bit by bit on the GPU, colours, depth and stencil: 0 differing belongs in the exit report's line, which has how many draws had walls, and which draws ended it. Not with `BBHOST_GPU_PROFILE=1` or `=2`, which record every draw at once |
 | `BBHOST_RANGE_GUARDS=0`, `=2` | the local lights' programs worked out in full for every pixel, or with each light's own branch and none round several (**Lights, where they reach**, above). A change of it makes the 84 programs' modules anew, once |
 | `BBHOST_MULTI_DRAW=0` | the runs a cut mesh is drawn as in a draw call each, as on a device without `VK_EXT_multi_draw` (with `BBHOST_MESH_RUNS=1`: such a device draws the meshes whole by default) |
 | `BBHOST_SCREEN_PASS=0` | the game's last pass over the whole display buffer instead of the picture and 16 pixels around it (**The last pass, where the picture is**, above) |

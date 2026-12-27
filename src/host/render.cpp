@@ -24,6 +24,7 @@
 #include "host/state_vk.h"
 #include "host/copy_census.h"
 #include "host/copy_pass.h"
+#include "host/front_compare.h"
 #include "host/full_write.h"
 #include "host/gpu_internal.h"
 #include "host/grading_table.h"
@@ -137,6 +138,7 @@ const bool g_cb_storage_lean = [] {
 
 void publish_memo_report();  // BBHOST_RUN_LOOKUPS: the run's publications (below, beside publish_run_targets_locked)
 const char* list_why_name(int why);  // the draw pool's reason `why` by name (below, with them)
+void run_forget_recorded_locked();  // nothing is bound in the recording (below, beside RecordedState)
 
 namespace gpu {
 // Stage 4's S5, its first part (BBHOST_GXVK_LISTS_VERTEX): whether the draw
@@ -473,6 +475,17 @@ struct MergeInput {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout second = VK_NULL_HANDLE;
 };
+// What the pipeline for the walls of a variant's draws is made with (BBHOST_DEPTH_FIRST), beside the variant's vertex stage: as
+// the draw has it that asks for it.
+struct WallInput {
+    std::vector<VkVertexInputBindingDescription> bindings;
+    std::vector<VkVertexInputAttributeDescription> attributes;
+    std::vector<VkFormat> colours;  // the pass's
+    VkFormat depth = VK_FORMAT_UNDEFINED, stencil = VK_FORMAT_UNDEFINED;
+    bool depth_clamp = false;
+    bool formats_named = false;  // the vertex stage gets its elements' formats as constants, as in the variant's optimized relink
+    std::uint32_t vertex_formats[16] = {};
+};
 enum class VariantSlot : std::uint8_t { Lean, Storage, Capture };  // GfxPipeline's lean_variant, lean_storage_variant, capture_variant
 struct GfxPipeline {
     // Once made, changed only by the command processor adopting an optimized relink (apply_relinks_locked), or
@@ -524,6 +537,13 @@ struct GfxPipeline {
     bool filtered_asked = false;
     VkPipeline filtered_pipeline = VK_NULL_HANDLE;
     std::uint32_t filtered_binding = 0, filtered_sampler = 0;
+    // In a variant drawn into the pass whose walls go first (BBHOST_DEPTH_FIRST, host/depth_first.h): what its colours write
+    // and of that, leave nothing of (depth_first::Marks), worked out by its first draw there and published by the first, with
+    // kMarksKnown (marks_of()). And whether the pipeline for its walls was asked for and, once a worker has made it, the
+    // pipeline (wall_pipeline_of()); it stays without where its pixel stage has a say in what it covers.
+    std::uint64_t marks_writes = 0, marks_covers = 0;
+    bool wall_asked = false;
+    VkPipeline wall_pipeline = VK_NULL_HANDLE;
     // A tessellated draw's control stage (made for the hull's constant factors,
     // or the game's hull lifted). The domain shader stays in `vs` - it binds
     // what a vertex stage binds, so every descriptor, prefetch and user-data
@@ -750,6 +770,10 @@ inline VkPipeline tiles_pipeline_of(const GfxPipeline& pl) {
 inline VkPipeline filtered_pipeline_of(const GfxPipeline& pl) {
     return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.filtered_pipeline)).load(std::memory_order_acquire);
 }
+inline VkPipeline wall_pipeline_of(const GfxPipeline& pl) {
+    return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.wall_pipeline)).load(std::memory_order_acquire);
+}
+inline bool wall_asked_of(GfxPipeline& pl) { return std::atomic_ref<bool>(pl.wall_asked).load(std::memory_order_relaxed); }
 inline bool relink_pending_of(GfxPipeline& pl) { return std::atomic_ref<bool>(pl.relink_pending).load(std::memory_order_acquire); }
 std::map<std::uint64_t, std::vector<std::uint32_t>> g_program_cache;  // code va -> words (validated by hash on use)
 
@@ -9572,6 +9596,7 @@ struct PrecompileJob {
     // Type 12: the shadow blur's variant whose pipeline for the tiles is wanted (make_tiles_pipeline).
     GfxPipeline* tiles = nullptr;
     bool filtered = false;  // ... a pair's, for a scene brought to the picture's size (GfxPipeline::filtered_pipeline)
+    std::shared_ptr<const WallInput> walls;  // type 13: the variant `tiles`'s pipeline for its walls (make_wall_pipeline)
     // The load it was queued for (precompile_job_load): a loading screen's
     // number while one is up - the shaders that load made go ahead of the
     // older jobs, and so do their twins, and the loading screen's wait
@@ -9682,6 +9707,7 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
 void shadow_recipe(const PrecompileJob& job);  // the hull prebuild's recipe shadow (job type 10)
 void hull_prebuild_job(Precompiler& w, const PrecompileJob& job);  // the hull prebuild (job type 11)
 void make_tiles_pipeline(GfxPipeline& v, bool filtered = false);   // the shadow blur's for its tiles, and the like (job type 12)
+void make_wall_pipeline(GfxPipeline& v, const WallInput& in);       // the one for the depth of its walls (job type 13)
 // A plugin's look made ahead (look_prewarm): its generation, and its twins
 // built, failed and skipped (a newer look's took over), with their worker time.
 std::atomic<std::uint32_t> g_look_gen{0};
@@ -9834,6 +9860,8 @@ Precompiler& precompiler() {
                         hull_prebuild_job(*w, job);
                     } else if (job.type == 12) {
                         make_tiles_pipeline(*job.tiles, job.filtered);
+                    } else if (job.type == 13) {
+                        make_wall_pipeline(*job.tiles, *job.walls);
                     } else if (job.type == 9) {
                         const ComputeRecipe& c = *job.compute;
                         (precompile_compute_recorded(c.name, c.words, c.rsrc1, c.rsrc2, c.threads, c.dims, c.modes) ? g_pmanifest.compute_built
@@ -13582,6 +13610,109 @@ void make_tiles_pipeline(GfxPipeline& v, bool filtered) {
              t_pipeline_worker ? "a worker" : "the command processor");
 }
 
+// BBHOST_DEPTH_FIRST (host/depth_first.h): the pipeline the depth of a variant's walls is drawn with, ahead of the pass its draws
+// are in. Its vertex stage is the variant's own, which puts every corner where the draw behind it will, to the last bit. It has
+// no pixel stage and leaves the pass's colours alone. The rest is as depth_first::wall_tests() has the draw, and draw_front.
+std::atomic<std::uint64_t> g_walls_made{0}, g_walls_unfit{0}, g_walls_refused{0}, g_walls_us{0};
+// BBHOST_DEPTH_FIRST_MUTANT, a planted mistake for =compare to find: 1, the walls a hair nearer than they are; 2, those too whose
+// pixel shader has a say in what is covered.
+int walls_mutant() {
+    static const int m = [] {
+        const char* const e = std::getenv("BBHOST_DEPTH_FIRST_MUTANT");
+        return e ? std::atoi(e) : 0;
+    }();
+    return m;
+}
+void make_wall_pipeline(GfxPipeline& v, const WallInput& in) {
+    bool discard = false, branches = false;
+    if (v.ps.module) spirv_discard_branches(v.ps.meta().spirv, discard, branches);
+    // (Nothing that covers less than its triangle, or at another depth; and a vertex stage that writes must run once.)
+    if (walls_mutant() == 2) discard = false;
+    if (!v.vs.module || discard || ps_coarse_outputs(v) || v.clip_discard || v.vs.meta().vs_clip_count || !v.vs.meta().store_buffers.empty() ||
+        v.vs.meta().untraced_stores) {
+        g_walls_unfit.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const PipelineBuildScope build_scope(v, "for the depth of its walls");
+    const auto t0 = std::chrono::steady_clock::now();
+    VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    stage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stage.module = v.vs.module;
+    stage.pName = "main";
+    VkSpecializationMapEntry entries[16];
+    for (std::uint32_t k = 0; k < 16; ++k) entries[k] = {gcn::kVertexFormatSpecId + k, k * 4, 4};
+    const VkSpecializationInfo spec{16, entries, sizeof(in.vertex_formats), in.vertex_formats};
+    if (in.formats_named) stage.pSpecializationInfo = &spec;
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.vertexBindingDescriptionCount = static_cast<std::uint32_t>(in.bindings.size());
+    vi.pVertexBindingDescriptions = in.bindings.data();
+    vi.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(in.attributes.size());
+    vi.pVertexAttributeDescriptions = in.attributes.data();
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.lineWidth = 1.0f;
+    rs.depthClampEnable = in.depth_clamp && !g.dynamic_depth_clamp ? VK_TRUE : VK_FALSE;
+    rs.depthBiasEnable = v.library ? VK_TRUE : VK_FALSE;  // (of nothing: pre_raster_library's, whose draws set it to that)
+    if (walls_mutant() == 1) {
+        rs.depthBiasEnable = VK_TRUE;
+        rs.depthBiasConstantFactor = -2.0f;
+    }
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    ds.depthTestEnable = VK_TRUE;
+    ds.depthWriteEnable = VK_TRUE;
+    ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    const std::vector<VkPipelineColorBlendAttachmentState> blends(in.colours.size());  // (which write nothing)
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = static_cast<std::uint32_t>(blends.size());
+    cb.pAttachments = blends.data();
+    const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
+                                  VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT};
+    VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dsi.dynamicStateCount = g.dynamic_depth_clamp ? 5 : 4;
+    dsi.pDynamicStates = dyn;
+    VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    ri.colorAttachmentCount = static_cast<std::uint32_t>(in.colours.size());
+    ri.pColorAttachmentFormats = in.colours.data();
+    ri.depthAttachmentFormat = in.depth;
+    ri.stencilAttachmentFormat = in.stencil;
+    VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    gpci.pNext = &ri;
+    gpci.stageCount = 1;
+    gpci.pStages = &stage;
+    gpci.pVertexInputState = &vi;
+    gpci.pInputAssemblyState = &ia;
+    gpci.pViewportState = &vp;
+    gpci.pRasterizationState = &rs;
+    gpci.pMultisampleState = &ms;
+    gpci.pDepthStencilState = &ds;
+    gpci.pColorBlendState = &cb;
+    gpci.pDynamicState = &dsi;
+    gpci.layout = v.layout ? v.layout : g.gfx_pipe_layout;
+    if (gfx_unoptimized_mode() == 2) gpci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    const char* const owner = std::exchange(t_library_owner, v.name.c_str());
+    VkPipeline made = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(g.device, PipelineCacheUse().cache, 1, &gpci, nullptr, &made) != VK_SUCCESS) made = VK_NULL_HANDLE;
+    t_library_owner = owner;
+    note_pipeline_work(kWorkWhole, work_us_since(t0));
+    g_walls_us.fetch_add(work_us_since(t0), std::memory_order_relaxed);
+    if (!made) {
+        if (g_walls_refused.fetch_add(1, std::memory_order_relaxed) < 4)
+            host_log("render: pipeline %s: none for the depth of its walls (BBHOST_DEPTH_FIRST): refused", v.name.c_str());
+        return;
+    }
+    vk_debug_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(made), (v.name + " (its walls)").c_str());
+    g.gfx_pipelines.fetch_add(1);
+    g_walls_made.fetch_add(1, std::memory_order_relaxed);
+    std::atomic_ref<VkPipeline>(v.wall_pipeline).store(made, std::memory_order_release);
+}
+
 // g_gfx by key with the last hits in front (entries are never erased).
 GfxPipeline* gfx_lookup(std::uint64_t key) {
     if (list_draw()) {  // stage 4b.1b: the map under the readers' lock (inserts take it exclusive), no memo
@@ -14535,6 +14666,31 @@ void clear_colours_locked(ColourClear (&c)[8], std::uint32_t n) {
     g_cp_texels += static_cast<std::uint64_t>(extent.width) * extent.height * n;
 }
 
+// The main geometry pass, whose walls go first (BBHOST_DEPTH_FIRST, host/depth_first.h): no other draws into so many targets.
+bool walls_go_first(const DrawState& s) { return g.depth_first && s.color[5] && s.depth && s.pass_layers == 1; }
+// Whether the recording can be cut ahead of it, once: with the draw that begins it going on in a packet behind the cut.
+bool can_cut_for_walls_locked() {
+    const DrawCmds* const c = DrawCmds::open();
+    return c && c->goes_on() && stream_on() && !g.cut.n && g.slots[g.slot].cut[0];
+}
+void cut_for_walls_locked(const DrawState& s, const VkRenderingInfo& ri) {
+    const Gpu::Slot& slot = g.slots[g.slot];
+    stream::Cut cut{};
+    cut.head = g.cmd_;
+    cut.front = slot.cut[0];
+    cut.rest = slot.cut[1];
+    if (g.depth_first == depth_first::kCompare) {
+        if (front_compare::Job* const job = front_compare::job_locked(s.color, *s.depth, ri)) {
+            cut.whole = slot.cut[2];
+            cut.job = reinterpret_cast<std::uint64_t>(job);
+        }
+    }
+    for (const VkCommandBuffer ahead : {cut.head, cut.whole, cut.front})
+        if (ahead) g.cut.ahead[g.cut.n++] = ahead;
+    rec().cut(cut);
+    ::run_forget_recorded_locked();  // (nothing is bound in it)
+}
+
 void begin_pass(const DrawState& s, std::uint64_t key) {
     if (g_pass.active && g_pass.key == key) return;
     transfer_flush_locked();
@@ -14642,14 +14798,19 @@ void begin_pass(const DrawState& s, std::uint64_t key) {
         ri.pDepthAttachment = &depth;
         if (s.depth->format != VK_FORMAT_D32_SFLOAT && s.depth->format != VK_FORMAT_D16_UNORM) ri.pStencilAttachment = &stencil;
     }
+    const bool cut = walls_go_first(s) && can_cut_for_walls_locked();
     if (g.profile_passes && g_pass_profile_name) {
         // The pass's size and attachments beside its first draw's pipeline:
         // which passes are the render size's, and how many targets they write.
         static std::unordered_set<std::string> names;
         char tail[48];
         std::snprintf(tail, sizeof(tail), "@%ux%u:%zu%s", extent.width, extent.height, colors.size(), s.depth ? "d" : "");
-        profile_begin_locked(&*names.insert(*g_pass_profile_name + tail).first);
+        profile_begin_locked(&*names.insert(*g_pass_profile_name + tail).first, !cut);
         g_pass.profiled = true;
+    }
+    if (cut) {
+        cut_for_walls_locked(s, ri);
+        if (g_pass.profiled) profile_counts_locked();  // (the walls' aren't counted)
     }
     if (DrawCmds* c = DrawCmds::open(); !c || !c->begin_rendering(ri)) vkCmdBeginRendering(g_cmd(), &ri);
     g_pass.active = true;
@@ -15468,7 +15629,7 @@ void note_shader_created(int stage, const std::uint8_t* container, std::size_t s
 thread_local DrawCmds* g_draw_cmds = nullptr;  // the drawing thread's (a run part's on its worker)
 
 DrawCmds* draw_packet_early_locked() {
-    if (!g_draw_cmds || g.profile || (g.has_checkpoints && !g.cmd_buffer_marker)) return nullptr;
+    if (!g_draw_cmds || (g.profile && !g.profile_passes) || (g.has_checkpoints && !g.cmd_buffer_marker)) return nullptr;
     if (RunDraw* const r = t_run_draw) {
         // A forked run's draw (BBHOST_RUN_COMMIT): a region copy is made in
         // order, and in the packet reserved for the draw - its number keeps
@@ -28321,6 +28482,25 @@ static void motion_compare(const GpuDraw& d) {
     }
 }
 
+// How the walls of the main geometry pass went first in the run so far; empty with the switch off or no such pass drawn.
+std::string host_gpu_walls_first_report() {
+    if (!g.depth_first) return std::string();
+    std::string out = walls_first_report();
+    if (out.empty()) return out;
+    char b[200];
+    std::snprintf(b, sizeof(b), "; pipelines for them %llu, in %.0f ms, %llu refused; %llu whose pixel shader has a say",
+                  static_cast<unsigned long long>(g_walls_made.load(std::memory_order_relaxed)),
+                  static_cast<double>(g_walls_us.load(std::memory_order_relaxed)) / 1000.0,
+                  static_cast<unsigned long long>(g_walls_refused.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_walls_unfit.load(std::memory_order_relaxed)));
+    out += b;
+    if (g.depth_first == depth_first::kCompare) {
+        std::lock_guard<GpuMutex> lock(g.mu);
+        out += "; " + front_compare::report_locked();
+    }
+    return out;
+}
+
 // How the motion blur was drawn in the run so far, and what of the picture that was since the last time (`all`: in the run);
 // empty with the switch off or none drawn.
 std::string host_gpu_motion_tiles_report(bool all) {
@@ -28379,11 +28559,109 @@ recipe_table::Stage* runs_stage_of(GfxPipeline& bound, const GfxPipeline& pl) {
     return there;
 }
 
+// ---- the walls of the main geometry pass first (BBHOST_DEPTH_FIRST, host/depth_first.h) ----
+//
+// The draws of the pass tell the recorder what they do to it, and those that have walls what the depth of these is drawn with
+// ahead of the pass (DrawFront); which of them go first it says itself, as it comes to them (recorder.cpp).
+constexpr std::uint64_t kMarksKnown = 1ull << 63, kMarksElsewhere = 1ull << 62;  // in GfxPipeline::marks_writes; `elsewhere`: its pixel
+                                                                               // stage writes memory or an image, too
+depth_first::Marks marks_of(GfxPipeline& bound, const DrawState& s, bool& elsewhere) {
+    std::atomic_ref<std::uint64_t> writes(bound.marks_writes), covers(bound.marks_covers);
+    std::uint64_t w = writes.load(std::memory_order_acquire);
+    if (!(w & kMarksKnown)) {
+        const GfxFixedState f = fixed_state(s);
+        const depth_first::Marks m = depth_first::colour_marks(f.blends.data(), f.blends.size());
+        w = m.writes | kMarksKnown;
+        if (bound.ps.module) {
+            const gcn::TranslateResult& ps = bound.ps.meta();
+            bool writes_there = !ps.store_buffers.empty() || ps.untraced_stores;
+            for (const gcn::ImageBinding& i : ps.images) writes_there = writes_there || i.storage;
+            if (writes_there) w |= kMarksElsewhere;
+        }
+        covers.store(m.covers, std::memory_order_relaxed);
+        writes.store(w, std::memory_order_release);
+    }
+    elsewhere = w & kMarksElsewhere;
+    return {w & ~(kMarksKnown | kMarksElsewhere), covers.load(std::memory_order_relaxed)};
+}
+
+// What the draw does to the pass, and what it has bound (`now`) that its walls are drawn with. Whether it may have some.
+bool draw_front(DrawFront& f, const DrawState& s, GfxPipeline& bound, const RecordedState& now) {
+    GfxFixedState d;
+    fixed_raster_depth(s, d);
+    depth_first::Tests t;
+    t.depth_test = d.depth_test;
+    t.depth_write = d.depth_write;
+    t.depth_bounds = d.depth_bounds_test;
+    t.stencil_test = d.stencil_test;
+    t.depth_compare = bound.library ? now.library.depth_compare : d.depth_compare;  // (BBHOST_DEPTH_ALWAYS)
+    t.front = d.front;
+    t.back = d.back;
+    t.front.writeMask = now.stencil[4];
+    t.back.writeMask = now.stencil[5];
+    t.cull = d.cull_mode;
+    bool elsewhere = false;
+    f.effect = depth_first::effect_of(t, marks_of(bound, s, elsewhere));
+    if (elsewhere) f.effect.plain = false;
+    f.who = &bound.name;
+    f.viewport = now.viewport;
+    f.scissor = now.scissor;
+    f.cull = d.cull_mode;
+    f.face = d.front_face;
+    f.depth_clamp = d.depth_clamp ? VK_TRUE : VK_FALSE;
+    f.indices = now.index_buffer;
+    f.at = now.index_offset;
+    f.type = now.index_type;
+    return depth_first::wall_tests(t) && !d.depth_bias && d.polygon_mode == VK_POLYGON_MODE_FILL && !d.gl_clip_space && !d.rasterizer_discard &&
+           !bound.raster_discard && bound.slot != VariantSlot::Capture;
+}
+
+// The pipeline for the walls of `bound`'s draws asked of a worker, once: in order, by the first that has some.
+void ask_wall_pipeline(GfxPipeline& bound, const DrawState& s, const VertexInputPlan& vi) {
+    std::atomic_ref<bool>(bound.wall_asked).store(true, std::memory_order_relaxed);
+    const GfxFixedState f = fixed_state(s);
+    const auto in = std::make_shared<WallInput>();
+    in->bindings = vi.bindings;
+    in->attributes = vi.attributes;
+    in->colours = f.color_formats;
+    in->depth = f.depth_format;
+    in->stencil = f.stencil_format;
+    in->depth_clamp = f.depth_clamp;
+    in->formats_named = bound.relink_formats;
+    std::memcpy(in->vertex_formats, bound.relink_vertex_formats, sizeof(in->vertex_formats));
+    if (!g_async_pipelines) {
+        make_wall_pipeline(bound, *in);
+        return;
+    }
+    PrecompileJob job;
+    job.type = 13;
+    job.name = bound.name + " (its walls)";
+    job.tiles = &bound;
+    job.walls = in;
+    Precompiler& w = precompiler();
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        precompile_queue_own(w, std::move(job));
+    }
+    w.queued.fetch_add(1, std::memory_order_relaxed);
+    w.cv.notify_one();
+}
+
+// A wall is a run of a mesh that fills this many pixels a triangle (draw_runs::Draw::wall).
+float wall_pixels() {
+    static const float v = [] {
+        const char* const e = std::getenv("BBHOST_TEST_WALL_PIXELS");
+        return e && *e ? static_cast<float>(std::atof(e)) : 6.0f;
+    }();
+    return v;
+}
+
 // The call of a draw that asked, cut down to the runs of its mesh that may be on the screen; as it was where that cannot be
-// told. The ranges are this thread's until its next one. `notes`: the pool's draw's, for its splice.
+// told. The ranges are this thread's until its next one. `notes`: the pool's draw's, for its splice. `front`: the draw may have
+// walls (or null), which it is given, for as long as the ranges.
 __attribute__((noinline)) void cut_draw(DrawCall& call, const GpuDraw& d, const GfxPipeline& pl, GfxPipeline& bound, const VertexInputPlan& vi,
                                         const gcn::StageParams& params, const draw_runs::Source* sources, std::uint32_t index_handle,
-                                        ListNotes* notes, std::uint32_t depth_control) {
+                                        ListNotes* notes, std::uint32_t depth_control, DrawFront* front) {
     if (!bound.vs.lifted || bound.vs.reads_no_buffers || bound.tess_hw || bound.tess_native || bound.gs_native || bound.gs_as_vs) return;
     vertex_affine::Shape shape;
     static_assert(sizeof(shape.vertex_formats) == sizeof(params.vertex_formats) && sizeof(shape.cb_stride) == sizeof(params.cb_stride) &&
@@ -28412,8 +28690,20 @@ __attribute__((noinline)) void cut_draw(DrawCall& call, const GpuDraw& d, const 
     r.wide = d.index_type == 1;
     r.base = call.vertex_offset;
     r.instances = call.instances;
+    if (front) {
+        r.wall = wall_pixels();
+        // (An area above 0 in the framebuffer faces the front, or, with that turned round, the back.)
+        const bool turned = front->face == VK_FRONT_FACE_CLOCKWISE;
+        const bool fronts = !(front->cull & VK_CULL_MODE_FRONT_BIT), backs = !(front->cull & VK_CULL_MODE_BACK_BIT);
+        r.screen = {front->viewport.width, front->viewport.height, turned ? backs : fronts, turned ? fronts : backs};
+    }
     static thread_local draw_runs::Cut cut;
-    if (!draw_runs::cut(r, cut)) return;
+    const bool less = draw_runs::cut(r, cut);
+    if (front) {
+        front->ranges = cut.front.data();
+        front->nranges = static_cast<std::uint32_t>(cut.front.size());
+    }
+    if (!less || !g.mesh_runs) return;
     call.cut = true;
     call.nranges = static_cast<std::uint32_t>(cut.ranges.size());
     call.ranges = cut.ranges.data();
@@ -30392,7 +30682,7 @@ static bool draw_impl(const GpuDraw& d) {
     // What of a world mesh is off the screen is left out (host/draw_runs.h): asked of the draw below, with what its vertex
     // stage's constant buffers are bound with; null: the draw does not ask. And the buffer its indices are bound from.
     static thread_local draw_runs::Source t_run_sources[draw_runs::kMostBuffers];
-    draw_runs::Source* run_sources = g.mesh_runs && use_vertex_input && !(part && !run->list) && runs_asked(s, d) ? t_run_sources : nullptr;
+    draw_runs::Source* run_sources = g.asks_meshes() && use_vertex_input && !(part && !run->list) && runs_asked(s, d) ? t_run_sources : nullptr;
     std::uint32_t run_indices = 0;
     bool camera_draw = false;  // its vertex stage reads the camera's view block (the upscaler's jitter)
     GfxPipeline* capturing = nullptr;   // the variant a draw of the characters' capture binds, given its place as captured_order
@@ -31301,7 +31591,7 @@ static bool draw_impl(const GpuDraw& d) {
         cmds.start_reserved(run->packet, part);
         run->started = true;
     } else {
-        cmds.start(!capture && !g.profile && !(g.has_checkpoints && !g.cmd_buffer_marker));
+        cmds.start(!capture && (!g.profile || g.profile_passes) && !(g.has_checkpoints && !g.cmd_buffer_marker));
     }
     if (set_cache_on()) {
         cmds.take_sets(writes, infos, buffer_infos, &g_params_desc, 1);
@@ -32995,6 +33285,14 @@ static bool draw_impl(const GpuDraw& d) {
         for (int t = 0; t < 8 && !colour; ++t) colour = s.color[t] != nullptr;
         if (!colour) count_vk = count_pipeline_locked(*bind_pl, bind_vk, s, vertex_plan);
     }
+    // Into the pass whose walls go first: what the draw does to it, and whether it is to be asked for some.
+    DrawFront front;
+    const bool fronted = walls_go_first(s);
+    bool may_wall = false;
+    if (fronted) {
+        may_wall = draw_front(front, s, *bind_pl, rs) && (wall_pipeline_of(*bind_pl) || !wall_asked_of(*bind_pl));
+        cmds.front(front);
+    }
     // The call - of a pair of draws made one (BBHOST_MERGE_DRAWS) the first's kept back, and over it the second's or, with the
     // first's stages, the first's again.
     const auto put_call = [&](const DrawCall& call) {
@@ -33102,7 +33400,16 @@ static bool draw_impl(const GpuDraw& d) {
         if (digest) run_digest_call(call);
         if (run_sources && run_indices && !call.query_pool && !call.query_pipeline && !keep_back && !for_both && !stage_params[0].lds_address)
             cut_draw(call, d, pl, *bind_pl, vertex_input, stage_params[0], run_sources, run_indices, run && run->list ? run->list : nullptr,
-                     s.depth_control);
+                     s.depth_control, may_wall ? &front : nullptr);
+        if (front.nranges) {
+            front.pipeline = wall_pipeline_of(*bind_pl);
+            if (front.pipeline) {
+                cmds.front(front);
+            } else if (!wall_asked_of(*bind_pl)) {
+                if (run_part_stop(kRunStopPipeline)) return false;  // asked for in order
+                ask_wall_pipeline(*bind_pl, s, vertex_input);
+            }
+        }
         t_elide_drawn = true;
         put_call(call);
         if (bind_pl->np_delta && nativeplus::delta_wanted()) cmds.second_draw(bind_pl->np_delta, bind_vk, call);

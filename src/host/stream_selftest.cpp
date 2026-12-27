@@ -18,7 +18,9 @@
 // update_sets, bind_sets, push_constants and dispatch; scissored draws
 // through a real DrawCmds packet (pipeline, viewport, scissor, a push
 // descriptor, the draw) inside a pass begun and ended as ops or by the
-// packet, one of them in an occlusion query; a draw whose call is kept back
+// packet, one of them in an occlusion query, and now and then the recording cut
+// ahead of the pass, which goes on from one command buffer in the next
+// (Rec::cut, where BBHOST_DEPTH_FIRST has them); a draw whose call is kept back
 // until something comes after it, and left out where that is a draw over all
 // it wrote (DrawCmds::draw_held, draw_over); image clears and copies both
 // ways; timestamps; submissions and flushes at random points; the
@@ -139,7 +141,7 @@ constexpr Way kWays[] = {
 };
 
 struct RoundStats {
-    std::uint64_t steps = 0, submits = 0, flushes = 0, foreign = 0, kept = 0;
+    std::uint64_t steps = 0, submits = 0, flushes = 0, foreign = 0, kept = 0, cuts = 0;
     std::uint64_t differences = 0;
     std::uint64_t occ_unresolved = 0, ts_unavailable = 0, ts_backwards = 0;
 };
@@ -540,7 +542,25 @@ struct Arm {
         for (std::uint32_t k = 0; k < n; ++k) m.buf[y][d + k] = m.buf[x][so + k] * mul + add;
     }
 
+    // The recording cut, now and then, where a pass is about to begin: as for the walls of the game's main one (BBHOST_DEPTH_FIRST),
+    // of which there are none here.
+    void cut() {
+        if (rng.below(3) != 0) return;
+        const Gpu::Slot& slot = g.slots[g.slot];
+        if (!stream_on() || g.cut.n || !slot.cut[0]) return;
+        if (const DrawCmds* const c = DrawCmds::open(); c && !c->goes_on()) return;
+        stream::Cut c{};
+        c.head = g.cmd_;
+        c.front = slot.cut[0];
+        c.rest = slot.cut[1];
+        g.cut.ahead[g.cut.n++] = c.head;
+        g.cut.ahead[g.cut.n++] = c.front;
+        rec().cut(c);
+        ++st.cuts;
+    }
+
     void begin_pass() {
+        cut();
         VkRenderingAttachmentInfo* att = s.take<VkRenderingAttachmentInfo>(1);
         att->sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         att->imageView = r.view;
@@ -660,6 +680,7 @@ struct Arm {
             const std::uint32_t x = rng.below(3), slot = rng.below(kSlots);
             DrawCmds c(true);
             if (i == 0 && packet_begins) {
+                cut();
                 VkRenderingAttachmentInfo* att = s.take<VkRenderingAttachmentInfo>(1);
                 att->sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
                 att->imageView = r.view;
@@ -1217,6 +1238,7 @@ int host_gpu_stream_selftest(int rounds) {
                 st.flushes = ws.flushes;
                 st.foreign = ws.foreign;
                 st.kept = ws.kept;
+                st.cuts = ws.cuts;
             }
             st.differences += ws.differences;
             st.occ_unresolved += ws.occ_unresolved;
@@ -1227,12 +1249,13 @@ int host_gpu_stream_selftest(int rounds) {
         failed_rounds += ok ? 0 : 1;
         ops += c1.ops - c0.ops;
         host_log("stream selftest: round %d/%d seed 0x%llx %s (%llu steps; threaded: %llu ops in %llu blocks, %llu draws, %llu submits, "
-                 "%llu flushes, %llu presenter submissions, %llu of them kept back, %llu drains)",
+                 "%llu flushes, %llu presenter submissions, %llu of them kept back, %llu drains, %llu cuts ahead of a pass)",
                  round, rounds, static_cast<unsigned long long>(seed), ok ? "ok" : "FAILED", static_cast<unsigned long long>(st.steps),
                  static_cast<unsigned long long>(c1.ops - c0.ops), static_cast<unsigned long long>(c1.blocks - c0.blocks),
                  static_cast<unsigned long long>(c1.draws - c0.draws), static_cast<unsigned long long>(c1.submits - c0.submits),
                  static_cast<unsigned long long>(st.flushes), static_cast<unsigned long long>(st.foreign),
-                 static_cast<unsigned long long>(st.kept), static_cast<unsigned long long>(c1.drains - c0.drains));
+                 static_cast<unsigned long long>(st.kept), static_cast<unsigned long long>(c1.drains - c0.drains),
+                 static_cast<unsigned long long>(st.cuts));
         total.differences += st.differences;
         total.occ_unresolved += st.occ_unresolved;
         total.ts_unavailable += st.ts_unavailable;

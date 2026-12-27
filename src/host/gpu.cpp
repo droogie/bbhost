@@ -275,7 +275,7 @@ std::uint64_t poll_slack(std::uint64_t timeout_ns) { return timeout_ns <= kPollS
 // QueueGuard. A failed submission is passed back (g_sub_failed) and handled on
 // the command processor as before: no more GPU execution.
 struct SubmitJob {
-    VkCommandBuffer cmds[2] = {};
+    VkCommandBuffer cmds[stream::kMostCmds] = {};
     std::uint32_t ncmds = 0;
     VkSemaphore wait = VK_NULL_HANDLE;
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -440,14 +440,14 @@ const std::uint64_t g_test_gpu_delay_ns = [] {
 // Written by the submission thread only (relaxed stores), read by the report.
 std::atomic<std::uint64_t> g_sub_jobs_done{0}, g_sub_queue_submits{0}, g_sub_jobs_merged{0}, g_sub_fence_submits{0};
 
-bool merge_candidate(const SubmitJob& j) { return j.serial != ~0ull && !j.foreign && !j.signal && j.ncmds <= 2; }
+bool merge_candidate(const SubmitJob& j) { return j.serial != ~0ull && !j.foreign && !j.signal; }
 
 void add_relaxed_counter(std::atomic<std::uint64_t>& c, std::uint64_t n = 1) { c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed); }
 
 // Jobs [0, n) of `jobs` (n >= 2, every one a merge candidate, only the first
 // waiting on a semaphore) as one queue submission.
 void submit_jobs_merged(const SubmitJob* jobs, std::uint32_t n) {
-    VkCommandBuffer cmds[2 * 16];
+    VkCommandBuffer cmds[stream::kMostCmds * 16];
     std::uint32_t ncmds = 0, items = 0;
     for (std::uint32_t i = 0; i < n; ++i) {
         for (std::uint32_t k = 0; k < jobs[i].ncmds; ++k) cmds[ncmds++] = jobs[i].cmds[k];
@@ -1574,7 +1574,7 @@ void stream_submit_job(const VkCommandBuffer* cmds, std::uint32_t ncmds, VkSemap
     job.xfer = xfer;
     job.ring_wait = ring_wait;
     job.ncmds = ncmds;
-    for (std::uint32_t k = 0; k < ncmds && k < 2; ++k) job.cmds[k] = cmds[k];
+    std::copy(cmds, cmds + ncmds, job.cmds);
     job.wait = wait;
     job.wait_stage = wait_stage;
     job.wait_value = wait_value;
@@ -5816,7 +5816,7 @@ bool init_locked() {
                      stages, subp.supportedOperations);
         }
     }
-    bool multi_draw = false;  // VK_EXT_multi_draw, asked for where the world's meshes are cut (g.mesh_runs)
+    bool multi_draw = false;  // VK_EXT_multi_draw, asked for where the world's meshes are cut (g.asks_meshes())
     {
         // Shader-level compile paths: D3D11 titles compile
         // each stage once when it is created and keep state separate; these are
@@ -5890,7 +5890,9 @@ bool init_locked() {
         }
         const memory_policy::Policy& mp = host_gpu_memory_policy();
         g.mesh_runs = draw_runs::mode_for(std::getenv("BBHOST_MESH_RUNS"), mp.device == memory_policy::Device::kIntegrated, mp.windows_host, one_call);
-        multi_draw = g.mesh_runs && one_call;
+        // And the walls of the pass they are drawn in ahead of it, by their depth alone (BBHOST_DEPTH_FIRST=0|1, =compare checked).
+        g.depth_first = depth_first::mode_for(std::getenv("BBHOST_DEPTH_FIRST"), mp.device == memory_policy::Device::kIntegrated, mp.windows_host);
+        multi_draw = g.asks_meshes() && one_call;
         // GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear: z clipped at
         // -w, not 0 - the point lights' cube shadows' casters): VK_EXT_depth_clip_control's
         // [-1, 1]. Without it those draws lost everything in the near part of
@@ -6580,6 +6582,13 @@ bool init_locked() {
                                     : "BBHOST_MESH_RUNS=1",
                  g.cmd_draw_multi_indexed ? "in one call (VK_EXT_multi_draw)" : "in a call a range (no VK_EXT_multi_draw, or BBHOST_MULTI_DRAW=0)");
     }
+    if (g.depth_first) {
+        const char* const e = std::getenv("BBHOST_DEPTH_FIRST");
+        host_log("gpu: the main geometry pass's walls first, by their depth alone (%s)",
+                 !(e && *e)                               ? "the default on this GPU; BBHOST_DEPTH_FIRST=0 draws the pass as it comes"
+                 : g.depth_first == depth_first::kCompare ? "BBHOST_DEPTH_FIRST=compare: and compared with the pass as it comes"
+                                                          : "BBHOST_DEPTH_FIRST=1");
+    }
     if (g.device == VK_NULL_HANDLE) {
         host_log("gpu: device creation failed (needs Vulkan 1.3 dynamic rendering, bufferDeviceAddress, shaderInt64, geometry shaders, host memory import)");
         return false;
@@ -6638,6 +6647,10 @@ bool init_locked() {
         cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cai.commandBufferCount = 1;
         vkAllocateCommandBuffers(g.device, &cai, &g.slots[k].cmd);
+        if (g.depth_first) {
+            cai.commandBufferCount = g.depth_first == depth_first::kCompare ? 3 : 2;
+            if (vkAllocateCommandBuffers(g.device, &cai, g.slots[k].cut) != VK_SUCCESS) g.slots[k].cut[0] = VK_NULL_HANDLE;  // (not cut)
+        }
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         vkCreateFence(g.device, &fci, nullptr, &g.slots[k].fence);
         glitch_slot_init_locked(g.slots[k]);
@@ -11266,7 +11279,7 @@ void profile_note_site_locked(void* site) {
     }
 }
 
-void profile_begin_locked(const std::string* name) {
+void profile_begin_locked(const std::string* name, bool counts) {
     if (!g.profile) return;
     Gpu::Slot& sl = g.slots[g.slot];
     if (sl.qnames.size() * 2 + 4 > kQueriesPerSlot) return;  // the last pair is the command-buffer span
@@ -11277,16 +11290,22 @@ void profile_begin_locked(const std::string* name) {
         sl.qreset = true;
     }
     vkCmdWriteTimestamp(g_cmd(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sl.qpool, static_cast<std::uint32_t>(sl.qnames.size() * 2));
-    if (g.profile_stats && !sl.stat_open) {
-        vkCmdBeginQuery(g_cmd(), sl.stat_pool, static_cast<std::uint32_t>(sl.qnames.size()), 0);
-        sl.stat_open = true;
-    }
     g_in_profiler = false;
     sl.qnames.push_back(name);
     if (g.profile_gaps) {
         sl.qgaps.push_back(g_gap_sites);
         g_gap_sites = {};
     }
+    if (counts) profile_counts_locked();
+}
+
+void profile_counts_locked() {
+    Gpu::Slot& sl = g.slots[g.slot];
+    if (!g.profile_stats || sl.stat_open || sl.qnames.empty()) return;
+    g_in_profiler = true;
+    vkCmdBeginQuery(g_cmd(), sl.stat_pool, static_cast<std::uint32_t>(sl.qnames.size() - 1), 0);
+    g_in_profiler = false;
+    sl.stat_open = true;
 }
 
 void profile_end_locked() {
@@ -11470,12 +11489,17 @@ void submit_locked() {
     homes_hoist_submit_locked();  // (the homes' copies put first or read since they waited: into the uploads)
     const VkCommandBuffer rings_cmd = staged_rings_submit_locked(&rings_xfer_cmd, &rings_wait);
     const VkCommandBuffer uploads = shadow_end_uploads_locked();
-    const VkCommandBuffer cmds[2] = {uploads ? uploads : rings_cmd, g.cmd_};
+    VkCommandBuffer cmds[stream::kMostCmds];
+    std::uint32_t ncmds = 0;
+    if (const VkCommandBuffer first = uploads ? uploads : rings_cmd) cmds[ncmds++] = first;
+    for (std::uint32_t k = 0; k < g.cut.n; ++k) cmds[ncmds++] = g.cut.ahead[k];  // the recording's own, up to where it was cut
+    cmds[ncmds++] = g.cmd_;
+    g.cut.n = 0;
     const BindSignal bind = shadow_bind_sparse_locked();
     const VkPipelineStageFlags bind_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = cmds[0] ? 2 : 1;
-    si.pCommandBuffers = cmds[0] ? cmds : &g.cmd_;
+    si.commandBufferCount = ncmds;
+    si.pCommandBuffers = cmds;
     Gpu::Slot& cur = g.slots[g.slot];
     cur.serial = g.flushes;
     {
@@ -11512,9 +11536,8 @@ void submit_locked() {
     }
     if (streamed) {
         stream::EndSubmit es{};
-        es.ncmds = si.commandBufferCount;
-        es.cmds[0] = si.pCommandBuffers[0];
-        if (es.ncmds > 1) es.cmds[1] = si.pCommandBuffers[1];
+        es.ncmds = ncmds;
+        std::copy(cmds, cmds + ncmds, es.cmds);
         es.items = g.queued;
         es.wait = bind.sem;
         es.wait_stage = bind_stage;
@@ -11528,9 +11551,8 @@ void submit_locked() {
         cur.in_flight = true;
     } else if (g_sub_running) {
         SubmitJob job;
-        job.ncmds = si.commandBufferCount;
-        job.cmds[0] = si.pCommandBuffers[0];
-        if (job.ncmds > 1) job.cmds[1] = si.pCommandBuffers[1];
+        job.ncmds = ncmds;
+        std::copy(cmds, cmds + ncmds, job.cmds);
         job.wait = bind.sem;
         job.wait_stage = bind_stage;
         job.wait_value = bind.value;

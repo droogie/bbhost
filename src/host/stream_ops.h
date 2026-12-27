@@ -53,6 +53,7 @@ enum class Op : std::uint16_t {
     kMarkerWindow,       // the markers' window begins or ends here: a loading screen's (host/gpu_markers.h; a Marker)
     kHeldDraw,           // the draw call of the packet replayed just before, kept back until now (DrawCmds::draw_held)
     kHostDraw,           // vkCmdDraw of the host's own, one instance, behind the viewport and the scissor it draws with
+    kCut,                // the recording goes on in another command buffer, with the walls of the pass to come between (host/depth_first.h)
     kCount
 };
 
@@ -68,8 +69,11 @@ static_assert(sizeof(Header) == 8, "a record's header is one word");
 struct Begin {
     VkCommandBuffer cmd;
 };
+// A submission's command buffers at most: the buffer shadow's uploads, and the recording's - one, or, cut (kCut), four with those
+// between its two parts.
+constexpr std::uint32_t kMostCmds = 5;
 struct EndSubmit {
-    VkCommandBuffer cmds[2];  // the buffer shadow's uploads (ended on the command processor) or null, then the recording's
+    VkCommandBuffer cmds[kMostCmds];  // in their order; the last is the one still recorded into, the others are ended
     std::uint32_t ncmds, items;
     VkSemaphore wait;  // the buffer shadow's sparse bind, or null
     VkPipelineStageFlags wait_stage;
@@ -122,6 +126,13 @@ struct ListRunDraw {
 struct HeldDraw {
     std::uint32_t indexed, count, instances;
     std::int32_t vertex_offset;
+};
+// `head`, recorded into until now, is ended and `rest` begun, which takes the pass to come and all behind it. `front`, which goes
+// between them, is the walls' (recorder.cpp, "the walls of a pass first"); and `whole`, or null, ahead of that one, the pass once
+// more as it is without them, to compare, into the images of `job` (host/front_compare.h).
+struct Cut {
+    VkCommandBuffer head, whole, front, rest;
+    std::uint64_t job;
 };
 struct HostDraw {
     VkViewport viewport;
@@ -262,7 +273,7 @@ static_assert(kRecordable<Begin> && kRecordable<EndSubmit> && kRecordable<Foreig
                   kRecordable<CopyQueryResults> && kRecordable<Timestamp> && kRecordable<BindPipeline> && kRecordable<BindSets> &&
                   kRecordable<PushConstants> && kRecordable<UpdateSets> && kRecordable<Dispatch> && kRecordable<ClearDepth> &&
                   kRecordable<CopyImage> && kRecordable<DispatchIndirect> && kRecordable<Marker> && kRecordable<PushBuffers> &&
-                  kRecordable<UpdateBuffer> && kRecordable<HeldDraw> && kRecordable<HostDraw>,
+                  kRecordable<UpdateBuffer> && kRecordable<HeldDraw> && kRecordable<HostDraw> && kRecordable<Cut>,
               "op records are plain values");
 static_assert(kRecordable<VkMemoryBarrier> && kRecordable<VkBufferMemoryBarrier> && kRecordable<VkImageMemoryBarrier> &&
                   kRecordable<VkBufferCopy> && kRecordable<VkBufferImageCopy> && kRecordable<VkImageSubresourceRange> &&

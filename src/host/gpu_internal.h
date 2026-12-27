@@ -13,6 +13,7 @@
 #include "host/gpu.h"
 #include "host/clear_parts.h"
 #include "host/copy_elide.h"
+#include "host/depth_first.h"
 #include "host/draw_runs.h"
 #include "host/frame_rules.h"
 #include "host/list_resolve.h"
@@ -505,11 +506,19 @@ struct Gpu {
     // code takes it through g_cmd(), which first lets the draw recorder
     // (recorder.cpp) catch up; only slot changes touch cmd_ directly.
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+    // The recording's command buffers ahead of cmd_, once it was cut (Rec::cut), in the order they are submitted in.
+    struct {
+        VkCommandBuffer ahead[stream::kMostCmds - 2] = {};
+        std::uint32_t n = 0;
+    } cut;
     VkFence fence = VK_NULL_HANDLE;
     // Submissions in flight. A slot is reused once its fence signalled;
     // staging buffers recorded into it are freed then.
     struct Slot {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
+        // For a recording that is cut (BBHOST_DEPTH_FIRST): the walls', what follows them and, to compare, the pass's without
+        // them (stream::Cut's front, rest and whole).
+        VkCommandBuffer cut[3] = {};
         VkFence fence = VK_NULL_HANDLE;
         VkDescriptorPool pool = VK_NULL_HANDLE;
         bool in_flight = false;
@@ -627,6 +636,10 @@ struct Gpu {
     // it not (a draw a range).
     int mesh_runs = 0;
     PFN_vkCmdDrawMultiIndexedEXT cmd_draw_multi_indexed = nullptr;
+    // The main geometry pass's walls drawn first, by their depth alone (host/depth_first.h; BBHOST_DEPTH_FIRST): its Mode.
+    int depth_first = 0;
+    // Whether a draw of the world's meshes is asked which of its triangles are where, for either.
+    bool asks_meshes() const { return mesh_runs || depth_first; }
     // VK_EXT_depth_clip_control (BBHOST_GL_CLIP_SPACE=0 turns it off): a draw
     // in GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear) clips z
     // at -w as the PS4 does, not at 0 (GfxFixedState::gl_clip_space).
@@ -1176,7 +1189,10 @@ std::uint32_t bindless_sampler_slot_locked(VkSampler sampler);
 void bindless_view_retired_locked(VkImageView view);  // defer_destroy_view: its slot comes free with the view
 void bindless_slot_done_locked(int slot);              // a submission slot's retired views destroyed: their slots free
 std::string bindless_report();
-void profile_begin_locked(const std::string* name);  // timestamp before a draw/dispatch (profiling only)
+// A timestamp before a draw or a dispatch (profiling only), and its counts (BBHOST_GPU_PROFILE_STATS) - or not yet (`counts`
+// false), when what is counted goes on in another command buffer: from profile_counts_locked() on.
+void profile_begin_locked(const std::string* name, bool counts = true);
+void profile_counts_locked();
 void profile_end_locked();
 void begin_recording_locked();
 std::uint32_t alloc_params_slot_locked(const gcn::StageParams& params, VkDescriptorBufferInfo& out);
@@ -3682,6 +3698,8 @@ public:
     // takes.
     void begin(VkCommandBuffer cmd);
     void end_submit(const stream::EndSubmit& s);
+    // The recording goes on in cut.rest, which is g.cmd_ from here on, with nothing bound in it.
+    void cut(const stream::Cut& cut);
     std::uint64_t foreign_submit(VkCommandBuffer cmd, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal, VkFence fence,
                                  PresenterHold hold, std::uint64_t hold_arg);
     void pipeline_barrier(VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags dep, std::uint32_t nmem,
@@ -3792,6 +3810,26 @@ struct HeldDraws {
     const char* last_before = "";
 };
 
+// A draw of a pass whose walls go first (BBHOST_DEPTH_FIRST, host/depth_first.h): what it does to the pass, and its own walls
+// with what their depth is drawn with, beside the sets, constants and vertices of the draw.
+struct DrawFront {
+    depth_first::Effect effect;
+    const std::string* who = nullptr;  // its pipeline's name, which stays
+    VkPipeline pipeline = VK_NULL_HANDLE;  // the walls'; null: none of the draw goes first
+    VkViewport viewport{};
+    VkRect2D scissor{};
+    VkCullModeFlags cull = 0;
+    VkFrontFace face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    VkBool32 depth_clamp = 0;  // under g.dynamic_depth_clamp
+    VkBuffer indices = VK_NULL_HANDLE;
+    VkDeviceSize at = 0;
+    VkIndexType type = VK_INDEX_TYPE_UINT16;
+    std::uint32_t nranges = 0;
+    const mesh_runs::Range* ranges = nullptr;
+};
+// How often it was so in the run so far; empty with the switch off or no such pass drawn (recorder.cpp).
+std::string walls_first_report();
+
 // One draw's descriptor writes and commands. Deferred (and the recorder on),
 // they go into a packet the recorder thread replays, handed over when this
 // is destroyed or publish() is called; otherwise each is recorded at once.
@@ -3852,6 +3890,7 @@ public:
     // `strides`, or null: the bindings' strides for a pipeline whose strides are dynamic (vkCmdBindVertexBuffers2).
     void vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* strides = nullptr);
     void marker(std::uint32_t value);  // AMD's buffer markers before the draw (gpu_write_markers)
+    void front(const DrawFront& f);    // (a draw recorded in place has none: no wall goes first behind it)
     void draw(const DrawCall& call);
     // The draw, its call kept back until the next thing goes into the stream or is recorded in place, which it then goes
     // ahead of: everything it binds is recorded where it stands. False, and drawn like any other, where it cannot be (no
@@ -3890,6 +3929,8 @@ public:
     // recorder first, so nothing recorded in place overtakes it.
     static DrawCmds* open();
     bool holds_commands() const;
+    // Whether an op may come now with the draw going on in a packet behind it (split()).
+    bool goes_on() const;
 
 private:
     void* packet_ = nullptr;

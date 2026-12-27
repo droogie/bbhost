@@ -43,6 +43,7 @@ std::uint64_t room(std::size_t bytes, std::uint32_t need, std::uint32_t stride) 
 constexpr float kFar = std::numeric_limits<float>::infinity();
 struct Extent {
     F4 low = {kFar, kFar, kFar, kFar}, high = {-kFar, -kFar, -kFar, -kFar};
+    double cross[3] = {}, off = 0;  // Piece's
     void take(const F4& from, const F4& to) {
         low = from < low ? from : low;
         high = to > high ? to : high;
@@ -113,6 +114,8 @@ const char* make(const Source& s, Mesh& out) {
     for (std::uint32_t run = 0; run * kRun < triangles; ++run) {
         std::uint32_t parts = 0, last = 0, number = 0;
         const std::uint32_t first = run * kRun * 3, end = std::min(triangles, (run + 1) * kRun) * 3;
+        F4 corner[3];
+        std::uint32_t of[3];
         for (std::uint32_t i = first; i < end; ++i) {
             std::int64_t v = 0;
             if (s.wide) {
@@ -150,12 +153,25 @@ const char* make(const Source& s, Mesh& out) {
                 now[last] = {};
             }
             now[last].take(p, p);
+            corner[i % 3] = p;
+            of[i % 3] = last;
+            if (i % 3 != 2 || of[0] != last || of[1] != last) continue;
+            const F4 a = corner[0];
+            double b[3], c[3];
+            for (int k = 0; k < 3; ++k) b[k] = double{corner[1][k]} - a[k], c[k] = double{p[k]} - a[k];
+            const double x = b[1] * c[2] - b[2] * c[1], y = b[2] * c[0] - b[0] * c[2], z = b[0] * c[1] - b[1] * c[0];
+            Extent& e = now[last];
+            e.cross[0] += x;
+            e.cross[1] += y;
+            e.cross[2] += z;
+            e.off += x * a[0] + y * a[1] + z * a[2];
         }
         if (nothing[0] != 0.0f || nothing[1] != 0.0f || nothing[2] != 0.0f) return "a place that is no number";
         for (std::uint32_t k = 0; k < parts; ++k) {
             const Extent& e = now[met[k]];
             const Box b = box_of(e);
-            out.pieces.push_back({{b.middle[0], b.middle[1], b.middle[2]}, met[k], {b.half[0], b.half[1], b.half[2]}, run});
+            out.pieces.push_back({{b.middle[0], b.middle[1], b.middle[2]}, met[k], {b.half[0], b.half[1], b.half[2]}, run,
+                                  {static_cast<float>(e.cross[0]), static_cast<float>(e.cross[1]), static_cast<float>(e.cross[2])}, static_cast<float>(e.off)});
             for (int a = 0; a < 3; ++a) out.reach[a] = std::max(out.reach[a], std::fabs(b.middle[a]) + b.half[a]);
             whole[met[k]].take(e.low, e.high);
         }
@@ -193,6 +209,40 @@ void keep(const Mesh& m, const vertex_affine::Planes* planes, std::int32_t base,
         const std::uint32_t first = run * kRun * 3, after = std::min(end, first + kRun * 3);
         if (out.size() > before && out.back().first + out.back().count == first) out.back().count = after - out.back().first;
         else out.push_back({first, after - first, base, instance});
+    }
+}
+
+Surface surface(const vertex_affine::Matrix& m, const Screen& s) {
+    // With x, y and w the rows of the matrix that give a vertex those, and the triangle a, b, c: the determinant of its three
+    // vertices' x, y and w is linear in (b - a) x (c - a) and that times a, by the determinants of the rows' columns; divided
+    // by its three w's it is the determinant of the points it has on the screen, which is -2 areas as Vulkan counts them
+    // (y down), in units of half the viewport each way.
+    const auto minor = [&](int a, int b, int c) {
+        const float *const x = m.at[0], *const y = m.at[1], *const w = m.at[3];
+        return double{x[a]} * (double{y[b]} * w[c] - double{y[c]} * w[b]) - double{x[b]} * (double{y[a]} * w[c] - double{y[c]} * w[a]) +
+               double{x[c]} * (double{y[a]} * w[b] - double{y[b]} * w[a]);
+    };
+    const double by = -double{s.width} * s.height / 8;
+    return {{static_cast<float>(minor(1, 2, 3) * by), static_cast<float>(-minor(0, 2, 3) * by), static_cast<float>(minor(0, 1, 3) * by),
+             static_cast<float>(minor(0, 1, 2) * by)},
+            {m.at[3][0], m.at[3][1], m.at[3][2], m.at[3][3]},
+            s.positive,
+            s.negative};
+}
+
+void walls(const Mesh& m, const Surface* surfaces, float least, const Range* kept, std::size_t n, std::vector<Range>& out) {
+    const std::size_t before = out.size();
+    for (const Range* r = kept; r != kept + n; ++r) {
+        const std::uint32_t end = r->first + r->count;
+        auto p = std::lower_bound(m.pieces.begin(), m.pieces.end(), r->first / (3 * kRun), [](const Piece& a, std::uint32_t run) { return a.run < run; });
+        while (p != m.pieces.end() && p->run * 3 * kRun < end) {
+            const std::uint32_t run = p->run, first = run * 3 * kRun, count = std::min(end - first, 3 * kRun);
+            float filled = 0;
+            for (; p != m.pieces.end() && p->run == run; ++p) filled += pixels(*p, surfaces[p->part]);
+            if (!(filled * 3 >= least * static_cast<float>(count))) continue;
+            if (out.size() > before && out.back().first + out.back().count == first) out.back().count += count;
+            else out.push_back({first, count, r->base, r->instance});
+        }
     }
 }
 

@@ -111,12 +111,12 @@ struct Home {
     std::uint8_t* hz_gpu = nullptr;
     std::uint64_t hz_mem = 0;  // ...made for the home at this memory, of hz_bytes
     std::uint32_t hz_bytes = 0;
-    // The bytes of a home of 4 KiB at most as the walk has them, for the CPU (host/home_bytes.h; under g.mesh_runs).
+    // The bytes of a home of 4 KiB at most as the walk has them, for the CPU (host/home_bytes.h; under g.asks_meshes()).
     home_bytes::Kept kept;
 };
 // [dst, +bytes) of home e are now `from`'s (null: what was written cannot be read here).
 void kept_change(Home& e, std::uint64_t dst, const void* from, std::uint64_t bytes) {
-    if (g.mesh_runs)
+    if (g.asks_meshes())
         home_bytes::change(e.kept, e.bytes, static_cast<std::uint32_t>(dst - e.memory), from, static_cast<std::uint32_t>(bytes), hle_video_flip_count());
 }
 inline std::uint32_t state_of(std::uint32_t w) { return w & 0xff; }
@@ -453,7 +453,7 @@ void recycle(std::uint32_t index) {
     delete[] e->mirror;
     e->mirror = nullptr;
     e->settle.reset();
-    if (g.mesh_runs) home_bytes::start(e->kept);
+    if (g.asks_meshes()) home_bytes::start(e->kept);
     e->differs.store(false, std::memory_order_relaxed);
     e->filled.store(false, std::memory_order_relaxed);  // (made again, it is published by its word's release)
     e->pending.store(0, std::memory_order_relaxed);
@@ -640,7 +640,7 @@ bool fill_locked(Home& e) {
     // (Read once, for the home and for what is kept of it here.)
     std::uint8_t once[home_bytes::kMost];
     const void* from = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(e.memory));
-    if (g.mesh_runs && e.bytes <= sizeof(once)) from = std::memcpy(once, from, e.bytes);
+    if (g.asks_meshes() && e.bytes <= sizeof(once)) from = std::memcpy(once, from, e.bytes);
     if (e.map) {
         // A home in host memory: its bytes written here by the CPU - no staging copy, no transfer. Nothing on the GPU
         // reads the home yet (this is its first use: no copy into it has been recorded either, ready_for_copy fills
@@ -1774,7 +1774,7 @@ int homes_copy_in_staged_locked(std::uint64_t dst, std::uint64_t bytes, const vo
     if (dst >= e->memory && dst + bytes <= e->memory + e->bytes && acquire_staging_locked(sb, bytes, so)) {
         std::uint8_t once[home_bytes::kMost];  // (read once, for the home and for what is kept of it here)
         const void* cpu = nullptr;
-        if (g.mesh_runs && bytes <= sizeof(once)) from = cpu = std::memcpy(once, from, bytes);
+        if (g.asks_meshes() && bytes <= sizeof(once)) from = cpu = std::memcpy(once, from, bytes);
         std::memcpy(sb.map, from, bytes);
         const int r = homes_copy_in_locked(dst, bytes, sb.buffer, so, sb.map, false, cpu);
         if (r == kHomeCopyTaken) bump(g_copies_staged);

@@ -65,7 +65,7 @@ Counts counts();
 
 namespace gpu {  // host/gxvk_homes_vk.cpp
 
-// What the home `handle` names holds from guest address `base` on (under g.mesh_runs): up to `dwords` dwords, how many (0: not
+// What the home `handle` names holds from guest address `base` on (under g.asks_meshes()): up to `dwords` dwords, how many (0: not
 // known), and the `number` they stand under. On a pool's thread that is as far as the walk has come: homes_bytes_hold asks at
 // the draw's place whether it still is so.
 std::uint32_t homes_read_bytes(std::uint32_t handle, std::uint64_t base, std::uint32_t dwords, std::uint32_t* to, std::uint32_t* number);

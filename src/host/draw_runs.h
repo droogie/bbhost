@@ -65,12 +65,19 @@ struct Draw {
     bool wide = false;                // of 32 bits, else 16
     std::int32_t base = 0;            // added to each
     std::uint32_t instances = 1;      // numbered from 0
+    // Which of its runs are walls is asked as well (Cut::front): those of at least this many pixels a triangle on this screen.
+    // 0: it isn't.
+    float wall = 0;
+    mesh_runs::Screen screen = {};
 };
 
 constexpr std::uint32_t kMostHomes = 4;
 constexpr std::size_t kMostRanges = 1024;  // what every device with VK_EXT_multi_draw takes in one call
 struct Cut {
     std::vector<mesh_runs::Range> ranges;  // to be drawn, in this order, instance by instance; none: nothing of the mesh is on the screen
+    // Its walls (Draw::wall), whether the draw is cut or drawn whole: some of the draw's own triangles, which hide what is drawn
+    // behind them. They are a choice and rest on nothing: any others of the draw would do.
+    std::vector<mesh_runs::Range> front;
     // The homes whose bytes it rests on, and their numbers. A draw worked out ahead of the command processor's walk is drawn
     // whole after all when one has another number at the draw's place (gpu::homes_bytes_hold).
     std::uint32_t homes = 0;
@@ -95,6 +102,7 @@ struct Counts {
     std::uint64_t recipe = 0, elsewhere = 0, elements = 0;  // drawn whole: no recipe (yet), constants the CPU cannot have, vertices
     std::uint64_t mesh = 0, home = 0, numbers = 0;         // ... no mesh (yet), a home's bytes not known (yet), no matrix
     std::uint64_t unread = 0, untold = 0;                  // the triangles of those without a recipe, and of the others
+    std::uint64_t walls = 0, wall_ranges = 0, wall_triangles = 0;  // draws with walls, and what those have
 };
 Counts counts();
 // The report's line, empty before the first draw that asked; and the frame statistics' (BBHOST_FRAME_DETAIL), on the draws since
