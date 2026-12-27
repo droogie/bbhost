@@ -179,6 +179,7 @@ add_executable(bbhost
   src/engine/hud_layout.cpp
   src/engine/menu_memory.cpp
   src/engine/frame_rate.cpp
+  src/engine/safe_place.cpp
   src/engine/frame_tick.cpp
   src/engine/sound_wake.cpp
   src/engine/cloth_wind.cpp
@@ -1691,6 +1692,13 @@ if(UNIX)
   target_include_directories(heap_router_test PRIVATE src tests)
   add_test(NAME heap_router_test COMMAND heap_router_test)
   set_tests_properties(heap_router_test PROPERTIES SKIP_RETURN_CODE 77)
+  # The player's last safe place as far back at every frame rate as at 30 (engine/safe_place.h): the in-game update's
+  # own code with ours in place. Skips without the eboot.
+  add_executable(safe_place_test tests/safe_place_test.cpp)
+  target_link_libraries(safe_place_test PRIVATE eboot_kit pthread)
+  target_include_directories(safe_place_test PRIVATE src tests)
+  add_test(NAME safe_place_test COMMAND safe_place_test)
+  set_tests_properties(safe_place_test PROPERTIES SKIP_RETURN_CODE 77)
   if(QEMU_X86_64)
     add_test(NAME legacy_cpu_sites_test_ivybridge COMMAND ${QEMU_X86_64} -cpu IvyBridge $<TARGET_FILE:legacy_cpu_sites_test>)
     set_tests_properties(legacy_cpu_sites_test_ivybridge PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600

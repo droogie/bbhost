@@ -819,6 +819,9 @@ eight times), a variable refresh rate or a dip keeps them at the game's pace:
   (`BBHOST_REPLAY_STEP=0` for the rate's frames);
 - the local player's character sync sends 6 packets a second as at 30, which
   other players see (`BBHOST_CHR_SYNC_STEP=0`);
+- the player's last safe place, where a saved game continues, is as far back
+  as at 30, 0.13 to 0.17 s: the game keeps it five frames back
+  (`BBHOST_SAFE_PLACE_STEP=0`);
 - a ragdoll's bodies follow its animation by each frame's step
   (`BBHOST_RAGDOLL_STEP=0` for the rate's step);
 - YEBIS's eye adaptation and afterimage follow each frame's length

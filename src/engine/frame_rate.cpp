@@ -28,6 +28,7 @@
 #include "engine/sprj_flipper.h"
 #include "engine/loading.h"
 #include "engine/patch_manifest.h"
+#include "engine/safe_place.h"
 #include "engine/change_appearance.h"
 #include "engine/rebirth.h"
 
@@ -3009,6 +3010,7 @@ void converted_start(int got) {
                      "the clock is on (engine/frame_clock.h)",
                      replay ? "the replay ghosts, " : "", sync ? "the character sync, " : "", ragdoll ? "the ragdolls' drive, " : "",
                      yebis ? "YEBIS's elapsed time" : "", replay || sync || ragdoll || yebis ? "" : "nothing");
+        if (frame_clock::on() || frame_clock::publishing()) safe_place_install(g_image);
     }
     // Above 30 the effects' whole steps set the clock's sub-steps: two in a whole 1/30 s step, one in any other (a
     // whole 1/60 s step's one event an update is 60 a second already; a shorter step's events wait for their
