@@ -289,6 +289,9 @@ const bool g_present_on_arrival = [] {
 //                         confirm with (Cross; Circle on a Japanese build); a stick name
 //                         (lup ldown lleft lright, rup ..) holds that stick over for <ms>:
 //                         a walk, or a turn of the camera
+//   press <button>:<wait>:<reads>[,...]  buttons and sticks counted in frames (reads
+//                         of the pad), all from the same frame on: the same input at
+//                         every frame rate
 //   menutap <button> [<ms>]  the same, only while one of the game's menus has the
 //                         input - the way through the title that cannot press
 //                         anything in the world, however late it arrives
@@ -500,6 +503,21 @@ void test_requests(std::uint64_t display_va, std::uint64_t count) {
                 host_log("test: %s %s (0x%x) for %d ms at flip %llu", verb.c_str(), arg.c_str(), button, hold,
                          static_cast<unsigned long long>(count));
             }
+        } else if (verb == "press" && !arg.empty()) {
+            std::vector<PadPress> presses;
+            bool ok = true;
+            for (std::size_t at = 0; ok && at < arg.size();) {
+                const std::size_t end = std::min(arg.find(',', at), arg.size());
+                char name[16] = {};
+                PadPress p{};
+                ok = std::sscanf(arg.substr(at, end - at).c_str(), "%15[a-z0-9_]:%d:%d", name, &p.wait, &p.reads) == 3 &&
+                     (p.button = hle_pad_button_named(name)) != 0 && p.wait >= 0 && p.reads > 0;
+                if (ok) presses.push_back(p);
+                at = end + 1;
+            }
+            if (ok) hle_pad_press(presses.data(), presses.size());
+            host_log("test: press %s at flip %llu%s", arg.c_str(), static_cast<unsigned long long>(count),
+                     ok ? "" : ": not <button>:<wait>:<reads>, not pressed");
         } else {
             host_log("test: request %s not understood: %s %s", r.name.c_str(), verb.c_str(), arg.c_str());
         }
