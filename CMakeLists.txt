@@ -764,6 +764,7 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/chr/chr_frame.cpp
   src/decomp/chr/replay_manipulator.cpp
   src/decomp/chr/chr_sync.cpp
+  src/decomp/chr/move_blend.cpp
   src/decomp/input/pad_vibration.cpp
 )
 target_sources(bbhost PRIVATE ${BBHOST_DECOMP_SOURCES})
@@ -1755,6 +1756,7 @@ if(UNIX)
   bbhost_decomp_test(chr_frame)
   bbhost_decomp_test(chr_replay_manipulator)
   bbhost_decomp_test(chr_sync)
+  bbhost_decomp_test(chr_move_blend)
   bbhost_decomp_test(pad_vibration)
   # Stage 4b.5's list programs without the game, a walk compared with them, with mutants (tests/gxvk_list_token_test.cpp).
   add_executable(gxvk_list_token_test tests/gxvk_list_token_test.cpp src/host/host_lists.cpp src/host/gxvk_lists_leaf.cpp src/core/portable.cpp)

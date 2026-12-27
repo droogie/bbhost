@@ -54,6 +54,7 @@ void decomp_physics_ragdoll_drive_add();  // physics/ragdoll_drive.cpp: the ragd
 void decomp_chr_frame_add();               // chr/chr_frame.cpp: the characters' frame - who is updated in it, and the steps in order
 void decomp_chr_replay_manipulator_add();  // chr/replay_manipulator.cpp: the replay ghosts' update, by game time with the frame clock
 void decomp_chr_sync_add();               // chr/chr_sync.cpp: the local player's character sync, by game time with the frame clock
+void decomp_chr_move_blend_add();         // chr/move_blend.cpp: a move's distance as it fades in, the same at every frame rate
 void decomp_pad_vibration_add();          // input/pad_vibration.cpp: a pad's update - both motors by their own strengths
 
 void decomp_add_areas() {
@@ -107,5 +108,6 @@ void decomp_add_areas() {
     decomp_chr_frame_add();
     decomp_chr_replay_manipulator_add();
     decomp_chr_sync_add();
+    decomp_chr_move_blend_add();
     decomp_pad_vibration_add();
 }

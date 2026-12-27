@@ -803,6 +803,12 @@ runs slower than real time in the few places that count frames.
 The follow camera runs the game's own values at every frame rate, converted
 to each frame's length, so above 30 it moves as it does at 30.
 `BBHOST_CAMERA_TUNING=fps++` runs Kyo's 60 FPS++ camera retune instead.
+A move - a step, a roll, an attack - takes a character as far as it does at
+30: the game weighs a move's motion as it fades in by the fade at each frame's
+end, so the shorter the frames, the less of it they gave (a step back 1.6%
+short at 60, 2.5% at 120); the motion is weighed by 30 fps frames instead, the
+pose as before (`decomp/chr/move_blend.cpp`; `BBHOST_MOVE_BLEND_STEP=0` for the
+game's own).
 
 What the frame rate would otherwise set once, for the rate chosen at start,
 follows each frame's real length instead at every converted rate - so a rate
