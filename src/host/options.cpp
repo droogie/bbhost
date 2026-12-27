@@ -504,7 +504,7 @@ Setting g_set[kSettingCount] = {
      "The glow around bright light. 100 is the game's own; lower dims it.", false},
     {"vignette", "Vignette", {"Off", "On"}, 1,
      "The darkened frame edges some areas use.", false},
-    // Two effects of the game's that the performance patch, always on from
+    // Two effects of the game's that the Performance patch, always on from
     // v0.2.27 to v0.3.1, had taken out: YEBIS's light shafts by the
     // post-process block's switch, skin lighting by the renderer's
     // (engine/graphics_patch.cpp, engine/renderer_switches.h).
@@ -629,7 +629,7 @@ Setting g_set[kSettingCount] = {
     // (host_options_load).
     {"hd_motion_blur", "HD motion blur", {"Off", "On"}, 0,
      "Motion blur's velocity map and the depth it blurs with at the HD motion blur quality "
-     "below instead of a fixed 640x360, with the camera's own blur on: cleaner, steadier blur. Costs GPU time and "
+     "below instead of half the render resolution, with the camera's own blur on: cleaner, steadier blur. Costs GPU time and "
      "video memory, more the larger. Shows only with Motion blur on. Changes at once.",
      false},
     // Its entries were Quarter, Half and Full until 2026-11-05 (an options
@@ -640,8 +640,7 @@ Setting g_set[kSettingCount] = {
      "own size), High all of it. It follows the render resolution, Resolution and upscaling both. Needs HD motion blur on. "
      "Changes at once.",
      false},
-    // The lit scene's format (engine/patch_manifest.cpp scene_colour_manifest),
-    // which the performance patch made the small one for everybody until v0.3.1.
+    // The lit scene's format (engine/patch_manifest.cpp scene_colour_manifest).
     {"colour_precision", "Colour precision", {"Auto", "Full", "Reduced"}, 0,
      "How finely the lit scene's colours are kept until they are brought to the screen's range. Reduced halves their size, "
      "which is a little faster where the graphics chip shares the computer's memory; slow gradients, in fog or a dark sky, "

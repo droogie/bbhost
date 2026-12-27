@@ -6,10 +6,10 @@
 // every pass after it - the reflections' downsample, YEBIS's copy and the post
 // chain - reads the upscaled picture without knowing.
 //
-// The scene is RGBA16F, or B10G11R11 with the Performance patch (its six
-// format bytes): an image of the bridge's RGBA16F goes back into it by a copy
-// in the first case and a blit, which converts, in the second. A B10G11R11
-// scene has no alpha to keep; an RGBA16F one takes the bridge's.
+// The scene is RGBA16F, or B10G11R11 with Colour precision at Reduced
+// (engine/patch_manifest.cpp): an image of the bridge's RGBA16F goes back into
+// it by a copy in the first case and a blit, which converts, in the second. A
+// B10G11R11 scene has no alpha to keep; an RGBA16F one takes the bridge's.
 //
 // Steps 2 to 4 of Numity1504's DLSS/FSR handoff: the call at the native size
 // (DLAA, FSR native AA), with the frame's jitter (render.cpp: the camera's
@@ -2948,7 +2948,7 @@ void upscale_velo_note_locked(int kind, std::uint64_t base, float kx, float ky) 
         g_velo_cam_seen = true;
         g_velo_camera_pass = true;  // it covers the map: no clear before the meshes'
     } else {
-        // With the camera's blur off (the Performance patch) there is no
+        // With the camera's blur off (HD motion blur Off) there is no
         // camera pass: the map is cleared to no motion before the meshes'
         // passes (upscale_velo_clear_locked) and they alone draw into it.
         g_velo_base = base;

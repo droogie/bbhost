@@ -1,8 +1,7 @@
 # Velomap 1440p: the motion blur's velocity map (and the depth it is drawn
 # against) at a fixed 2560x1440, whatever the render size. The game makes it at
-# half the render size (0x26c3de4: the size read, halved); Kyo's Performance
-# Patch v3 pins it at 640x360. This writes 2560x1440 in the same form - the same
-# three sites the performance patch writes - so it wins over it (a later order):
+# half the render size (0x26c3de4: the size read, halved). This writes 2560x1440
+# there, and for the two depths:
 #   0x26c3de4  velocity map:  mov eax, 2560; mov [rsp+0x200], eax; mov eax, 1440; mov [rsp+0x204], eax
 #   0x125b1a3  half depth:    2560x1440 (the depth test the map is drawn with; the same size as the map)
 #   0x125b1d6  quarter depth: 1280x720
@@ -18,7 +17,7 @@
 name = "velomap-1440p"
 title = "Velomap 1440p"
 eboot = "941f887a562aae054fac35af8cc8f27cf075f3d4cc2e029fb5ae2a663aaa5ae7"
-description = "Motion blur's velocity map rendered at 2560x1440, with its depth (overrides the Performance patch's 640x360)."
+description = "Motion blur's velocity map rendered at 2560x1440, with its depth, instead of at half the render resolution."
 enabled = false
 order = 8002
 group = "velomap-size"

@@ -469,7 +469,6 @@ constexpr CountHandedOver kCountsHandedOver[] = {
     {0x25629f1, Handover::Game, "BBHOST_USER_POLL"},
     // The sound thread's update time: its sleep waits for the next frame
     // instead, at most this long (engine/sound_wake.h).
-    // Since 2026-12-17, with the hook taking the Performance patch's call too (engine/sound_wake.cpp).
     {0x4b33c51, Handover::Wake, "BBHOST_SOUND_WAKE"},
 };
 constexpr bool counts_handed_over_in_counts() {

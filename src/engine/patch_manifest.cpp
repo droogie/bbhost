@@ -276,57 +276,6 @@ Manifest performance_mode_manifest() {
     return m;
 }
 
-// performance, Performance patch (always on: the renders the rest of bbhost's
-// pipeline - the upscaler among it - is built over; [patches] performance =
-// false in bbhost.toml leaves it out, for a test): Kyo's
-// Performance Patch v3 (Velomap + Camera Blur, Decals On) from his shadPS4
-// list, site for site, which were patches/performance-v3-velomap.toml and,
-// without the velocity map, performance-v3-decals-on.toml - less the camera
-// blur's force (0x26c265d 00 -> 01): the Motion blur setting decides it - and
-// its model level bias's (0x216fc09, the mesh draw's read of it made -2,
-// Full): the Model detail setting decides it (graphics_patch.cpp). The
-// velocity map stays, at 640x360 (0x26c3de4/0x26c3df0), with motion blur's
-// half and quarter depth at 640x360 and 320x180 (0x125b1a3/0x125b1d6, which
-// Screen space reflections puts back at the game's sizes when it is on). A
-// 2026-10-03 review of it, entry by entry, found parts emulator-specific,
-// parts that skip the scene renderer's own copies, and parts it judged harmful
-// (the file cache's access-time skips, a condition wait made a `ret`, a cave
-// calling with a misaligned stack, the assert and DL_PANIC suppression). It is
-// kept byte for byte as players have run it, until each part is done
-// natively - all but those copies, since v0.2.35, and the nine sites that took
-// effects of the game's out: YEBIS's light shafts (s016, s017) and skin
-// lighting (s148 its target's format, s149, s173), which are settings now, on
-// as the game has them; the sea waves of one chalice dungeon (s128, s141); the
-// renderer's light scattering (s151), whose blend is 0 in every area; and the
-// water interaction (s150), which engine/renderer_switches.h holds off itself.
-// The lit scene's format (s137) is Colour precision's (scene_colour_manifest).
-// The copies were three calls of
-// GX's texture copy (sub_268f180) in the scene renderer (sub_26a0a30) made
-// NOPs: the scene's depth into DepthRenderTarget (+0xf48, the engine's own
-// name), which SSAO, the sun's screen-space shadows, the half- and quarter-size
-// depth of motion blur and screen space reflections, the decals, the forward
-// passes and depth of field read, and the first G-buffer target (world-space
-// normals) into GBuffer0 (+0x1068), which the decals and the forward passes
-// read. They belong to two of the renderer's three modes (+0x68): s125
-// (0x26a10c0) to mode 0's depth pre-pass, s126 and s127 (0x26a2829,
-// 0x26a283f) to mode 1 after the G-buffer. The world's view draws in mode 2,
-// where CopyResource calls the list leaves alone fill the same targets after
-// the G-buffer, so the world never ran them; a view in mode 0 or 1 read
-// targets nothing had written that frame. bbhost makes the copies as it
-// makes the others (the depth as its snapshot's compute pass, host/depth_copy.cpp).
-Manifest performance_manifest() {
-    Manifest m;
-    m.name = "performance";
-    m.title = "Performance patch";
-    m.eboot = kEboot109Sha256;
-    m.description = "Kyo's Performance Patch v3 (Velomap, Decals On), without its camera blur's and model detail's forces or its skipped scene copies";
-    m.order = 21;
-    m.sites = {
-#include "engine/performance_v3_sites.inc"
-    };
-    return m;
-}
-
 // fov-uncap, Uncapped field of view (camera.fov_wide: Field of view above
 // +0%): the camera's field of view is clamped to 38-48 degrees where the
 // option table's value is applied (0x183af4e, `cmovbe rax, rsi`), so a wider
@@ -354,7 +303,7 @@ Manifest fov_uncap_manifest() {
 // two targets are a quarter of the render size (Reflection quality Quarter,
 // the default) or the game's half (Half), in format 10 instead of r12d's, and
 // the depth renders it reads are at the game's own half and quarter sizes -
-// four sites that write the game's code back over a performance patch's fixed
+// four sites that write the game's code back over a patch file's fixed
 // sizes - as 32-bit float (0x125b1bf: 0x14 -> 0x28). It loads after every
 // patch file, so its bytes win. Its Fade To Viewer goes to -10000 with it (the
 // last two sites).
@@ -444,17 +393,15 @@ Manifest ssr_manifest() {
 // quarters the scene's size for them: the velocity map (0x26c3de4, the
 // scene context's target at +0xce0: `mov eax, [r15]; shr eax, 1` and the
 // same for the height) and the half- and quarter-size depth renders it blurs
-// with (0x125b1a3, 0x125b1d6), which the performance patch fixes at 640x360
-// and 320x180 and Screen space reflections gives back the game's halves and
-// quarters. Each becomes one 64-bit load of the {width, height} pair, a
-// shift of both halves and one store - fewer bytes than the game's, xmm0 free
-// there (a call that clobbers it follows, and nothing between reads it) -
-// with the velocity map and the half depth at the chosen share and the
-// quarter depth at half of it, as the patches had them (1080p: 1920x1080 and
-// 960x540). A share of the scene's own size follows any render size,
-// Resolution's and the upscaler's smaller one alike. The camera blur's switch
-// (the scene context's +0x2a10, "Camera Blur (for Test)" in the debug menu,
-// 0x26c265d) comes on with it, as in the patches. After Screen space
+// with (0x125b1a3, 0x125b1d6). Each becomes one 64-bit load of the {width,
+// height} pair, a shift of both halves and one store - fewer bytes than the
+// game's, xmm0 free there (a call that clobbers it follows, and nothing
+// between reads it) - with the velocity map and the half depth at the chosen
+// share and the quarter depth at half of it, as the patches had them (1080p:
+// 1920x1080 and 960x540). A share of the scene's own size follows any render
+// size, Resolution's and the upscaler's smaller one alike. The camera blur's
+// switch (the scene context's +0x2a10, "Camera Blur (for Test)" in the debug
+// menu, 0x26c265d) comes on with it, as in the patches. After Screen space
 // reflections (order 9000), as the patches came after it in the list, so its
 // sizes are the ones that stand.
 Manifest hd_motion_blur_manifest() {
@@ -552,8 +499,8 @@ Manifest velomap_manifest() {
 // in blue), and no alpha. The glow's image and skin lighting's, whose alpha
 // their passes read, keep the game's format. On a Steam Deck 0.16 ms a frame
 // less, 1.8% more frames (five places); a graphics card has the bandwidth, so
-// Auto takes it on a smaller integrated GPU alone. The performance patch had it
-// for everybody until v0.3.1. Before scene-rgba8, whose byte stands over it;
+// Auto takes it on a smaller integrated GPU alone. The Performance patch had it
+// for everybody (retired_file). Before scene-rgba8, whose byte stands over it;
 // live, the targets made again with it (host/options.cpp
 // targets_follow_settings).
 Manifest scene_colour_manifest() {
@@ -574,13 +521,12 @@ Manifest scene_colour_manifest() {
 // left the patch list 2026-11-06). The
 // scene context's Initialize (sub_26c39f0) makes its colour targets in the
 // formats these bytes name - the game's 0x0a, RGBA16F, which Colour precision
-// and the Performance patch make 0x1a (R11G11B10F) in places and the latter, at
-// 0x26c4b6f, 0x18 (R10G10B10A2) - and
-// here they are all 0x1c, RGBA8; the 0x1c at 0x26c4984, which the Performance
-// patch makes 0x1a, goes back to it. Two sites the Performance patch writes the
-// same way already (the flag at 0x26c1084, the jne at 0x26c4ac6). After every
-// built-in that touches the scene's targets, so its bytes stand; live: the
-// targets are made again with it (engine/render_scale.cpp).
+// can make 0x1a (R11G11B10F) at 0x26c4074 - and here they are all 0x1c, RGBA8.
+// The renderer's quality (0x26c1084) is 1 with it, where the light's and the
+// specular's format is the 0x1c at 0x26c4984, which is written as it is: a
+// patch file may have another there. After every built-in that touches the
+// scene's targets, so its bytes stand; live: the targets are made again with
+// it (engine/render_scale.cpp).
 Manifest scene_rgba8_manifest() {
     Manifest m;
     m.name = "scene-rgba8";
@@ -880,7 +826,6 @@ std::vector<Manifest> built_in_manifests() {
     std::vector<Manifest> out;
     out.push_back(std::move(m));
     out.push_back(performance_mode_manifest());
-    out.push_back(performance_manifest());
     out.push_back(ssr_manifest());
     out.push_back(render_scale_manifest());
     out.push_back(fov_uncap_manifest());
@@ -896,26 +841,35 @@ std::vector<Manifest> built_in_manifests() {
 }
 
 // Patch files bbhost does itself now: the Screen Space Reflections patches
-// (the game's half size and the quarter-size variant), Performance Patch v3's
-// variants and the uncapped field of view are the Graphics page's Screen
-// space reflections, the built-in performance patch and the Field of view
-// setting, the HD Motion Blur patches are HD motion blur, Unlock Game Region
-// is all-languages without its online cost, the Intel Black Tonemap Fix's
-// six bytes are the performance patch's own (always on), and Disable Dynamic
-// Light Shadows is the Dynamic light shadows setting, 50% Text scale is the
-// Text scale setting (its constant scaled as the font is mapped: the patch's
-// 0.5 left in place too would halve it again), and The Old Hunters is
-// bbhost's own, always on. rgba8f color space and Lower specific renders left
-// the list (the PS1 plugin's 8-bit colour is scene-rgba8, API 18): a player
-// who had them on would otherwise keep them, with no row to turn them off. A
-// package unpacked over an older one still has them in its patches folder;
-// they are passed over, not applied twice. Disable Camera Auto Rotation via
-// Movement is Camera auto-rotate's Off (host/options.cpp reads a bbhost.toml
-// that had the patch on as that, once). Aerial Vectors 1/480, in the packages
-// of v0.2.19 to v0.2.21, wrote the movement controller's momentum (0.95 a
-// frame at 30) as one rate's value at every rate, which kept too much of a
-// jump's speed; bbhost follows that constant with the frame time itself
+// (the game's half size and the quarter-size variant) and the uncapped field
+// of view are the Graphics page's Screen space reflections and the Field of
+// view setting, the HD Motion Blur patches are HD motion blur, Unlock Game
+// Region is all-languages without its online cost, the Intel Black Tonemap Fix
+// kept a light that points straight up or down from going out, which
+// engine/light_angles.h mends at its cause, Disable Dynamic Light Shadows is
+// the Dynamic light shadows setting, 50% Text scale is the Text scale setting
+// (its constant scaled as the font is mapped: the patch's 0.5 left in place
+// too would halve it again), and The Old Hunters is bbhost's own, always on.
+// rgba8f color space and Lower specific renders left the list (the PS1
+// plugin's 8-bit colour is scene-rgba8, API 18): a player who had them on
+// would otherwise keep them, with no row to turn them off. A package unpacked
+// over an older one still has them in its patches folder; they are passed
+// over, not applied twice. Disable Camera Auto Rotation via Movement is Camera
+// auto-rotate's Off (host/options.cpp reads a bbhost.toml that had the patch
+// on as that, once). Aerial Vectors 1/480, in the packages of v0.2.19 to
+// v0.2.21, wrote the movement controller's momentum (0.95 a frame at 30) as
+// one rate's value at every rate, which kept too much of a jump's speed;
+// bbhost follows that constant with the frame time itself
 // (engine/frame_rate.cpp's redirected loads), which the patch, on, turned off.
+//
+// And Performance Patch v3's variants, which were built in and always on from
+// v0.2.27 to v0.3.1. What they saved without changing the picture bbhost does
+// itself (the light grid, the render jobs' task stealing, the sound thread's
+// wake, the glow by regions, Colour precision); their threads, waits and pool
+// sizes gained nothing measurable; and the rest left something out: effects of
+// the game's, finer targets, half the physics solver's steps, characters away
+// from the player, and what the map streams in, for five seconds
+// (docs/modding.md has it part by part).
 bool retired_file(const std::string& file) {
     return file.rfind("screen-space-reflections", 0) == 0 || file.rfind("performance-v3-", 0) == 0 || file == "fov-uncap.toml" ||
            file.rfind("hd-motion-blur-", 0) == 0 || file == "unlock-game-region.toml" || file == "intel-tonemap-fix.toml" ||
@@ -1112,7 +1066,7 @@ void patch_manifests_apply(ElfImage* image) {
         chosen.push_back(std::move(m));
     }
     // In their list's order; one of a group (variants of one patch: the Model
-    // LODs, the hunter sizes, Performance Patch v3's two) - the setup window
+    // LODs, the hunter sizes, the fixed velocity maps) - the setup window
     // and the patch menu turn the others off, and a bbhost.toml with two on
     // keeps the later.
     std::stable_sort(chosen.begin(), chosen.end(), [](const Manifest& a, const Manifest& b) { return a.order < b.order; });

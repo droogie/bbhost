@@ -15,8 +15,9 @@
 // gives an angle. There it divides by 0, the angle is infinite, and from the
 // next frame on the light has no direction and lights nothing for as long as
 // the area stays. 225 of the 4,836 angles of the game's files are such ones:
-// the pillars by the door of the Astral Clocktower stood dark (but not with
-// the performance patch, which writes the files' angles anew every frame).
+// the pillars by the door of the Astral Clocktower stood dark (but not from
+// v0.2.27 to v0.3.1, when a patch had the files' angles written anew every
+// frame).
 //
 // And the arcsine is up to 0.00015 off, so the angles moved a little with
 // every round. Most came to rest at once; those within a few degrees of the

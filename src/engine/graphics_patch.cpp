@@ -2089,9 +2089,8 @@ void light_grid_install(ElfImage* image) {
         g_tile_fixed[1] = static_cast<std::uint32_t>(std::atoi(std::strchr(e, 'x') + 1));
     }
     const auto at = [&](std::uint64_t bn) { return image->mem.slide + (bn - kPreferredGuestSlide); };
-    // The game's 3x3, or 1x1 already: a patch list's (Performance Patch v3
-    // writes the split and a 1920x1080 tile, and with it applied this
-    // refused, so the tile never followed the window - Kyo's log, 2026-10-14).
+    // The game's 3x3, or 1x1 already: a player's patch file may write the
+    // split and a tile of its own, which would not follow the window.
     auto* div = static_cast<std::uint32_t*>(guest_ptr(image->mem, at(kLightGridDiv)));
     const bool patched = div[0] == 1 && div[1] == 1;
     if (!patched && (div[0] != 3 || div[1] != 3)) {

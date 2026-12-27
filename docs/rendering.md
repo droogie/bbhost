@@ -1114,10 +1114,7 @@ path at all:
   and screen space reflections' smaller depths, the decals, the forward
   passes and depth of field read. The world's view makes them with
   CopyResource; the renderer's two other modes make them with three calls of
-  their own (`0x26a10c0`, `0x26a2829`, `0x26a283f`), which the built-in
-  Performance patch turned into NOPs until v0.2.35 - calls the world's view
-  never makes, so leaving them out changed nothing there; only a view drawn in
-  those modes read targets nothing had written that frame.
+  their own (`0x26a10c0`, `0x26a2829`, `0x26a283f`).
 
 ## Native or emulated
 
@@ -2560,9 +2557,10 @@ another thread before the capture read it.
 
 Two effects of the game's own, each a setting under Graphics > EFFECTS and
 on as the game has them. From v0.2.27 to v0.3.1 bbhost drew neither: the
-performance patch built into it wrote over the places that turn them on. It
-had taken out the swell of the sea in one chalice dungeon too (`GXOceanWave`),
-which is drawn as the game has it again, with no setting.
+Performance patch built into it ([modding.md](modding.md#patch-manifests))
+wrote over the places that turn them on. It had taken out the swell of the sea
+in one chalice dungeon too (`GXOceanWave`), which is drawn as the game has it
+again, with no setting.
 
 | Setting | What the game draws | Where |
 |---|---|---|

@@ -146,8 +146,7 @@ struct HostSettings {
     // HD motion blur (engine/patch_manifest.cpp's hd-motion-blur, read once as
     // the game starts): motion blur's velocity map and the depth it blurs
     // with at a share of the render size - 0 a quarter, 1 half (the game's
-    // own), 2 full - in place of the performance patch's 640x360, and the
-    // camera blur on.
+    // own), 2 full - and the camera blur on.
     bool hd_motion_blur = false;
     int hd_motion_blur_res = 2;
     // Colour precision, the lit scene's format (engine/patch_manifest.cpp's

@@ -441,23 +441,28 @@ the Intel SFX workaround, Disable HTTP Requests, Disable Facegen, Enable TAA,
 Bookmark and Capture outputs, the low-res motion blur buffers). A player who
 wants one keeps its file in their own patches folder.
 
-The Performance patch (Kyo's Performance Patch v3, Velomap and Decals On) is
-built in and always on (`performance = false` under `[patches]` leaves it
-out, for a test). It writes the list's sites but fifteen: its camera blur's
-force and its Model detail force (the Motion blur and Model detail settings
-decide those); since v0.2.35, the three that turned the scene
-renderer's own depth and G-buffer copies into NOPs (`0x26a10c0`,
-`0x26a2829`, `0x26a283f`): SSAO, the sun's shadows, the decals and depth of
-field read what those copy, in the views drawn in the renderer's modes that
-make them (the world's view fills the same targets with copies of its own);
-and, since v0.3.2, the nine that took effects of the game's out: its light
-shafts and skin lighting, which are settings under Graphics > EFFECTS now
-([rendering.md](rendering.md#light-shafts-and-skin-lighting)), the swell of one
-chalice dungeon's sea, a light scattering whose strength is 0 in every area,
-and the water interaction, which bbhost holds off itself
-([rendering.md](rendering.md#the-water-interaction)); and the one that made the
-lit scene's format the smaller one, which **Colour precision** decides
-([rendering.md](rendering.md#colour-precision)).
+The **Performance patch** (Kyo's Performance Patch v3, Velomap and Decals On)
+was built in and always on from v0.2.27 to v0.3.1. Since v0.3.2 it is not:
+what it saved without changing the picture bbhost does itself, and the rest is
+as the game has it. Its parts, read and measured one at a time:
+
+| Its part | Now |
+|---|---|
+| One light grid for the whole picture; the sound thread's sleep cut short | bbhost's own for long (`BBHOST_LIGHT_GRID`, `src/engine/sound_wake.h`) |
+| The lit scene in a smaller format | **Colour precision**, by itself on the graphics chips it helps ([rendering.md](rendering.md#colour-precision)) |
+| Light shafts, and the light that spreads under skin, left out | settings, on as in the game ([rendering.md](rendering.md#light-shafts-and-skin-lighting)) |
+| The water interaction left out | held off by bbhost: nothing ever shows of it ([rendering.md](rendering.md#the-water-interaction)) |
+| The glow, the baked light and the lights' albedo in smaller formats, the glow's without the weight its blur goes by | the game's; bbhost draws the glow only where there is one |
+| Motion blur's velocity map at 640x360 and its depths at that and at 320x180 | the game's half and quarter of the render size; **HD motion blur** for more |
+| The lights' depth bounds test off, cut-out surfaces not sorted, the renderer's own quality setting raised | the game's |
+| The physics solver at 2 iterations, not 4; characters away from the player's part of the map updated every 30th frame from 20 m on, not 40; feet placed and heads turned also on characters that are not updated every frame; script events marked as not for the net sent all the same | the game's |
+| Characters and map parts the player comes near loaded after 5 seconds, not 0.2 | the game's. This is what had made the loading screens shorter, by 0.2 to 0.65 s on a Steam Deck: what stands around the player was loaded after them |
+| Task stealing between the threads that record the scene | bbhost's own, on (`BBHOST_TASK_STEALING=0`: off): about 2% more frames in two of four places on a laptop whose processor was the limit, none in the others |
+| More of those threads, shorter waits, other pool and task sizes | the game's: no difference without them in the same four places, nor in the loading screens |
+| Assertions silenced, statistics and profiling marks taken out | the game's |
+
+Its files (`performance-v3-*.toml`) in the `patches` folder of a package from
+before that are passed over.
 
 | File | Patch |
 |---|---|

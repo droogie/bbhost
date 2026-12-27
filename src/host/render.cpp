@@ -10531,8 +10531,8 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
 // Under a plugin's 8-bit colour (scene_look_colour_8bit, the Bloodborne PS1's
 // default) the scene's colour targets are RGBA8, and a recipe the manifest
 // holds from a start without it - every one of the shipped list's - names
-// them as the float formats they were (RGBA16F, or the Performance patch's
-// R11G11B10F and R10G10B10A2). A twin copied with those is a pipeline no draw
+// them as the float formats they were (RGBA16F, R11G11B10F, and from before
+// v0.3.2 R10G10B10A2). A twin copied with those is a pipeline no draw
 // asks for (the formats are in its key), built all the same - thousands of
 // them at a start, on the workers the game's own shaders and relinks wait for
 // - while the pipeline the draw does ask for was compiled at the draw, on the
@@ -32012,9 +32012,8 @@ static bool draw_impl(const GpuDraw& d) {
             if (logs.fetch_add(1) < 4) host_log("upscaler: the frame's particles begin at pipeline %s", pl.name.c_str());
             upscale_particles_copy_locked(*s.color[0]);
         }
-        // (Its format is the game's own choice: RGBA16F in BBsuite's stream, the
-        // scene's B10G11R11 under the performance patch - any float target of
-        // the scene's size.)
+        // (Its format is the game's own choice, RGBA16F, or a patch file's:
+        // any float target of the scene's size.)
         if (writes_scene && s.color[1] && s.color[1]->width == s.color[0]->width && s.color[1]->height == s.color[0]->height &&
             (s.color[1]->format == VK_FORMAT_R16G16B16A16_SFLOAT || s.color[1]->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
              s.color[1]->format == VK_FORMAT_R32G32B32A32_SFLOAT) &&

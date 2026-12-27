@@ -1046,7 +1046,7 @@ window show it then:
 | Choice | What it does |
 |---|---|
 | Precise (the default) | Draws each character a second time into the motion, with its own position this frame and the last: clean edges and no trail behind a running character, for about 1% of the frame rate at 4K, on any GPU |
-| Off | Takes the game's motion blur map alone (640x360, or HD motion blur's size): a little faster, with softer edges and a faint trail behind running characters |
+| Off | Takes the game's motion blur map alone (half the render resolution, or HD motion blur's size): a little faster, with softer edges and a faint trail behind running characters |
 
 Turn it off if your GPU or driver has trouble with Precise, or for the last
 bit of speed on a weak GPU. On the Steam Deck with FSR 3 Quality, Off saves
