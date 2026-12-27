@@ -16,6 +16,7 @@
 #include "decomp/sfx/step_gate.h"
 #include "decomp/sfx/node_emit.h"
 #include "decomp/tasks/runner.h"
+#include "decomp/gx/blink.h"
 #include "decomp/gx/water_gate.h"
 #include "engine/np_test.h"
 #include "engine/event_flags.h"
@@ -2031,7 +2032,7 @@ void each_frame(const SprjFlipper* f) {
             g_play_ms_carry -= ms;
             put<std::int32_t>(g_play_ms_va, ms);
         }
-        bool water_between = false;
+        bool between_30 = false;  // this frame falls between whole 1/30 s of game time
         if (g_sfx_step_va) {
             // The step in whole 1/30 s or 1/60 s (at most one 1/30, or two
             // 1/60), the rest carried (engine/sfx_schedule.h).
@@ -2041,17 +2042,18 @@ void each_frame(const SprjFlipper* f) {
             decomp_sfx_gate_frame(g_sfx_gate && sf.whole == 0);
             decomp_sfx_step_frame(sf.whole == 0);
             decomp_sfx_frame_time(sf.frame, sf.from, sf.into);
-            water_between = sf.whole == 0;
+            between_30 = sf.whole == 0;
         }
-        // The water interaction's steps (decomp/gx/water_gate.cpp): the
-        // effects' whole steps when they step in whole 1/30 s - one clock, the
-        // same frames - else the same schedule of whole 1/30 s on the same
-        // frame time.
+        // The water interaction's steps (decomp/gx/water_gate.cpp) and the GX
+        // lights' blink (decomp/gx/blink.cpp): the effects' whole steps when
+        // they step in whole 1/30 s - one clock, the same frames - else the
+        // same schedule of whole 1/30 s on the same frame time.
         if (!g_sfx_step_va || g_sfx_steps_a_second != 30) {
-            water_between =
+            between_30 =
                 sfx_schedule::next(g_water_carry, g_sfx_sim_frame > 0.0 ? g_sfx_sim_frame : static_cast<double>(step), 30).whole == 0;
         }
-        decomp_water_step_frame(water_between);
+        decomp_water_step_frame(between_30);
+        decomp_gx_blink_frame(between_30);
     }
     // With the frame clock on these take the task step itself, the clock's one
     // dt, guarded only against a zero measurement (Rate's 1/dt), so they and

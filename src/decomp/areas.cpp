@@ -28,7 +28,7 @@ void decomp_gx_command_list_add();     // gx/command_list.cpp: GX's command list
 void decomp_gx_present_add();          // gx/present.cpp: the swap chain's present - the frame's end and its pacing
 void decomp_gx_resources_add();        // gx/resources.cpp: GX's CreateBuffer - a buffer's holder, handed to the host as it is made
 void decomp_water_gate_add();          // gx/water_gate.cpp: the water interaction's wave steps at 30 a game second
-void decomp_gx_blink_add();            // gx/blink.cpp: the GX lights' blink, its cycles begun on whole effect steps
+void decomp_gx_blink_add();            // gx/blink.cpp: the GX lights' blink, its cycles begun on whole 1/30 s of game time
 void decomp_gx_upload_heap_add();      // gx/upload_heap.cpp: the upload heap's pool made over its region - the host's, when it gives one
 void decomp_gx_render_queue_add();     // gx/render_queue.cpp: the scene's render queue cut into GX jobs, and its census (BBHOST_RQ_CENSUS=1)
 void decomp_gx_job_barrier_add();      // gx/job_barrier.cpp: the job barrier's step on the main thread, which keeps stealing
