@@ -1,6 +1,7 @@
 """tools/pipeline_list.py on synthetic records: bbhost's hash, a manifest read
 and written back byte for byte, merge keeping the newest of a key, and a list
-naming its programs instead of holding them."""
+naming its programs instead of holding them; and one list for both of the lit
+scene's formats made from two."""
 
 import re
 import struct
@@ -16,10 +17,11 @@ import pipeline_list as pl  # noqa: E402
 ORIGIN = {"translator": "f" * 32, "vendor": 0x10DE, "device": 0x2786, "driver": 1, "uuid": "00" * 16, "libraries": True}
 
 
-def recipe(key, last_run, vs, ps, vs_name="0000aaaa", ps_name="0000bbbb", vertex_input=True):
+def recipe(key, last_run, vs, ps, vs_name="0000aaaa", ps_name="0000bbbb", vertex_input=True, formats=(), ids=(0, 0, 0), prim=0, cull=0):
     """One record laid out as render.cpp's recipe_file::write lays it out."""
     flags = (pl.HAS_VERTEX_INPUT if vertex_input else 0) | pl.RELINK
-    state = bytes(19 * 4 + 8 + 57 * 4 + pl.GX_BLEND + pl.GX_DEPTH + pl.GX_RASTER)
+    state = struct.pack("<19I", 0, 0, 0, 0, prim, 0, 0, 0, cull, *(0,) * 7, *ids) + bytes(8 + 48 * 4) + \
+        struct.pack("<8I", *formats, *(0,) * (8 - len(formats))) + bytes(4 + pl.GX_BLEND + pl.GX_DEPTH + pl.GX_RASTER)
     tail = struct.pack("<I", 0) * 4 + struct.pack("<I", 1) + struct.pack("<4I", 0, 1, 4, 0x8C) + struct.pack("<I", 0) * 2 + \
         struct.pack("<Q", 0x1234) + bytes(128 + 128 + 4)
     tail += struct.pack("<I", 0) + bytes(9 * 4 + 16 + 8 + 48 + 8)  # no tessellation
@@ -185,8 +187,85 @@ class PipelineListTest(unittest.TestCase):
         self.assertEqual(len(flags), src.count("constexpr"))
         self.assertEqual(len(set(flags.values())), len(flags))
         tool = {"kVertexInput": pl.HAS_VERTEX_INPUT, "kRelink": pl.RELINK, "kVsNamed": pl.VS_REF, "kPsNamed": pl.PS_REF, "kLsNamed": pl.LS_REF,
-                "kHsNamed": pl.HS_REF, "kStorageLean": pl.STORAGE_LEAN, "kCompute": pl.COMPUTE_RECORD}
+                "kHsNamed": pl.HS_REF, "kStorageLean": pl.STORAGE_LEAN, "kSceneFull": pl.SCENE_FULL, "kSceneReduced": pl.SCENE_REDUCED,
+                "kCompute": pl.COMPUTE_RECORD}
         self.assertEqual({n: flags[n] for n in tool}, tool)
+
+    def test_scene_list(self):
+        """One list for both of the lit scene's formats: what follows the
+        scene is listed for each setting apart, made where only the other has
+        it; what always has its format once, for both."""
+        full, small, depth_only = 97, 122, ()
+        words = struct.pack("<I", 1)
+        progs = {"vvvvvvvv": words, "surface0": words, "velocity": words, "lights00": words, "onlyfull": words, "onlysmal": words, "copyboth": words}
+
+        def listed(first_key, *rows):
+            made = [recipe(first_key + k, 1, words, words, "vvvvvvvv", ps, formats=f, ids=(k, k + 1, k + 2), prim=prim)
+                    for k, (ps, f, prim) in enumerate(rows)]
+            out, left, _plain, _patched = pl.make_list(made, progs)
+            self.assertEqual((len(out), sum(left.values())), (len(rows), 0))
+            return out
+        a = listed(100, ("surface0", (full, full), 4), ("surface0", (full, full), 5),  # the second met at Full alone
+                   ("velocity", (full,), 4), ("lights00", (small, small), 4), ("onlyfull", (full,), 4),
+                   ("copyboth", (full,), 4), ("surface0", depth_only, 4))
+        b = listed(200, ("copyboth", (small,), 4), ("copyboth", (full,), 4), ("onlysmal", (small, 37), 4), ("lights00", (small, small), 4),
+                   ("velocity", (full,), 4), ("surface0", (small, full), 4), ("surface0", (small, full), 6))
+        out, count = pl.scene_list(a, b)
+        both, f, r = 0, pl.SCENE_FULL, pl.SCENE_REDUCED
+        got = [(rc.ps_name, struct.unpack_from("<2I", rc.state, pl.FIRST_FORMAT_AT), struct.unpack_from("<I", rc.state, 16)[0], rc.flags & pl.SCENE_MARKS)
+               for rc in out]
+        self.assertEqual(got, [
+            ("surface0", (full, full), 4, f), ("surface0", (small, full), 4, r),
+            ("surface0", (full, full), 5, f), ("surface0", (small, full), 5, r),
+            ("velocity", (full, 0), 4, both), ("lights00", (small, small), 4, both),
+            ("onlyfull", (full, 0), 4, both), ("onlyfull", (small, 0), 4, r),
+            ("copyboth", (full, 0), 4, both),  # it writes such a target at both settings, beside the scene's
+            ("surface0", (0, 0), 4, both),
+            ("copyboth", (small, 0), 4, r),
+            ("onlysmal", (small, 37), 4, both), ("onlysmal", (full, 37), 4, f),
+            ("surface0", (small, full), 6, r), ("surface0", (full, full), 6, f)])
+        self.assertEqual([rc.order for rc in out], list(range(len(out))))
+        self.assertEqual(len({rc.key for rc in out}), len(out))
+        self.assertEqual((out[0].key, out[1].key), (100, 205))  # the second recording's key before a made one
+        self.assertEqual((count["for both"], count["at Full"], count["at Reduced"], count["met at one setting alone"]), (6, 4, 5, 2))
+        for rc in out:  # a list's record all the same: read back as it was written, its programs named
+            again = pl.parse_record(rc.body())
+            self.assertEqual((again.body(), again.vs, bool(again.flags & pl.VS_REF)), (rc.body(), None, True))
+        # One pipeline recorded twice under its key, its culling another draw's: listed once.
+        a, b = (pl.make_list([recipe(7, 1, words, words, "vvvvvvvv", "velocity", formats=(full,), cull=c)], progs)[0] for c in (1, 2))
+        self.assertEqual([rc.key for rc in pl.scene_list(a, b)[0]], [7])
+
+    def test_last_starts(self):
+        """`list --last-starts N` takes what the last N starts drew."""
+        vs, ps = struct.pack("<3I", 1, 2, 3), struct.pack("<2I", 7, 8)
+        files, eboot = pl.bundle_programs, pl.eboot_programs
+        copies = pl.copy_programs
+        pl.bundle_programs = lambda app0: {"0000aaaa": vs, "0000bbbb": ps}
+        pl.eboot_programs = pl.copy_programs = lambda path: {}
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                a, out = Path(d) / "a.bin", Path(d) / "l.bin"
+                pl.write_file(a, 9, ORIGIN, [recipe(k, k, vs, ps, prim=k) for k in range(1, 10)])
+                for asked, keys in ((["--last-starts", "2"], [8, 9]), (["--last-starts", "1"], [9]), ([], list(range(1, 10)))):
+                    sys.argv = ["pipeline_list.py", "list", "--app0", d, *asked, "--out", str(out), str(a)]
+                    self.assertEqual(pl.main(), 0)
+                    self.assertEqual(sorted(r.key for r in pl.read_file(out)[2]), keys)
+        finally:
+            pl.bundle_programs, pl.eboot_programs, pl.copy_programs = files, eboot, copies
+
+    def test_scene_command(self):
+        """`scene` writes that list from two files, and refuses a manifest,
+        which holds its programs' words."""
+        vs, ps = struct.pack("<3I", 1, 2, 3), struct.pack("<2I", 7, 8)
+        with tempfile.TemporaryDirectory() as d:
+            a, b, out = Path(d) / "a.bin", Path(d) / "b.bin", Path(d) / "l.bin"
+            pl.write_file(a, 0, ORIGIN, pl.make_list([recipe(1, 1, vs, ps, formats=(97,))], {"0000aaaa": vs, "0000bbbb": ps})[0])
+            pl.write_file(b, 0, ORIGIN, pl.make_list([recipe(2, 1, vs, ps, formats=(122,))], {"0000aaaa": vs, "0000bbbb": ps})[0])
+            sys.argv = ["pipeline_list.py", "scene", "--out", str(out), str(a), str(b)]
+            self.assertEqual(pl.main(), 0)
+            self.assertEqual([(pl.first_format(r), r.flags & pl.SCENE_MARKS) for r in pl.read_file(out)[2]], [(97, pl.SCENE_FULL), (122, pl.SCENE_REDUCED)])
+            pl.write_file(b, 1, ORIGIN, [recipe(2, 1, vs, ps, formats=(122,))])
+            self.assertEqual(pl.main(), 2)
 
     def test_storage_lean_record(self):
         """A storage lean variant's record holds its words in a manifest and

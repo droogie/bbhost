@@ -13,6 +13,7 @@
 #include "engine/graphics_patch.h"
 #include "engine/gx_state.h"
 #include "engine/loading.h"
+#include "engine/patch_manifest.h"
 #include "engine/plugin_dialog.h"
 #include "engine/render_scale.h"
 #include "engine/texture_origin.h"
@@ -6063,6 +6064,7 @@ struct PipelineRecipe {
     // drawn first is built first after many starts too.
     std::uint32_t order = 0;
     bool listed = false;  // from a shipped list (pipeline_manifest_load), not this player's own record
+    std::uint32_t scene = 0;  // a list's: the lit scene's format it is for (recipe_flags kSceneFull, kSceneReduced), 0 either
     bool loaded = false;  // read at the start (else recorded in this run)
     // A plugin's look made ahead (look_prewarm): another recipe with the look's
     // numbers, built but never kept in the manifest itself (a draw that takes
@@ -12231,6 +12233,7 @@ bool read(Reader& in, PipelineRecipe& rc) {
     rc.relink = f & kRelink;
     s.rect = f & kRect;
     rc.cb_storage = f & kStorageLean;
+    rc.scene = f & (kSceneFull | kSceneReduced);
     pod(r, rc.key);
     rc.uses = r.u32();
     rc.last_run = r.u32();
@@ -38671,7 +38674,10 @@ bool read_recipe_file(const std::string& path, std::uint32_t& run, recipe_file::
 // what GX creates. Without pipeline libraries too: there the whole pipelines
 // it builds are what a draw would compile. A shipped list (`list_path`: one
 // tools/pipeline_list.py made, read where it exists) adds the recipes this
-// player's manifest lacks, behind those: a first start has them too.
+// player's manifest lacks, behind those: a first start has them too. Of the
+// recipes it holds for one of the lit scene's two formats alone (Colour
+// precision, the smaller one by itself on a smaller integrated GPU) it adds
+// those of the format this start has.
 void pipeline_manifest_load(const std::string& path, const std::string& list_path) {
     if (!pipeline_manifest_on() || path.empty()) return;
     g_pmanifest.loaded_at = std::chrono::steady_clock::now();
@@ -38695,7 +38701,7 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
     std::stable_sort(recipes.begin(), recipes.end(), [](const auto& a, const auto& b) {
         return a->last_run != b->last_run ? a->last_run > b->last_run : a->order < b->order;
     });
-    std::size_t own = 0, listed = 0, list_unread = 0, list_stateless = 0;
+    std::size_t own = 0, listed = 0, list_unread = 0, list_stateless = 0, list_other_scene = 0;
     std::vector<std::shared_ptr<PipelineRecipe>> queue;
     std::vector<std::shared_ptr<ComputeRecipe>> compute_queue;
     {
@@ -38719,7 +38725,12 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
         if (read_recipe_file(list_path, list_run, list_origin, list, list_computes, bad, no_state)) {
             std::lock_guard<std::mutex> lk(g_pmanifest.mu);
             std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a->order < b->order; });
+            const std::uint32_t scene = patch_scene_colour_reduced() ? recipe_flags::kSceneReduced : recipe_flags::kSceneFull;
             for (auto& rc : list) {
+                if (rc->scene && !(rc->scene & scene)) {
+                    ++list_other_scene;
+                    continue;
+                }
                 rc->listed = true;
                 rc->uses = 0;
                 rc->last_run = 0;
@@ -38777,7 +38788,8 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
     if (listed || list_unread || list_stateless) {
         list_note = "; " + std::to_string(listed) + " more from the list " + list_path +
                     (list_unread ? " (" + std::to_string(list_unread) + " of its entries not in this game's bundles or unreadable)" : "") +
-                    (list_stateless ? " (" + std::to_string(list_stateless) + " recorded with their state from register words dropped)" : "");
+                    (list_stateless ? " (" + std::to_string(list_stateless) + " recorded with their state from register words dropped)" : "") +
+                    (list_other_scene ? " (" + std::to_string(list_other_scene) + " for the lit scene's other format passed over)" : "");
     }
     if (!compute_queue.empty()) list_note += "; " + std::to_string(compute_queue.size()) + " compute pipelines ahead of them (their records)";
     host_log("render: pipeline manifest: %zu pipelines from earlier runs (run %u)%s queued for their build%s%s%s%s%s", own, g_pmanifest.run,

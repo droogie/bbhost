@@ -2626,7 +2626,8 @@ A Steam Deck's GPU reads and writes the computer's own memory, and there
 v0.2.27 to v0.3.1 everybody had it. A change makes the scene's targets again
 while the game runs; a plugin's 8-bit colour (`scene_colour_bits`) goes over
 it, and `BBHOST_COLOUR_PRECISION=auto`, `full` or `reduced` over the setting
-for one run.
+for one run. The pipeline list a release carries has the pipelines for both
+formats, and a start builds those of its own ([full-tour.md](full-tour.md)).
 
 ## Screen space reflections
 

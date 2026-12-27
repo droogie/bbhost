@@ -179,6 +179,28 @@ names the game's programs by their footer hash and holds none of their code;
 the words come from the player's own game files at the start, and a record
 whose hash does not match is dropped.
 
+A pipeline is made for the formats of its targets, and the lit scene has one
+of two, by the setting **Colour precision**
+([rendering.md](rendering.md#colour-precision)). So the list is made from two
+recordings: the tour at `Full`, and one at `Reduced`
+(`BBHOST_COLOUR_PRECISION=reduced`, or a Steam Deck's own), which need not go
+everywhere:
+
+```sh
+python3 tools/pipeline_list.py list --app0 <game folder> --eboot <eboot> --out reduced.bin MANIFEST...
+python3 tools/pipeline_list.py scene --out pipeline-list.bin full.bin reduced.bin
+```
+
+A pipeline whose pixel program is met with the scene's format of the time at
+both settings follows it: it is listed for each apart, the one that was not
+recorded made from the other. One that has the same format at both - the
+velocity map, the lights, the post chain - is listed once, for both; and one
+that only one of the two recordings met is listed for both, with its twin for
+the other setting. A start builds what is for the setting it has and passes
+over the rest, and its log says how many. A manifest holds a pipeline for 16
+starts whatever setting it was drawn at, so one that has seen both needs
+`list --last-starts N`: what its last `N` starts drew, no more.
+
 The list is published as an asset of its own release and pinned by tag
 and SHA-256 in `tools/fetch_pipeline_list.sh`, as `tools/fetch_dxc.sh` pins
 DXC. The Linux and Windows packages (and so the Steam Deck kit) fetch it and

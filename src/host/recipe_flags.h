@@ -21,6 +21,8 @@ inline constexpr std::uint32_t kPsNamed = 1u << 9;      // and hash instead of i
 inline constexpr std::uint32_t kLsNamed = 1u << 10;
 inline constexpr std::uint32_t kHsNamed = 1u << 11;
 inline constexpr std::uint32_t kStorageLean = 1u << 12; // a storage lean variant (GfxPipeline::cb_storage)
+inline constexpr std::uint32_t kSceneFull = 1u << 13;   // a list's: only while Colour precision has the lit scene in
+inline constexpr std::uint32_t kSceneReduced = 1u << 14;  // that format (RGBA16F, R11G11B10F); neither: with either
 inline constexpr std::uint32_t kCompute = 1u << 30;     // a compute record: its program named with kVsNamed
 
 }  // namespace recipe_flags
