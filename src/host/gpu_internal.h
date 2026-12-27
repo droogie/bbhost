@@ -2551,8 +2551,8 @@ VkShaderModule glow_regions_vertex_stage();  // the stage that draws the regions
 std::uint64_t glow_regions_address();        // this address
 VkShaderModule glow_regions_alpha_stage();   // the pixel stage that writes the picture's alpha in the others
 // The regions something of the image behind `light` (its size `width` x `height`) comes to, `reach` texels around it, into
-// that buffer, outside a pass; false: not recorded.
-bool glow_regions_sort_locked(VkImageView light, std::uint32_t width, std::uint32_t height, const glow_regions::Reach& reach);
+// that buffer, outside a pass; where nothing is, it holds (0, 0, 0, `ground`). False: not recorded.
+bool glow_regions_sort_locked(VkImageView light, std::uint32_t width, std::uint32_t height, const glow_regions::Reach& reach, int ground);
 // The draw of them over a target `width` x `height` (DrawCall::kRegions): it leaves viewports and scissors of its own set.
 void record_glow_regions(VkCommandBuffer cmd, std::uint32_t width, std::uint32_t height);
 // BBHOST_GLOW_REGIONS=compare: `regions`, what a pass left by regions, compared with the same pass drawn whole

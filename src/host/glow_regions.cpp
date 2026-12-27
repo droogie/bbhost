@@ -143,7 +143,7 @@ VkShaderModule glow_regions_alpha_stage() { return g_region_pass.alpha; }
 
 std::uint64_t glow_regions_address() { return g_region_pass.buffer.address; }
 
-bool glow_regions_sort_locked(VkImageView light, std::uint32_t width, std::uint32_t height, const glow_regions::Reach& reach) {
+bool glow_regions_sort_locked(VkImageView light, std::uint32_t width, std::uint32_t height, const glow_regions::Reach& reach, int ground) {
     const RegionPass& t = g_region_pass;
     if (width > glow_regions::kMostSize || height > glow_regions::kMostSize) return false;
     const VkDescriptorSet set = alloc_set_locked(t.set_layout);
@@ -163,7 +163,7 @@ bool glow_regions_sort_locked(VkImageView light, std::uint32_t width, std::uint3
     w[1].pBufferInfo = &regions;
     vkUpdateDescriptorSets(g.device, 2, w, 0, nullptr);
 
-    glow_regions::Sort sort = glow_regions::sort_of(width, height, reach);
+    glow_regions::Sort sort = glow_regions::sort_of(width, height, reach, ground);
     // BBHOST_GLOW_REGIONS_MUTANT=1 (checks): the sort takes each light to go nowhere - what compare must catch.
     static const bool mutant = [] {
         const char* e = std::getenv("BBHOST_GLOW_REGIONS_MUTANT");

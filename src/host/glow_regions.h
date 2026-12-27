@@ -10,20 +10,25 @@
 // result to the picture. Nearly all of the image is black in most places, and
 // there those passes put black over black and add nothing.
 //
-// Why those pixels may be left out. A black texel here is (0, 0, 0, 1). Where
-// every texel a pass reads is that, its colour is a sum of zeros, 0 exactly,
-// and its alpha the weights' sum times the area's scale, stored as 1 when that
-// is 1 or more (it is 3 in nearly every area).
-//   - A copy gives black.
-//   - A blur, laid over its target by its alpha, gives black whatever was
-//     there: where the target holds the copy of the same black, what it holds
-//     already.
-//   - The addition adds 0 to the picture and sets its alpha to 1: nothing, when
-//     the picture's alpha is 1 all over, as the game's own anti-aliasing leaves
-//     it. Behind another one (TAA, FSR, DLSS) it is not, and the regions left out
-//     are given the alpha alone, by a pixel shader that reads nothing.
-// So a pixel is left as it was when the first image is black as far around it as
-// the passes up to its own read, one after the other (Chain keeps that sum).
+// Why those pixels may be left out. A black texel here is the image's ground,
+// (0, 0, 0, g). The scene's glow is cleared to zeros, its alpha too, and what
+// shines is drawn with an alpha: g is 0. (A patch file can put the glow in a
+// format without one, which reads as 1 everywhere: there g is 1.) Where every
+// texel a pass reads is the ground, its colour is a sum of zeros, 0 exactly,
+// and its alpha the weights' sum times the area's scale times g: 0, or stored as
+// 1 when it is 1 or more (the scale is 3 in nearly every area).
+//   - A copy gives the ground.
+//   - A blur, laid over its target by its alpha, puts black there with an alpha
+//     of 1 and leaves the colour as it is with one of 0: where the target holds
+//     the copy of the same ground, what it holds already.
+//   - The addition adds 0 to the picture and sets its alpha to 1, whatever it
+//     reads: nothing, when the picture's alpha is 1 all over, as the game's own
+//     anti-aliasing leaves it. Behind another one (TAA, FSR, DLSS) it is not, and
+//     the regions left out are given the alpha alone, by a pixel shader that
+//     reads nothing.
+// So a pixel is left as it was when the first image is its ground as far around
+// it as the passes up to its own read, one after the other (Chain keeps that
+// sum). A ground taken for the other one leaves no tile black: all is drawn.
 //
 // What is drawn. The screen is taken as 8x8 regions. A compute pass finds the
 // ones that something shines in, or near enough to (shaders/glow_regions.comp),
@@ -78,13 +83,14 @@ constexpr Reach wider(const Reach& a, const Reach& b) { return {a.x > b.x ? a.x 
 struct Sort {
     std::uint32_t width, height;
     std::uint32_t reach_x, reach_y;  // texels
+    float ground;                    // a black texel's alpha
 };
-inline Sort sort_of(std::uint32_t width, std::uint32_t height, const Reach& r) {
-    return {width, height, static_cast<std::uint32_t>(std::ceil(r.x)), static_cast<std::uint32_t>(std::ceil(r.y))};
+inline Sort sort_of(std::uint32_t width, std::uint32_t height, const Reach& r, int ground) {
+    return {width, height, static_cast<std::uint32_t>(std::ceil(r.x)), static_cast<std::uint32_t>(std::ceil(r.y)), static_cast<float>(ground)};
 }
 constexpr std::uint32_t groups(std::uint32_t size) { return (size + kTile - 1) / kTile; }
 
-// What the sort does with a tile of it that is not all black: the regions its light can come to, a bit each (region
+// What the sort does with a tile that is not all ground: the regions its light can come to, a bit each (region
 // x + 8 y). The shader's arithmetic, in the same order.
 constexpr std::uint64_t regions_of_tile(const Sort& s, std::uint32_t tile_x, std::uint32_t tile_y) {
     const auto span = [](std::uint32_t tile, std::uint32_t size, std::uint32_t reach, std::uint32_t& first, std::uint32_t& last) {
@@ -134,10 +140,12 @@ inline Taps taps_of(const std::uint32_t* offsets, const std::uint32_t* filter) {
     t.known = t.x <= 1.0f && t.y <= 1.0f;
     return t;
 }
-// Whether a blur leaves a black texel's alpha 1: the weights' sum times the
-// area's scale (cbGlowParam's second), cut to half precision and stored in 8
-// bits, where 254.5 / 255 and more is 1.
-inline bool alpha_stays(const Taps& t, float scale) { return scale <= 1024.0f && t.weight * scale >= 0.9995f; }
+// Whether a blur leaves a black texel's alpha, 0 or 1, what it is: the weights'
+// sum times the area's scale (cbGlowParam's second) times it, cut to half
+// precision and stored in 8 bits, where 254.5 / 255 and more is 1.
+inline bool alpha_stays(const Taps& t, float scale, int ground) {
+    return ground ? scale <= 1024.0f && t.weight * scale >= 0.9995f : std::fabs(scale) <= 1024.0f;
+}
 // Whether the addition's scale (cbGlowParam's first) times 0 is 0.
 inline bool adds_nothing(float scale) { return std::fabs(scale) <= 1024.0f; }
 
@@ -156,9 +164,11 @@ struct Pass {
     // blending its kind has and with constants these rules hold for: what it
     // leaves is known.
     bool plain = false;
-    // A copy: what it reads is an 8-bit image with an alpha, as a chain's first is.
-    bool eight = true;
-    float x = 0, y = 0;  // Taps::x, y
+    // A copy: what it reads is an 8-bit image with an alpha, as a chain's first is - or else the scene's glow, in a format
+    // with an alpha or without.
+    bool eight = true, with_alpha = true;
+    bool keeps[2] = {true, true};  // a blur: alpha_stays, for a ground's alpha of 0 and of 1
+    float x = 0, y = 0;            // Taps::x, y
 };
 
 // Why a blur or the addition is drawn whole.
@@ -173,13 +183,15 @@ enum Why : int {
 };
 
 // The chain as its passes come, in the order the GPU runs them: which images
-// are black where the first one is black far enough around, and how far that is.
+// are black where the first one is black far enough around, how far that is, and
+// with which alpha.
 class Chain {
 public:
     struct Answer {
-        // A copy: sort the image it reads, before it, for `reach`.
+        // A copy: sort the image it reads, before it, for `reach`, its ground's alpha `ground`.
         bool sort = false;
         Reach reach;
+        int ground = 0;
         // A blur or the addition: what keeps it whole, or kByRegions.
         int why = kUnknown;
         // The addition: the picture's alpha is not known to be 1 all over. By regions, those it leaves out are to be
@@ -192,6 +204,8 @@ public:
         if (!intact) forget();
         Answer a;
         const Image* const from = find(p.from);
+        const int light_ground = light_ == p.from ? light_ground_ : 1;
+        if (light_ == p.to) light_ = 0;
         switch (p.kind) {
         case Pass::kOpaque:
             forget();
@@ -206,6 +220,8 @@ public:
             if (!from && !p.eight) {  // the light of the scene, taken into what is to be a first image
                 drop(p.to);
                 if (opaque_ == p.to) opaque_ = 0;
+                light_ = p.to;
+                light_ground_ = p.with_alpha ? 0 : 1;
                 return a;
             }
             if (from) {
@@ -217,12 +233,14 @@ public:
                 second_ = p.to;
                 width_ = p.from_w;
                 height_ = p.from_h;
+                ground_ = light_ground;
                 need_ = {};
                 keep(p.from, r);
                 if (const Seen* s = seen(p.from, p.to)) {
                     // As far as the last chain read and a little further: the game moves the glow's size between areas.
                     a.sort = sorted_ = true;
                     a.reach = list_ = {s->reach.x * 1.04f + 2.0f, s->reach.y * 1.04f + 2.0f};
+                    a.ground = ground_;
                 }
             }
             r = behind(p, r);
@@ -242,12 +260,21 @@ public:
                 a.why = kSource;
                 return a;
             }
+            if (!p.keeps[ground_]) {
+                forget();
+                return a;
+            }
             const Image* const held = find(p.to);
             const Reach r = behind(p, from->reach);
             if (held) need(p, held->reach);
             need(p, r);
             a.why = !held ? kTarget : reaches(p, r, held->reach);
-            keep(p.to, r);
+            // With an alpha of 1 it leaves its own black, with one of 0 the colour that was there: black where that was.
+            if (ground_) {
+                keep(p.to, r);
+            } else if (held) {
+                keep(p.to, wider(r, held->reach));
+            }
             if (opaque_ == p.to) opaque_ = 0;
             return a;
         }
@@ -308,6 +335,7 @@ private:
     void forget() {
         count_ = 0;
         opaque_ = 0;
+        light_ = 0;
         sorted_ = false;
     }
 
@@ -356,6 +384,9 @@ private:
     std::uint64_t opaque_ = 0;               // the image whose alpha is 1 all over
     std::uint64_t first_ = 0, second_ = 0;   // the chain's first image and the one it is copied into
     std::uint32_t width_ = 0, height_ = 0;   // the first image's size
+    int ground_ = 1;                         // ... and its ground's alpha
+    std::uint64_t light_ = 0;                // the image the scene's glow was taken into, and the ground's alpha that gives it
+    int light_ground_ = 1;
     bool sorted_ = false;                    // the regions are known, for `list_`
     Reach list_;
     Reach need_;                             // the furthest this chain has needed so far

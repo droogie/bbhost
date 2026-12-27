@@ -5,7 +5,7 @@
 // those a texel that is not black comes within `reach` of.
 //
 // A workgroup looks at a tile of 16x16 texels of the glow's first image. If one
-// of them is anything but (0, 0, 0, 1) - 8-bit values, so the comparison is
+// of them is anything but (0, 0, 0, ground) - 8-bit values, so the comparison is
 // exact - the tile's bits are added to the two words the vertex stage reads
 // (shaders/glow_regions.vert): region x + 8 y is bit x + 8 y. The arithmetic is
 // regions_of_tile's in the header, which the unit test checks.
@@ -18,8 +18,9 @@ layout(set = 0, binding = 1, std430) buffer Regions {
     uint lit[2];  // cleared before the dispatch
 };
 layout(push_constant) uniform Sort {
-    uvec2 size;   // the image, in texels
-    uvec2 reach;  // how far its light goes, in texels
+    uvec2 size;    // the image, in texels
+    uvec2 reach;   // how far its light goes, in texels
+    float ground;  // a black texel's alpha: 0, or 1
 };
 
 shared uint found;
@@ -31,7 +32,7 @@ void main() {
     bool any_lit = false;
     for (uint k = 0u; k < 4u; ++k) {
         const uvec2 p = at + uvec2(k & 1u, k >> 1);
-        if (p.x < size.x && p.y < size.y && texelFetch(light, ivec2(p), 0) != vec4(0.0, 0.0, 0.0, 1.0)) any_lit = true;
+        if (p.x < size.x && p.y < size.y && texelFetch(light, ivec2(p), 0) != vec4(0.0, 0.0, 0.0, ground)) any_lit = true;
     }
     if (any_lit) atomicOr(found, 1u);
     barrier();

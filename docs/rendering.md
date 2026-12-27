@@ -764,15 +764,18 @@ them - that the light of any texel can reach, and each blur, and the addition,
 is drawn in those alone: the game's own pixel shader over the game's own
 full-screen quad, cut to the regions by scissors, to the same result
 (`host/glow_regions.h` has the rule and why it holds; `BBHOST_GLOW_REGIONS=0`
-draws each whole). The halving is known by its shader's code and not by a name:
-the game has that one, a plain copy, under thirteen names, and a pipeline goes by
-the name of whichever drew first (`host/copy_pass.h`). How far light
-reaches is taken from the glow before, so the first one through a set of images
-is drawn whole, as all are while a plugin hooks draws and wherever a pass is not
-what the rule was proved for. The addition also sets the picture's alpha to 1.
-The game's own anti-aliasing has done that already; behind TAA, FSR or DLSS the
-regions left out are given their alpha by a second draw that writes nothing
-else. The exit report counts the passes drawn whole by reason.
+draws each whole). Black is what the image holds where nothing shines: the alpha
+there is 0, as the game clears what shines in the scene, or 1 where a patch file
+has put that in a format without an alpha. The halving is known by its shader's
+code and not by a name: the game has that one, a plain copy, under thirteen
+names, and a pipeline goes by the name of whichever drew first
+(`host/copy_pass.h`). How far light reaches is taken from the glow before, so
+the first one through a set of images is drawn whole, as all are while a plugin
+hooks draws and wherever a pass is not what the rule was proved for. The
+addition also sets the picture's alpha to 1. The game's own anti-aliasing has
+done that already; behind TAA, FSR or DLSS the regions left out are given their
+alpha by a second draw that writes nothing else. The exit report counts the
+passes drawn whole by reason.
 **Two draws of the depth of field in one.** The picture the depth of field
 blurs is the scene's colours with how far out of focus each pixel is beside
 them, in the alpha. The game makes it in two draws over the whole screen: one

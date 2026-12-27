@@ -27193,6 +27193,7 @@ const char* glow_pass_of_locked(const DrawState& s, const GpuDraw& d, const GfxP
     p.from_w = source->width;
     p.from_h = source->height;
     p.eight = eight(source->format);
+    p.with_alpha = source->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     if (target->format != kGlowFormat || target->depth || target->layers != 1 || target->view_clear || s.color_layer[0] || s.depth) return "its target";
     for (int t = 1; t < 8; ++t) {
         if (s.color[t]) return "its targets";
@@ -27241,7 +27242,10 @@ const char* glow_pass_of_locked(const DrawState& s, const GpuDraw& d, const GfxP
     const glow_regions::Taps taps = glow_regions::taps_of(offsets, filter);
     float scale[2];
     std::memcpy(scale, param, sizeof(scale));
-    if (!taps.known || !(p.kind == Pass::kBlur ? glow_regions::alpha_stays(taps, scale[1]) : glow_regions::adds_nothing(scale[0]))) return "its constants";
+    if (p.kind == Pass::kBlur) {
+        for (const int ground : {0, 1}) p.keeps[ground] = glow_regions::alpha_stays(taps, scale[1], ground);
+    }
+    if (!taps.known || !(p.kind == Pass::kBlur ? p.keeps[0] || p.keeps[1] : glow_regions::adds_nothing(scale[0]))) return "its constants";
     p.x = taps.x;
     p.y = taps.y;
     return nullptr;
@@ -27283,7 +27287,7 @@ bool glow_pass_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& p
         if (w.unsorted < 0) {
             RtImage* const source = find_render_target(p.from);
             target_direct_locked(*source, false);
-            if (!glow_regions_sort_locked(stages[1].images[0].view, p.from_w, p.from_h, a.reach)) w.unsorted = kGrSort;
+            if (!glow_regions_sort_locked(stages[1].images[0].view, p.from_w, p.from_h, a.reach, a.ground)) w.unsorted = kGrSort;
         }
         if (w.unsorted >= 0) w.chain.unsorted();
     }
