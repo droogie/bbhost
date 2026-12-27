@@ -19,9 +19,10 @@
 //     inside its filter may depend on the format, and the result is stored in 8
 //     bits; so a pixel whose colour lies on the edge between two of those can
 //     come out as its neighbour, and no pixel further off than that. (A Steam
-//     Deck: 10 of 13.6 billion. A table of 8-bit fractions holds the colours too
-//     and is no faster there, but 263,459 of as many moved with it: the filter
-//     rounds what it mixes to fewer digits.)
+//     Deck: 10 of 13.6 billion; an RTX 4070, whose filter goes over 32-bit
+//     floats in another way: one in 217. A table of 8-bit fractions holds the
+//     colours too and is no faster on the Deck, but 263,459 of as many moved
+//     with it: the filter rounds what it mixes to fewer digits.)
 // Everything else keeps the game's table: two areas' tables blended, as the game
 // does while the light of one goes over into the next's; a table of a mod's in
 // another format; an edited program.

@@ -849,16 +849,18 @@ tiles that were left out.) `BBHOST_MOTION_TILES=0` draws both whole always,
 **The colour grading's table.** The last pass over the scene looks every pixel's
 colour up in a table of 16x16x16 colours and mixes the eight around it. The game
 keeps that table in 32-bit floats, sixteen bytes a colour, the format GPUs take
-longest to filter; but what it holds is an area's small picture of 8-bit colours,
-which a compute program copies in once a frame. So the same program is run once
-more, into a table of 16-bit fractions, which hold those colours exactly, and the
-pass reads that one (`host/grading_table.h`). On a Steam Deck at 1280x800 the
-pass takes 0.11 to 0.13 ms instead of 0.17 to 0.22. A GPU rounds inside its
-filter, so a pixel may come out one step of 255 beside where it was: 10 of the
-13.6 billion compared in twelve places on the Deck did, and none by more. Two
-areas' tables blended, as the light of one goes over into the next's, and a table
-of another format stay as the game makes them. `BBHOST_GRADING_TABLE=0` reads the
-game's always.
+longest to filter; but what it holds is an area's small picture of 8-bit
+colours, which a compute program copies in once a frame. So the same program is
+run once more, into a table of 16-bit fractions, which hold those colours
+exactly, and the pass reads that one (`host/grading_table.h`). On a Steam Deck
+at 1280x800 the pass takes 0.11 to 0.13 ms instead of 0.17 to 0.22; on an RTX
+4070 0.03 to 0.06 instead of 0.13 to 0.18 at 2560x1440, and 0.09 to 0.12 instead
+of 0.29 to 0.32 at 3840x2160. A GPU rounds inside its filter, so a pixel may
+come out one step of 255 beside where it was: on the Deck 10 of the 13.6 billion
+compared in twelve places did, on the RTX 4070 one in 217 of 32 billion, and
+none by more on either. Two areas' tables blended, as the light of one goes over
+into the next's, and a table of another format stay as the game makes them.
+`BBHOST_GRADING_TABLE=0` reads the game's always.
 **The last pass, where the picture is.** The game's last pass draws the finished
 picture, through the brightness's table, into the display buffer that is shown
 next. The display buffers are made once, for the largest size a change of
@@ -2539,7 +2541,7 @@ another thread before the capture read it.
 | `BBHOST_GLOW_REGIONS=0`, `=compare` | the glow's blurs and its addition to the picture drawn over the whole screen (by default in the regions something glows in, or near, alone: **The glow, where something glows**, above). `compare` draws by regions, and each such pass whole as well, over a copy of what its target held, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_GLOW_REGIONS_MUTANT=1` takes light to reach no further than its own texel, which `compare` must catch |
 | `BBHOST_MERGE_DRAWS=0`, `=compare` | the depth of field's two pairs of draws over the whole screen drawn apart, as the game asks for them (by default each pair is made one draw: **Two draws of the depth of field in one**, above). `compare` makes each one, draws both as well, into another image, and compares the two on the GPU: 0 differing belongs in the exit report's line (with `BBHOST_TOOLING=1` as well). `copy` or `mix` makes one of the two pairs alone. `BBHOST_MERGE_DRAWS_MUTANT=1` reads the added texel one to the right, which `compare` must catch |
 | `BBHOST_MOTION_TILES=0`, `=compare` | the motion blur's two draws over the whole screen (by default over the tiles something moves in, and those the second draw reads there, alone: **The motion blur, where something moves**, above). `compare` draws by tiles, and each pass whole as well, into images of its own, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_MOTION_TILES_MUTANT=1` leaves the tiles out that the second draw only reads from, which `compare` must catch; `=2` takes every second draw for one that is not as expected, so that the first is completed each time, and 0 may differ then. `BBHOST_TEST_FILTER_STEPS=1` takes the device's filter for one that goes in steps of 1/256 of a texel: only to run this, and the depth of field's first pair at a smaller 3D resolution, on a software device under the validation layer |
-| `BBHOST_GRADING_TABLE=0`, `=compare` | the colour grading's table read as the game makes it, in 32-bit floats (by default a copy of it in 16-bit fractions: **The colour grading's table**, above). `compare` draws the pass both ways and compares the two on the GPU: a few pixels in a billion one step of 255 apart, and 0 by more, belong in the exit report's line (with `BBHOST_TOOLING=1` as well) |
+| `BBHOST_GRADING_TABLE=0`, `=compare` | the colour grading's table read as the game makes it, in 32-bit floats (by default a copy of it in 16-bit fractions: **The colour grading's table**, above). `compare` draws the pass both ways and compares the two on the GPU: some pixels one step of 255 apart (a few in a billion on a Steam Deck, one in some two hundred on an NVIDIA card), and 0 by more, belong in the exit report's line (with `BBHOST_TOOLING=1` as well) |
 | `BBHOST_MESH_RUNS=0`, `=1`, `=2` | the world's meshes drawn whole, or without what of them is off the screen (**Scenery outside the view**, above: the default on a smaller integrated GPU under Linux with `VK_EXT_multi_draw`; the others draw them whole). With `2` each draw is followed by what it left out, in an occlusion query of its own and in front of everything drawn so far: 0 draws with samples on the screen belong in the exit report's line, which names the pipelines of others. `BBHOST_MESH_RUNS_MUTANT=1` takes the screen for a fifth narrower and lower than it is and `=3` for a hundredth, which `2` must catch; `=2` does not ask at a draw's place whether the constants it was cut by are still the same |
 | `BBHOST_RANGE_GUARDS=0`, `=2` | the local lights' programs worked out in full for every pixel, or with each light's own branch and none round several (**Lights, where they reach**, above). A change of it makes the 84 programs' modules anew, once |
 | `BBHOST_MULTI_DRAW=0` | the runs a cut mesh is drawn as in a draw call each, as on a device without `VK_EXT_multi_draw` (with `BBHOST_MESH_RUNS=1`: such a device draws the meshes whole by default) |
