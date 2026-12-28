@@ -19,11 +19,11 @@ with the functions added since):
 
 | | Functions |
 |---|---|
-| Rewritten as source, on the decomp list (`src/decomp/`) | 231, all of which a default run places |
+| Rewritten as source, on the decomp list (`src/decomp/`) | 232, all of which a default run places |
 | Others whose first instructions lead into bbhost (hooks of GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus; four functions replaced before the list existed) | 166 |
-| **Rewritten or hooked at the entry** | **397** |
+| **Rewritten or hooked at the entry** | **398** |
 | With a byte changed further in only (redirected calls, byte patches) | 116; 194 at 60 fps |
-| **With any code byte changed** | **513; 591 at 60 fps** |
+| **With any code byte changed** | **514; 592 at 60 fps** |
 | The game's own code | everything else |
 
 The TLS rewrite also changes one instruction at each of 17,127 sites in about
@@ -417,6 +417,21 @@ every entry, which nothing in the game reads.
 | the game's `memcpy` (`sub_2a1a1b0`) | `0x2a1a1b0` | the engine's own memory copy, 1,440 call sites | checked by what it copies |
 | parallel resource copy (`sub_23bde30`) | `0x23bde30` | the copy of streamed resource data across the engine's worker pool | copies on the calling thread; removes a ~1 s wait per area tour |
 
+### Packed files (`src/decomp/files/`)
+
+| Function | Address | What it does | Checked |
+|---|---|---|---|
+| a packed file's step (`sub_2a19910`) | `0x2a19910` | the next piece of a `.dcx` file unpacked into the file's memory, called by the resource system's post-processors for every 64 KiB they are handed. Ours is the game's step with bbhost's own unpacker (`core/inflate_stream.h`) in the place of the game's zlib 1.2.3 | beside the game's in the loaded eboot, the game's own reader and stream objects for each, call by call: streams made at random, whole, broken, longer or shorter than their file says, inputs that fail, files closed half way, 118 of the game's own files (`decomp_files_unpack`, 11 mutants). The unpacker alone: random streams and broken ones, input and output each against a page that cannot be touched (`inflate_stream_test`, 17 mutants). In the game each file's own checksum is taken over all of its bytes, as the game does |
+
+A loading screen is mostly this. Entering Central Yharnam unpacks 3,492
+files, 754 MiB that become 1,432, and no part of it is left out: ours writes
+the same bytes in the same calls. It is quicker because it takes 64 bits of
+input at once, because an entry of its tables already holds the literal or a
+match's length with its extra bits, and because the whole file lies in one
+piece: a match is copied from where it was written, and no window of the last
+32 KiB has to be kept beside it. A reader that hands its output on piece by
+piece stays the game's for that reason.
+
 ### Sync (`src/decomp/sync/`)
 
 | Function | Address | What it does | Checked |
@@ -665,7 +680,7 @@ Switches for a run:
 | `BBHOST_DECOMP_COMPARE=1` | functions with a compare mode run it instead |
 | `BBHOST_GUEST_FALLBACK=1` | the game's image loaded at its fallback address (0x300000000) on Linux too, where Windows always has it (its own address is taken there before the program begins): code that uses a Binary Ninja address without the image's slide reads somewhere else then |
 
-The log says at start how many are ours ("decomp: 231 of 231 functions ours,
+The log says at start how many are ours ("decomp: 232 of 232 functions ours,
 0 the game's"), then names them in parts a log line holds: "decomp: the
 game's (1/1): ..." for those switched off or not placed, then "decomp: ours
 (1/6): ...".

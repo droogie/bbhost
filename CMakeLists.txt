@@ -99,6 +99,7 @@ add_executable(bbhost
   src/core/thunk.cpp
   src/core/portable.cpp
   src/core/paced_file.cpp
+  src/core/inflate_stream.cpp
   src/core/host_clock.cpp
   src/core/futex.cpp
   src/core/win_vm.cpp
@@ -753,6 +754,7 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/yebis/clear.cpp
   src/decomp/memory/game_memcpy.cpp
   src/decomp/memory/ez_copy.cpp
+  src/decomp/files/unpack.cpp
   src/decomp/sfx/ribbons.cpp
   src/decomp/sfx/step_gate.cpp
   src/decomp/sfx/node_update.cpp
@@ -771,6 +773,8 @@ set(BBHOST_DECOMP_SOURCES
 )
 target_sources(bbhost PRIVATE ${BBHOST_DECOMP_SOURCES})
 set_source_files_properties(${BBHOST_DECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "-fno-stack-protector;-ffp-contract=off")
+# The packed files' unpacker runs in a decomp leaf (src/decomp/files/unpack.cpp).
+set_source_files_properties(src/core/inflate_stream.cpp PROPERTIES COMPILE_OPTIONS "-fno-stack-protector")
 # The host lists record from decomp leaves, on the game's threads with the game's FS.
 set_source_files_properties(src/host/host_lists.cpp PROPERTIES COMPILE_OPTIONS "-fno-stack-protector")
 # Stage 4's census records from decomp leaves too (host/gxvk_lists.h).
@@ -1659,6 +1663,12 @@ if(UNIX)
   add_executable(paced_file_test tests/paced_file_test.cpp src/core/paced_file.cpp)
   target_include_directories(paced_file_test PRIVATE src)
   add_test(NAME paced_file_test COMMAND paced_file_test)
+  # The unpacker of the game's packed files (core/inflate_stream.h) on streams made at random and on broken ones,
+  # its input and output each against a page that cannot be touched, with mutants.
+  add_executable(inflate_stream_test tests/inflate_stream_test.cpp)
+  target_include_directories(inflate_stream_test PRIVATE src tests)
+  target_compile_options(inflate_stream_test PRIVATE -fno-stack-protector)
+  add_test(NAME inflate_stream_test COMMAND inflate_stream_test)
   # The guest windows on Linux: reserved, mapped into and given back, not replaced where asked not to (core/linux_vm.h).
   add_executable(linux_vm_test tests/linux_vm_test.cpp src/core/linux_vm.cpp)
   target_include_directories(linux_vm_test PRIVATE src)
@@ -1780,6 +1790,7 @@ if(UNIX)
   bbhost_decomp_test(chr_sync)
   bbhost_decomp_test(chr_move_blend)
   bbhost_decomp_test(pad_vibration)
+  bbhost_decomp_test(files_unpack SOURCES src/core/inflate_stream.cpp src/core/write_watch.cpp)
   # Stage 4b.5's list programs without the game, a walk compared with them, with mutants (tests/gxvk_list_token_test.cpp).
   add_executable(gxvk_list_token_test tests/gxvk_list_token_test.cpp src/host/host_lists.cpp src/host/gxvk_lists_leaf.cpp src/core/portable.cpp)
   target_include_directories(gxvk_list_token_test PRIVATE src include)

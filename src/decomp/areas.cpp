@@ -41,6 +41,7 @@ void decomp_yebis_ppfx_setters_add();  // yebis/ppfx_setters.cpp: PPFX's paramet
 void decomp_yebis_clear_add();         // yebis/clear.cpp: ClearRenderTargetView and its compute clear
 void decomp_game_memcpy_add();         // memory/game_memcpy.cpp: the eboot's memcpy
 void decomp_ez_copy_add();             // memory/ez_copy.cpp: the streamed data's parallel copy
+void decomp_files_unpack_add();        // files/unpack.cpp: the packed files' unpacking, with bbhost's own inflate
 void decomp_sfx_ribbons_add();         // sfx/ribbons.cpp: the effect ribbons' writers
 void decomp_sfx_step_gate_add();       // sfx/step_gate.cpp: the effects' frames between whole steps
 void decomp_sfx_node_update_add();     // sfx/node_update.cpp: the effects' node update
@@ -95,6 +96,7 @@ void decomp_add_areas() {
     decomp_yebis_clear_add();
     decomp_game_memcpy_add();
     decomp_ez_copy_add();
+    decomp_files_unpack_add();
     decomp_sfx_ribbons_add();
     decomp_sfx_step_gate_add();
     decomp_sfx_node_update_add();

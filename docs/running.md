@@ -314,6 +314,11 @@ that are never freed). `BBHOST_FMOD_GUARD=0` is the game's own behaviour;
 `BBHOST_FMOD_CHECK=1` also logs FMOD's sounds as they come and go and checks
 the list as sounds are loaded.
 
+**A loading screen that never ends, and `loading: ... packed files (.dcx)
+broken` in the log.** A file of a mod, or of a damaged copy of the game, does
+not unpack. The game waits for such a file for ever. Start without the mod, or
+check the copy.
+
 **A crash on a loading screen, one that never ends, or `sf lock:` / `sf text:`
 in the log.**
 Scaleform, the game's menu library, expects one thread at a time in a menu.
@@ -966,6 +971,33 @@ flips`). `BBHOST_FLIP_AFTER_GPU=0` completes a flip once the frame is recorded,
 as before: the game could then run several frames ahead of the GPU after a
 loading screen and overwrite what it had not read yet, which could hold the
 GPU for minutes.
+
+## Loading screens
+
+What keeps them short, all of it on unless you turn it off:
+
+- The screen ends when the area is ready. After a death or a lamp's travel the
+  game would keep it up for 12 seconds at least (`[loading] quick_reentry`).
+- Its frames run as fast as the PC makes them, whatever the frame rate you play
+  at: the game's loaders take their steps by the frame (`BBHOST_FAST_LOADING=0`:
+  at your frame rate).
+- The game's packed files are unpacked by bbhost's own code, in about half the
+  time the game's zlib takes ([decomp](decomp.md#packed-files-srcdecompfiles);
+  `BBHOST_DECOMP_OFF=sub_2a19910`: the game's).
+
+A load whose shaders are not built yet waits for them, up to 10 seconds
+([rendering](rendering.md)): the world's first frames would stutter otherwise.
+
+The log has a line for each load:
+
+```
+loading: 1.98 s (flips 3458-3653, 100 of them not shown); 2088 packed files, 555 MiB to 1191 in 3.19 s of their threads
+```
+
+The last number is the time the unpacking threads were at work, added up. Close
+to twice the load's length means they were busy all the time; much less,
+that they waited: for the drive the game lies on, most often on an area's
+first visit, or for the game's main thread to take in what they had made.
 
 ## Upscaling
 

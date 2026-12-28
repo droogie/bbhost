@@ -1,6 +1,8 @@
 #include "guest_abi.h"
 #include "engine/loading.h"
 #include "core/elf.h"
+#include "decomp/files/unpack.h"
+#include "decomp/tasks/runner.h"
 #include "engine/graphics_patch.h"
 
 #include "engine/addr.h"
@@ -194,6 +196,8 @@ void loading_tick(std::uint64_t flip) {
     static bool seen_world = false;
     static std::chrono::steady_clock::time_point began;
     static std::uint64_t began_flip = 0, began_unshown = 0;
+    static UnpackTotals began_unpacked;
+    static std::uint64_t broken_files = 0;
     const bool requested = at<std::uint8_t>(guest(kNowLoadingRequested)) != 0;
     const std::uint64_t helper = at<std::uint64_t>(guest(kNowLoadingHelper));
     const bool in_game = helper && (at<std::uint8_t>(helper + 0x50) || at<std::uint8_t>(helper + 0x51));
@@ -217,13 +221,23 @@ void loading_tick(std::uint64_t flip) {
         began = now;
         began_flip = flip;
         began_unshown = hle_video_loading_unshown();
+        began_unpacked = unpack_totals();
         if (seen_world) host_log("loading: begins, flip %llu", static_cast<unsigned long long>(flip));  // a death or a warp
     } else if (!loading && was) {
         hle_np_load_ended();  // an arrival's load is over: the next load is judged as any other
         if (host_gpu_load_hold_active()) host_gpu_set_load_hold(false);  // its step ended while held: no later call ends the wait
-        host_log("loading: %.2f s (flips %llu-%llu, %llu of them not shown)", std::chrono::duration<double>(now - began).count(),
-                 static_cast<unsigned long long>(began_flip), static_cast<unsigned long long>(flip),
-                 static_cast<unsigned long long>(hle_video_loading_unshown() - began_unshown));
+        const UnpackTotals u = unpack_totals();
+        host_log("loading: %.2f s (flips %llu-%llu, %llu of them not shown); %llu packed files, %.0f MiB to %.0f in %.2f s of their threads",
+                 std::chrono::duration<double>(now - began).count(), static_cast<unsigned long long>(began_flip),
+                 static_cast<unsigned long long>(flip), static_cast<unsigned long long>(hle_video_loading_unshown() - began_unshown),
+                 static_cast<unsigned long long>(u.files - began_unpacked.files), static_cast<double>(u.packed - began_unpacked.packed) / 1048576.0,
+                 static_cast<double>(u.unpacked - began_unpacked.unpacked) / 1048576.0,
+                 static_cast<double>(u.ticks - began_unpacked.ticks) / task_loop_ticks_per_ms() / 1000.0);
+    }
+    if (const std::uint64_t broken = unpack_totals().broken; broken != broken_files) {
+        broken_files = broken;
+        host_log("loading: %llu packed files (.dcx) broken so far. The game waits for such a file for ever: a mod's, or a damaged copy of the game's",
+                 static_cast<unsigned long long>(broken));
     }
     if (in_game && !seen_world) {
         seen_world = true;
