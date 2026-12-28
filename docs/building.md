@@ -283,9 +283,10 @@ whole game drew, which a first start builds before the player reaches it
 `build/pipeline-list`). `BBHOST_PACKAGE_PIPELINE_LIST=<file>` packs a local
 list instead, `BBHOST_PIPELINE_LIST_FETCH=0` leaves it out (a development
 kit), and `tools/check_release_bundle.sh` fails a release whose packages lack
-the pinned list. The pin is `pipeline-list-v4`, a pre-release of its own with
-877 pipelines (9 of them the GPU particles' geometry-shader pipelines) and
-8 compute records; with the pin left empty, the packages carry no list and
+the pinned list. The pin is `pipeline-list-v5`, a pre-release of its own with
+1141 pipelines (32 of them the GPU particles' geometry-shader pipelines)
+and 8 compute records: 650 for every start, 245 for Colour precision at Full
+and 246 for Reduced. With the pin left empty, the packages carry no list and
 the check asks for none.
 
 ## Continuous integration
