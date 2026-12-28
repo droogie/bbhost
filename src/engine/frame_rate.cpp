@@ -28,6 +28,7 @@
 #include "engine/paramdef.h"
 #include "engine/sprj_flipper.h"
 #include "engine/loading.h"
+#include "engine/nav_faces.h"
 #include "engine/patch_manifest.h"
 #include "engine/safe_place.h"
 #include "engine/change_appearance.h"
@@ -2250,6 +2251,7 @@ void convert_live(int want);
 // rdi: the frame-time manager.
 GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* saved) {
     sound_wake_frame();  // the frame's work is done: its sound requests go to a pass now (engine/sound_wake.h)
+    nav_faces_frame();   // and no character reads the blocks its navigation faces outgrew (engine/nav_faces.h)
     np_test_tick();  // the online test hook wants the main thread, once a frame
     params_tick();   // the param repository walk (engine/params.h)
     lua_events_tick();  // named Lua events queued from any thread (engine/lua_events.h)

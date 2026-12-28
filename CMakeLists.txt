@@ -182,6 +182,7 @@ add_executable(bbhost
   src/engine/frame_rate.cpp
   src/engine/safe_place.cpp
   src/engine/light_angles.cpp
+  src/engine/nav_faces.cpp
   src/engine/frame_tick.cpp
   src/engine/sound_wake.cpp
   src/engine/cloth_wind.cpp
@@ -1755,6 +1756,13 @@ if(UNIX)
   target_include_directories(light_angles_test PRIVATE src tests)
   add_test(NAME light_angles_test COMMAND light_angles_test)
   set_tests_properties(light_angles_test PROPERTIES SKIP_RETURN_CODE 77)
+  # A navigation mesh's changed faces, their tables grown while other characters read them (engine/nav_faces.h): the
+  # game's own growth and its own readers, with ours in place and without. Skips without the eboot.
+  add_executable(nav_faces_test tests/nav_faces_test.cpp)
+  target_link_libraries(nav_faces_test PRIVATE eboot_kit pthread)
+  target_include_directories(nav_faces_test PRIVATE src tests)
+  add_test(NAME nav_faces_test COMMAND nav_faces_test)
+  set_tests_properties(nav_faces_test PROPERTIES SKIP_RETURN_CODE 77)
   if(QEMU_X86_64)
     add_test(NAME legacy_cpu_sites_test_ivybridge COMMAND ${QEMU_X86_64} -cpu IvyBridge $<TARGET_FILE:legacy_cpu_sites_test>)
     set_tests_properties(legacy_cpu_sites_test_ivybridge PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600

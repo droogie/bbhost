@@ -15,15 +15,15 @@ the game runs.
 
 The 1.09 executable has about 169,000 functions. In a default run (30 fps, no
 plugin; counted on 2026-12-27 from the running game's code against the eboot,
-with the function added since):
+with the two functions added since):
 
 | | Functions |
 |---|---|
 | Rewritten as source, on the decomp list (`src/decomp/`) | 232, all of which a default run places |
 | Others whose first instructions lead into bbhost (hooks of GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus; four functions replaced before the list existed) | 143 |
 | **Rewritten or hooked at the entry** | **375** |
-| With a byte changed further in only (redirected calls, byte patches) | 71; 146 at 60 fps |
-| **With any code byte changed** | **446; 521 at 60 fps** |
+| With a byte changed further in only (redirected calls, byte patches) | 72; 147 at 60 fps |
+| **With any code byte changed** | **447; 522 at 60 fps** |
 | The game's own code | everything else |
 
 The TLS rewrite also changes one instruction at each of 17,127 sites in about
@@ -625,6 +625,7 @@ time: a frame in which no 30 fps frame begins holds it. The third runs the game'
 | the GX command-arena acquire | `0x2ad3b80` | `src/hle/runtime.cpp` |
 | `DL_PANIC` | `0x24b55b0` | `src/hle/runtime.cpp` |
 | the face jobs' removal's try of the lock, waited for (#261; `BBHOST_FACEGEN_WAIT=0`: tried as the game does; `BBHOST_TEST_FACEGEN_SLOW=<ms>`: the face thread sleeps before each job, a test) | `0x1c4b921` | `src/engine/facegen_jobs.cpp` |
+| the two growths of a navigation mesh's changed faces, their old block freed at the next frame, when no character reads it (`BBHOST_NAV_FACES=0`: at once, as the game does; `BBHOST_TEST_NAV_FACES=<us>`: each growth held that long, a test) | `0x21ca85d`, `0x21ca8d5` | `src/engine/nav_faces.cpp` |
 
 ### The game's file formats
 

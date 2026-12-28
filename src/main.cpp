@@ -23,6 +23,7 @@
 #include "engine/gx_resources.h"
 #include "engine/params.h"
 #include "engine/facegen_jobs.h"
+#include "engine/nav_faces.h"
 #include "engine/fmod_ring.h"
 #include "engine/sf_text_layout.h"
 #include "engine/sf_heap_probe.h"
@@ -553,6 +554,7 @@ void exit_reports() {
     exit_step("fmod_ring_report");
     fmod_ring_report();
     facegen_jobs_report();
+    nav_faces_report();
     exit_step("sf_text_layout_report");
     sf_text_layout_report();
     exit_step("the game's prints");

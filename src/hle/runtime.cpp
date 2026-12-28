@@ -11,6 +11,7 @@
 #include "engine/addr.h"
 #include "engine/key_prompts.h"
 #include "engine/light_angles.h"
+#include "engine/nav_faces.h"
 #include "engine/menu_pointer.h"
 #include "engine/menu_close.h"
 #include "engine/matching_region.h"
@@ -419,6 +420,9 @@ void hle_patch_guest(ElfImage* image) {
     // An area's lights keep their directions, those straight up or down on
     // every processor (engine/light_angles.h).
     light_angles_install(image);
+    // The navigation meshes' changed faces keep the block they outgrew until
+    // no character reads it (engine/nav_faces.h).
+    nav_faces_install(image);
     params_install(image);
     lua_events_install(image);
     event_flags_install(image);
