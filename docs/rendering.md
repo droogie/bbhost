@@ -874,6 +874,20 @@ pixels around it, which a presenter that scales the picture may read
 (`host/screen_pass.h`). On a Steam Deck it takes 0.13 to 0.16 ms instead of 0.23
 to 0.26 in four places, for the same picture. `BBHOST_SCREEN_PASS=0` draws it
 over the whole buffer, as before.
+**The last pass, left undrawn.** All that pass does is to look each pixel's
+colour up in the table of the game's Brightness setting, and with the setting as
+the game comes the table leaves every value as it is: the pass is a copy of the
+picture. So it is not drawn then. The picture's image and the display buffer's
+change places instead, and the next frame begins by clearing the one it draws
+into (`host/screen_copy.h`). The table is judged each time the game makes one,
+the way the GPU reads it: all 256 steps of each channel must come out as they
+went in. With another brightness the pass is drawn as before, and so it is while
+anything wants the picture without the interface - frame generation, an
+upscaler, a plugin that hides the interface - or draws it with a program of its
+own; the exit report says how often and why. Left out it saves 0.14 ms of the
+16.5 a frame takes a Steam Deck, and 0.08 of 8.4 on an RTX 4070 at 2560x1440.
+`BBHOST_SCREEN_COPY=0` draws it always, `=compare` draws it always and compares
+the two images.
 **Scenery outside the view.** The game leaves out the objects its camera cannot
 see and draws every other one whole: of a street that is one mesh, the part
 behind the player and beside the screen goes through the vertex shader too. On
@@ -2585,6 +2599,7 @@ another thread before the capture read it.
 | `BBHOST_RANGE_GUARDS=0`, `=2` | the local lights' programs worked out in full for every pixel, or with each light's own branch and none round several (**Lights, where they reach**, above). A change of it makes the 84 programs' modules anew, once |
 | `BBHOST_MULTI_DRAW=0` | the runs a cut mesh is drawn as in a draw call each, as on a device without `VK_EXT_multi_draw` |
 | `BBHOST_SCREEN_PASS=0` | the game's last pass over the whole display buffer instead of the picture and 16 pixels around it (**The last pass, where the picture is**, above) |
+| `BBHOST_SCREEN_COPY=0`, `=compare` | that pass drawn also where it only copies the picture (by default the two images change places: **The last pass, left undrawn**, above). `compare` draws it there over the whole buffer and compares the display buffer with the picture on the GPU: 0 differing belongs in the exit report's line, which has the share of the frames it is left out of and, by reason, those it was drawn in |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |
 | `BBHOST_CB_RANGE_CHECK=1` | a lifted shader checks each dword it reads from a uniform buffer against the buffer's range (0 at or past it), and a buffer shorter than what the shader reads is bound as a uniform buffer too. By default there is no check and such a buffer is copied with zeros after its bytes; one that cannot be copied is left a storage buffer, and its pipeline named once in the log. The exit report counts both. Translations and lifts made with it are kept apart in the cache |

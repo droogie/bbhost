@@ -156,6 +156,8 @@ struct GxDrawObjects {
     std::uint32_t call_frame = 0;  // the number of the game's frame the GX method was called in (hle_gnm_call_frame)
     // A plugin's draw restyled into the G-buffer (kGxDrawGbuffer, API 19).
     bool gbuffer = false;
+    // The frame's last pass with a brightness that leaves every value as it is (host/screen_copy.h): it copies the picture.
+    bool screen_copy = false;
     // Stage 7 (host/mw_native.h): a middleware draw's objects - its library's
     // own, not GX's (mw_native::kYebis, kScaleform) - drawn from GX records
     // built from them.
@@ -847,6 +849,9 @@ std::string host_gpu_merge_draws_report();           // BBHOST_MERGE_DRAWS: the 
 std::string host_gpu_grading_table_report();         // BBHOST_GRADING_TABLE: the same for the colour grading's table
 std::string host_gpu_walls_first_report();             // BBHOST_DEPTH_FIRST: how often the walls went first, in the run so far
 std::string host_gpu_motion_tiles_report(bool all);  // BBHOST_MOTION_TILES: how the motion blur was drawn, as the first two
+int host_gpu_screen_copy_mode();                     // BBHOST_SCREEN_COPY: screen_copy::Mode (host/screen_copy.h)
+int host_gpu_screen_copy_mutant();                   // BBHOST_SCREEN_COPY_MUTANT=1 (checks): half the pass is drawn, which compare must see
+std::string host_gpu_screen_copy_report();           // how often the last pass was left undrawn, in the run so far; empty with none
 // The texture image heap's blocks and use (gpu.cpp).
 std::string host_gpu_image_heap_report();
 // The 5-second report's resource lines (host/textures.cpp

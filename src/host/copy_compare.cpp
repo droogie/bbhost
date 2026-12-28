@@ -49,9 +49,11 @@ std::uint32_t g_next = 0;
 // as one each (BBHOST_MERGE_DRAWS=compare), the motion blur's by tiles
 // (BBHOST_MOTION_TILES=compare), the colour grading with its small table
 // (BBHOST_GRADING_TABLE=compare: once for any difference, once for one of more
-// than a step of 255).
+// than a step of 255); or what the last pass draws, against the picture it
+// draws from (BBHOST_SCREEN_COPY=compare).
 enum : int {
-    kCompareCopy, kCompareCanary, kCompareTiles, kCompareGlow, kCompareMerge, kCompareMix, kCompareMotion, kCompareGrading, kCompareGradingFar
+    kCompareCopy, kCompareCanary, kCompareTiles, kCompareGlow, kCompareMerge, kCompareMix, kCompareMotion, kCompareGrading, kCompareGradingFar,
+    kCompareScreen
 };
 struct Pending {
     std::uint32_t slot;
@@ -79,6 +81,7 @@ PartTally g_mix{{}, "the depth of field's mix with the scene by one draw", "the 
 PartTally g_motion{{}, "a pass of the motion blur by tiles", "the same drawn whole"};
 PartTally g_grading{{}, "the colour grading with its small table", "the same with the game's"};
 PartTally g_grading_far{{}, "the colour grading with its small table (by more than a step of 255)", "the same with the game's"};
+PartTally g_screen{{}, "what the last pass draws into the display buffer", "the picture it draws from"};
 PartTally& part_of(int kind) {
     switch (kind) {
         case kCompareTiles: return g_tiles;
@@ -87,6 +90,7 @@ PartTally& part_of(int kind) {
         case kCompareMix: return g_mix;
         case kCompareMotion: return g_motion;
         case kCompareGrading: return g_grading;
+        case kCompareScreen: return g_screen;
         default: return g_grading_far;
     }
 }
@@ -376,6 +380,9 @@ void grading_table_compare_locked(RtImage& with_small, RtImage& with_game) {
     if (!record_compare_locked(with_small, with_game, "colour grading", kCompareGrading)) ++g_grading.skipped;
     if (!record_compare_locked(with_small, with_game, "colour grading", kCompareGradingFar)) ++g_grading_far.skipped;
 }
+void screen_copy_compare_locked(RtImage& shown, RtImage& picture) {
+    if (!record_compare_locked(shown, picture, "last pass", kCompareScreen)) ++g_screen.skipped;
+}
 
 namespace {
 std::string compared_locked(const PartTally& t, int kind, const char* unit) {
@@ -397,6 +404,7 @@ std::string grading_table_compared_locked() {
     return any + "; by more than a step of 255: " + std::to_string(g_grading_far.differing) + " of " + std::to_string(g_grading_far.compares) + " (" +
            std::to_string(g_grading_far.texels) + " texels)";
 }
+std::string screen_copy_compared_locked() { return compared_locked(g_screen, kCompareScreen, "display buffers"); }
 std::string merge_draws_compared_locked(bool mix) { return compared_locked(mix ? g_mix : g_merge, mix ? kCompareMix : kCompareMerge, "pictures"); }
 
 void copy_canary_check_locked(RtImage& t, const char* who) {

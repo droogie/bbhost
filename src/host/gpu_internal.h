@@ -2602,6 +2602,10 @@ bool grading_table_pass_locked(StageImages& stage, const char* keep);
 // BBHOST_GRADING_TABLE=compare: the picture a pass left with the small table compared with the same with the game's, as the
 // others are (copy_compare.cpp): the pixels that differ, and those by more than one step of 255.
 void grading_table_compare_locked(RtImage& with_small, RtImage& with_game);
+// BBHOST_SCREEN_COPY=compare (host/screen_copy.h): the display buffer as the last pass drew it, compared with the picture it
+// was drawn from, as the others are.
+void screen_copy_compare_locked(RtImage& shown, RtImage& picture);
+std::string screen_copy_compared_locked();
 std::string grading_table_compared_locked();
 void grading_table_not_compared_locked();
 // BBHOST_MOTION_TILES (host/motion_tiles.h: the motion blur drawn only where something moves; the draws' part is in

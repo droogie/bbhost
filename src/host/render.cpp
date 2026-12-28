@@ -32,6 +32,7 @@
 #include "host/options.h"
 #include "host/render_hooks.h"
 #include "host/scene_look.h"
+#include "host/screen_copy.h"
 #include "host/settings.h"
 #include "host/upscaler.h"
 #include "host/pixel_cutaway.h"
@@ -512,6 +513,8 @@ struct GfxPipeline {
     bool ssr = false;
     // The game's plain copy pass, by its programs (host/copy_pass.h): `name` is that of any of the thirteen that share it.
     bool point_copy = false;
+    // The frame's last pass with BBHOST_SCREEN_COPY on (host/screen_copy.h): in order, left undrawn where it copies the picture.
+    bool screen_copy = false;
     // The sun shadow's blur (GXScreenSpaceShadow_Blur) with BBHOST_POST_TILES on (host/post_tiles.h), set when it is built:
     // its draws are taken in order, by tiles where they can be. `glow`: the same for the glow with BBHOST_GLOW_REGIONS on
     // (glow_pass_of; 0: none of its passes), by regions. `tiles_bound`: the variant its last draw bound (under g.mu).
@@ -8148,6 +8151,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     velo_classify(pl);
     pl.shadow_blur = post_tiles_mode() != post_tiles::kWhole && pl.name == kShadowBlur;
     pl.point_copy = copy_pass::is(vs_name, ps_words);
+    pl.screen_copy = host_gpu_screen_copy_mode() != screen_copy::kDraw && pl.name == screen_copy::kPass;
     pl.glow = glow_regions_mode() != glow_regions::kWhole ? glow_pass_of(pl.name, pl.point_copy) : 0;
     pl.merge = merge_draw_asked(pl.name);
     pl.grading = grading_table_mode() != grading_table::kGame && pl.name == grading_table::kPass;
@@ -17465,6 +17469,7 @@ const char* const kPrNames[kPrRefusals] = {"vertex input or indexed", "targets",
                                            "sampler", "proof", "texture coordinates", "a query", "the copy refused"};
 std::uint64_t g_ce_point_refused[kPrRefusals] = {}, g_ce_point_proof[full_write::kFails] = {};
 thread_local bool t_elide_drawn = false;  // the draw's call was recorded
+thread_local std::uint64_t t_screen_picture = 0, t_screen_shown = 0;  // BBHOST_SCREEN_COPY=compare: the last pass's image and its target
 std::uint64_t g_ce_decided = 0, g_ce_proven_swaps = 0, g_ce_proven_drops = 0, g_ce_proven_made = 0, g_ce_again = 0, g_ce_canaries = 0,
               g_ce_undone = 0;
 std::uint64_t g_ce_unproven[full_write::kFails] = {};
@@ -17866,8 +17871,14 @@ bool copy_elide_point_copy_locked(const DrawState& s, const GpuDraw& d, const Gf
 // compare: after an in-order draw (host_gpu_draw, its packet handed over), the canaries of the targets it was proven to
 // write whole counted, and an exact point copy's target compared with its source, then left pending.
 void copy_elide_canary_after_draw() {
-    if (!t_elide_canary_n && !t_elide_point_n) return;
+    if (!t_elide_canary_n && !t_elide_point_n && !t_screen_picture) return;
     std::lock_guard<GpuMutex> lock(g.mu);
+    if (t_screen_picture) {  // BBHOST_SCREEN_COPY=compare: the last pass drawn, its target against the picture
+        RtImage* const picture = find_render_target(t_screen_picture);
+        RtImage* const shown = find_render_target(t_screen_shown);
+        t_screen_picture = 0;
+        if (picture && shown) screen_copy_compare_locked(*shown, *picture);
+    }
     for (int i = 0; i < t_elide_canary_n; ++i) {
         if (RtImage* r = find_render_target(t_elide_canary[i].base)) {
             copy_canary_check_locked(*r, t_elide_canary[i].who);
@@ -17975,6 +17986,145 @@ bool copy_elide_defer_locked(RtImage& src, RtImage& dst, std::uint32_t width, st
         record_target_copy_raw_locked(src, dst, width, height);
         copy_compare_record_locked(src, dst, "at the copy");
         ++g_ce_compared;
+    }
+    return true;
+}
+
+// The frame's last pass left undrawn (BBHOST_SCREEN_COPY; host/screen_copy.h). With a brightness that leaves every value as it is
+// (GxDrawObjects::screen_copy) it puts each pixel of the picture where it stands in the display buffer that is shown next. The two
+// images change places instead, and what the game still finds in the picture's target is a pending copy the other way: the next
+// frame clears that target whole, so it is never made; anything that reads the target before is bound the display buffer's image,
+// and anything that writes it in part has the copy made first (the ledger, copy_elide_touch_locked).
+// The presenter takes a display buffer's image by its address, as it is when it copies it. The image that was the display
+// buffer's, shown some frames ago, is drawn into from the next frame on: later than by this pass, never earlier.
+enum ScreenRefusal : int {
+    kSrTable, kSrShader, kSrInterface, kSrDraw, kSrTargets, kSrImages, kSrView, kSrSampler, kSrArea, kSrUnlike, kSrPending, kSrMade, kSrQuery, kSrRefusals
+};
+const char* const kSrNames[kSrRefusals] = {"the brightness changes it", "another shader than the game's", "the picture without the interface wanted",
+                                           "another draw than the game's", "targets", "images", "view", "sampler", "area", "images unlike",
+                                           "a pending copy", "the copy back made the last times", "a query"};
+std::uint64_t g_screen_passes = 0, g_screen_left = 0, g_screen_compared = 0, g_screen_refused[kSrRefusals] = {};  // under g.mu
+bool screen_copy_locked(const DrawState& s, const GpuDraw& d, const GfxPipeline& pl, const StageImages* stages) {
+    ++g_screen_passes;
+    // A condition that does not hold: counted, and said once with what the draw had.
+    const auto refuse = [&](int why, const std::string& detail) {
+        ++g_screen_refused[why];
+        static bool said[kSrRefusals] = {};  // under g.mu
+        if (!said[why]) {
+            said[why] = true;
+            host_log("render: the last pass is drawn: %s%s%s (flip %llu)", kSrNames[why], detail.empty() ? "" : ": ", detail.c_str(),
+                     static_cast<unsigned long long>(hle_video_flip_count()));
+        }
+        return false;
+    };
+    const GxDrawObjects* const o = d.gx_objects;
+    if (!o || !o->screen_copy) return refuse(kSrTable, {});
+    if (o->edited || pl.hlsl_salted || pl.pixel_cut_on || pl.snap_cells[0] != 0.0f || pl.np_pass != nativeplus::Pass::None) return refuse(kSrShader, {});
+    // The frame's end as frame generation and a plugin's look want it: they learn the picture's target by this pass (draw_impl).
+    if (framegen_active() || upscale_pass_hudless_due_locked() || scene_look_dither() || (scene_look_hud_hidden() && !plugin_dialog::up()) ||
+        hud_hide_held_locked()) {
+        return refuse(kSrInterface, {});
+    }
+    if (!s.rect || d.index_count != 3 || d.index_va || d.indirect_va || d.instance_count > 1) {
+        return refuse(kSrDraw, "primitive " + std::to_string(s.prim) + ", " + std::to_string(d.index_count) + " vertices, " +
+                                   std::to_string(d.instance_count) + " instances");
+    }
+    if (!s.color[0] || s.depth) return refuse(kSrTargets, s.depth ? "a depth target" : "no colour target 0");
+    for (int k = 1; k < 8; ++k) {
+        if (s.color[k]) return refuse(kSrTargets, "another colour target");
+    }
+    RtImage& shown = *s.color[0];
+    const full_write::Input in = full_write_state(s, 0);
+    if ((in.mask & in.channels) != in.channels || in.blend || in.coverage || in.raster_kill || in.cull || !in.solid || in.layers != 1) {
+        return refuse(kSrTargets, "its state (mask " + std::to_string(in.mask) + (in.blend ? ", blending" : "") + (in.cull ? ", culling" : "") + ")");
+    }
+    if (shown.format != VK_FORMAT_B8G8R8A8_UNORM && shown.format != VK_FORMAT_R8G8B8A8_UNORM) {
+        return refuse(kSrTargets, "format " + std::to_string(static_cast<int>(shown.format)));
+    }
+    // The picture: the one image it samples that is a target of the display buffer's size, read as it is.
+    if (!stages[0].images.empty() || stages[1].images.size() != 2 || stages[1].samplers.size() != 1) {
+        return refuse(kSrImages, std::to_string(stages[1].images.size()) + " images, " + std::to_string(stages[1].samplers.size()) + " samplers");
+    }
+    const StageImages::Image* im = nullptr;
+    RtImage* picture = nullptr;
+    for (const StageImages::Image& i : stages[1].images) {
+        if (!i.resolved || !i.view) return refuse(kSrImages, "one not resolved");
+        RtImage* const t = find_render_target(image_base(i));
+        if (!t || t->width != shown.width || t->height != shown.height) continue;
+        if (picture) return refuse(kSrImages, "two of the display buffer's size");
+        picture = t;
+        im = &i;
+    }
+    if (!picture || picture == &shown) return refuse(kSrImages, "none of the display buffer's size");
+    ViewRecord vr;
+    if (!describe_view_locked(im->view, vr)) return refuse(kSrView, "not known");
+    const VkImageSubresourceRange& sr = vr.view_info.subresourceRange;
+    const auto identity = [](VkComponentSwizzle c, VkComponentSwizzle self) { return c == VK_COMPONENT_SWIZZLE_IDENTITY || c == self; };
+    if (vr.image != picture->image || vr.view_info.format != picture->format || sr.baseMipLevel != 0 || sr.baseArrayLayer != 0 ||
+        !identity(vr.view_info.components.r, VK_COMPONENT_SWIZZLE_R) || !identity(vr.view_info.components.g, VK_COMPONENT_SWIZZLE_G) ||
+        !identity(vr.view_info.components.b, VK_COMPONENT_SWIZZLE_B) || !identity(vr.view_info.components.a, VK_COMPONENT_SWIZZLE_A)) {
+        return refuse(kSrView, vr.image != picture->image ? "of another image" : "not the target as it is");
+    }
+    // The brightness's table is judged as a linear filter reads it, its ends held (screen_copy::filtered).
+    VkSamplerCreateInfo sci{};
+    if (!stages[1].samplers[0] || !describe_sampler_locked(stages[1].samplers[0], sci) || sci.magFilter != VK_FILTER_LINEAR ||
+        sci.minFilter != VK_FILTER_LINEAR || sci.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE || sci.anisotropyEnable ||
+        sci.compareEnable || sci.unnormalizedCoordinates) {
+        return refuse(kSrSampler, "filters " + std::to_string(static_cast<int>(sci.magFilter)) + " and " + std::to_string(static_cast<int>(sci.minFilter)) +
+                                      ", address mode " + std::to_string(static_cast<int>(sci.addressModeU)));
+    }
+    // It draws all of the picture: its rectangle is the viewport's, and the scissor leaves nothing of the picture out.
+    unsigned w = 0, h = 0;
+    if (!hle_video_picture(&w, &h)) return refuse(kSrArea, "the picture's size not known");
+    const float pw = static_cast<float>(std::min(w, shown.width)), ph = static_cast<float>(std::min(h, shown.height));
+    const bool part = std::min(in.vp_x, in.vp_x + in.vp_w) > 0 || std::max(in.vp_x, in.vp_x + in.vp_w) < pw || std::min(in.vp_y, in.vp_y + in.vp_h) > 0 ||
+                      std::max(in.vp_y, in.vp_y + in.vp_h) < ph || in.sc_x > 0 || in.sc_y > 0 ||
+                      static_cast<float>(in.sc_x) + static_cast<float>(in.sc_w) < pw || static_cast<float>(in.sc_y) + static_cast<float>(in.sc_h) < ph;
+    if (part && host_gpu_screen_copy_mutant() != 1) {  // (the planted mistake draws a part, for compare to find)
+        char b[200];
+        std::snprintf(b, sizeof(b), "viewport %g,%g %gx%g, scissor %d,%d %ux%u, picture %gx%g", in.vp_x, in.vp_y, in.vp_w, in.vp_h, in.sc_x, in.sc_y,
+                      in.sc_w, in.sc_h, pw, ph);
+        return refuse(kSrArea, b);
+    }
+    if (!rt_swappable(*picture, shown) || !textures_images_mode()) {
+        return refuse(kSrUnlike, !shown.initialised ? "the display buffer not drawn yet" : "usage or memory");
+    }
+    if (g_elide.is_src(picture->base) || g_elide.is_dst(picture->base) || g_elide.is_src(shown.base) || g_elide.is_dst(shown.base)) {
+        return refuse(kSrPending, {});
+    }
+    if (!occlusion_draw_plain()) return refuse(kSrQuery, {});
+    if (host_gpu_screen_copy_mode() == screen_copy::kCompare) {
+        t_screen_picture = picture->base;
+        t_screen_shown = shown.base;
+        ++g_screen_compared;
+        return false;  // drawn; compared behind it (copy_elide_canary_after_draw)
+    }
+    if (!g_copy_elide || !g_elide.worth_deferring(shown.base, picture->base)) return refuse(kSrMade, {});
+    // The pass that drew the interface ends: its views name the image.
+    for (int t = 0; g_pass.active && t < g_pass.ntargets; ++t) {
+        if (g_pass.targets[t] == picture->base || g_pass.targets[t] == shown.base) {
+            begin_recording_locked();
+            render_end_pass_locked();
+            break;
+        }
+    }
+    if (picture->view_clear) view_clear_apply_locked(*picture, kVcwCopy);
+    if (shown.view_clear) view_clear_apply_locked(shown, kVcwCopy);
+    swap_target_images_locked(*picture, shown);
+    g_elide.defer(shown.base, picture->base, 0, copy_elide_make_locked, copy_elide_drop_locked);
+    ++g_ce_deferred;
+    rt_written(shown);
+    t_elide_drawn = true;
+    if (g_copy_elide == 2) {  // BBHOST_COPY_ELIDE=compare: made at once as well, as copy_elide_defer_locked does
+        const copy_census::Quiet census_quiet;
+        record_target_copy_raw_locked(shown, *picture, shown.width, shown.height);
+        copy_compare_record_locked(shown, *picture, "at the copy");
+        ++g_ce_compared;
+    }
+    if (++g_screen_left <= 3) {
+        host_log("render: the last pass left undrawn: 0x%llx and the display buffer 0x%llx (%ux%u) exchanged (flip %llu)",
+                 static_cast<unsigned long long>(picture->base), static_cast<unsigned long long>(shown.base), shown.width, shown.height,
+                 static_cast<unsigned long long>(hle_video_flip_count()));
     }
     return true;
 }
@@ -28522,6 +28672,33 @@ std::string host_gpu_motion_tiles_report(bool all) {
     return out;
 }
 
+// How the frames' last passes went in the run so far; empty with none, or with the switch off.
+int host_gpu_screen_copy_mode() {
+    static const int mode = screen_copy::mode_for(std::getenv("BBHOST_SCREEN_COPY"));
+    return mode;
+}
+int host_gpu_screen_copy_mutant() {
+    static const int mutant = [] {
+        const char* e = std::getenv("BBHOST_SCREEN_COPY_MUTANT");
+        return e ? std::atoi(e) : 0;
+    }();
+    return mutant;
+}
+std::string host_gpu_screen_copy_report() {
+    if (host_gpu_screen_copy_mode() == screen_copy::kDraw) return std::string();
+    std::lock_guard<GpuMutex> lock(g.mu);
+    if (!g_screen_passes) return std::string();
+    std::string out = "the last pass (BBHOST_SCREEN_COPY): left undrawn in " + std::to_string(g_screen_left) + " of " + std::to_string(g_screen_passes) + " frames";
+    const char* sep = "; drawn: ";
+    for (int k = 0; k < kSrRefusals; ++k) {
+        if (!g_screen_refused[k]) continue;
+        out += sep + std::string(kSrNames[k]) + " " + std::to_string(g_screen_refused[k]);
+        sep = ", ";
+    }
+    if (g_screen_compared) out += "; compared: " + screen_copy_compared_locked();
+    return out;
+}
+
 // ---- what of a world mesh is off the screen, left out of its draw (host/draw_runs.h) ----
 namespace {
 
@@ -29690,8 +29867,8 @@ static bool draw_impl(const GpuDraw& d) {
         return false;
     }
     // Its passes one behind the other (shadow_blur_pass_locked, glow_pass_locked, motion_pass_locked), the draws of a pair
-    // (merge_second_locked), or the colour grading behind its table's copy.
-    if ((pl.shadow_blur || pl.glow || pl.merge || pl.grading || pl.motion) && run_part_stop(kRunStopOrder)) return false;
+    // (merge_second_locked), the colour grading behind its table's copy, or the last pass, which may exchange two images.
+    if ((pl.shadow_blur || pl.glow || pl.merge || pl.grading || pl.motion || pl.screen_copy) && run_part_stop(kRunStopOrder)) return false;
     // A pipeline that reads memory through the page table could read a
     // copy-back's destination before its copy is in place (copy versions).
     if ((run && run->list) && (!stage_walks(pl.vs).empty() || !stage_walks(pl.ps).empty() || !stage_walks(pl.tess_ls).empty())) {
@@ -29801,6 +29978,8 @@ static bool draw_impl(const GpuDraw& d) {
     if (!part && t_mw_draw && !t_motion_whole && motion_tiles_mode() != motion_tiles::kWhole) motion_watch_locked(s, stage_images, pl);
     // Phase 2 B1: an exact point copy left undrawn, a pending copy in its place (in order only).
     if (!part && g_elide_draws && copy_elide_point_copy_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images)) return true;
+    // The frame's last pass, a copy of the picture where the brightness changes nothing: the two images exchanged.
+    if (!part && pl.screen_copy && screen_copy_locked(s, d, pl, stage_images)) return true;
     draw_stamp.to(kRenderCostPrefetch);
     // BBHOST_DRAW_CENSUS=3: whether a draw's state repeats the draw before's - its programs, state objects, targets,
     // descriptor layouts, views and samplers, the inputs of the sections from the programs to the images' prefetch -

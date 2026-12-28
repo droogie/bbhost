@@ -1415,6 +1415,10 @@ if(UNIX)
   add_executable(screen_pass_test tests/screen_pass_test.cpp)
   target_include_directories(screen_pass_test PRIVATE src)
   add_test(NAME screen_pass_test COMMAND screen_pass_test)
+  # Which brightnesses make that pass a copy of the picture, with mutants (host/screen_copy.h).
+  add_executable(screen_copy_test tests/screen_copy_test.cpp)
+  target_include_directories(screen_copy_test PRIVATE src)
+  add_test(NAME screen_copy_test COMMAND screen_copy_test)
   # The copy watch: its granules, then its ranges searched in halves (host/gxvk_watch.h).
   add_executable(gxvk_arena_test tests/gxvk_arena_test.cpp src/host/gxvk_arena.cpp)
   target_include_directories(gxvk_arena_test PRIVATE src)

@@ -5,16 +5,20 @@
 // so and whose sampled reads bind what it redirects them to - and every read
 // of every sequence must see the same contents in both. Then the ledger's
 // own cases one by one (what it drops, what it makes, the chain and the
-// limit), and four mutants of the renderer's side of the rule - a source
+// limit), and six mutants of the renderer's side of the rule - a source
 // write that skips the ledger, a partial write of a destination taken for a
-// whole one, a readback that skips it, a sampled read bound without asking -
-// each of which the random runs must catch. The random runs go again with
-// the ledger's history on (worth_deferring: some copies made where asked).
+// whole one, a readback that skips it, a sampled read bound without asking,
+// and of the last pass left undrawn (render.cpp screen_copy_locked: a copy for
+// which the two images change places) one that exchanges images the ledger
+// knows and one that tells it nothing - each of which the random runs must
+// catch. The random runs go again with the ledger's history on
+// (worth_deferring: some copies made where asked).
 #include "host/copy_elide.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -31,7 +35,7 @@ int g_failures = 0;
 using copy_elide::Ledger;
 using copy_elide::Pending;
 
-enum Op { kCopy, kSample, kReadOther, kWrite, kOverwrite, kRetire, kOps };
+enum Op { kCopy, kSample, kReadOther, kWrite, kOverwrite, kRetire, kExchange, kOps };
 struct Event {
     Op op;
     int a, b;  // images (a: the copy's source / the image touched, b: the copy's destination)
@@ -51,8 +55,8 @@ std::vector<Event> random_events(std::mt19937& rng, int n) {
         e.a = img(rng);
         e.b = img(rng);
         // The game's mix: copies and sampled reads most, then writes.
-        e.op = r < 22 ? kCopy : r < 60 ? kSample : r < 66 ? kReadOther : r < 84 ? kWrite : r < 94 ? kOverwrite : kRetire;
-        if (e.op == kCopy && e.a == e.b) e.b = (e.a + 1) % kImages;
+        e.op = r < 18 ? kCopy : r < 24 ? kExchange : r < 60 ? kSample : r < 66 ? kReadOther : r < 84 ? kWrite : r < 94 ? kOverwrite : kRetire;
+        if ((e.op == kCopy || e.op == kExchange) && e.a == e.b) e.b = (e.a + 1) % kImages;
         out.push_back(e);
     }
     return out;
@@ -70,7 +74,8 @@ std::vector<std::uint64_t> model(const std::vector<Event>& ev) {
     for (const Event& e : ev) {
         ++t;
         switch (e.op) {
-            case kCopy: v[e.b] = v[e.a]; break;
+            case kCopy:
+            case kExchange: v[e.b] = v[e.a]; break;
             case kSample:
             case kReadOther: seen.push_back(v[e.a]); break;
             case kWrite: v[e.a] = mix(v[e.a], t); break;
@@ -83,10 +88,10 @@ std::vector<std::uint64_t> model(const std::vector<Event>& ev) {
 }
 
 // The renderer's side, with its mutants.
-enum Mutant { kNone, kSkipSrcWrite, kPartialAsWhole, kSkipReadOther, kSkipRedirect };
+enum Mutant { kNone, kSkipSrcWrite, kPartialAsWhole, kSkipReadOther, kSkipRedirect, kExchangeAnyway, kExchangeUntold, kMutants };
 
 struct Stats {
-    std::uint64_t made = 0, dropped = 0, redirected = 0, deferred = 0, asked = 0;
+    std::uint64_t made = 0, dropped = 0, redirected = 0, deferred = 0, asked = 0, exchanged = 0;
 };
 
 // `history`: the renderer's phase 1c - a copy the ledger says is not worth leaving unmade (worth_deferring) is made
@@ -118,6 +123,25 @@ std::vector<std::uint64_t> elided(const std::vector<Event>& ev, Mutant m, Stats*
                 ledger.defer(a, base_of(e.b), 0, make, drop);
                 ++s.deferred;
                 break;
+            case kExchange: {
+                // A pass that copies a into b: with neither in the ledger the two change places, and what a holds from then on
+                // is a pending copy the other way. Else it is drawn: a sampled, b overwritten whole.
+                const std::uint64_t b = base_of(e.b);
+                if ((ledger.is_src(a) || ledger.is_dst(a) || ledger.is_src(b) || ledger.is_dst(b)) && m != kExchangeAnyway) {
+                    const std::uint64_t r = ledger.redirect(a);
+                    const std::uint64_t read = phys[image_of(r ? r : a)];
+                    ledger.touch(b, copy_elide::kOverwrite, make, drop);
+                    phys[e.b] = read;
+                    break;
+                }
+                std::swap(phys[e.a], phys[e.b]);
+                if (m != kExchangeUntold) {
+                    ledger.defer(b, a, 0, make, drop);
+                    ++s.deferred;
+                }
+                ++s.exchanged;
+                break;
+            }
             case kSample: {
                 const std::uint64_t r = m == kSkipRedirect ? 0 : ledger.redirect(a);
                 if (r) ++s.redirected;
@@ -158,7 +182,7 @@ std::vector<std::uint64_t> elided(const std::vector<Event>& ev, Mutant m, Stats*
 void random_runs() {
     std::mt19937 rng(20261030);
     Stats total;
-    int caught[5] = {};
+    int caught[kMutants] = {};
     const int runs = 4000;
     for (int r = 0; r < runs; ++r) {
         const std::vector<Event> ev = random_events(rng, 60 + r % 80);
@@ -173,21 +197,23 @@ void random_runs() {
         total.dropped += s.dropped;
         total.redirected += s.redirected;
         total.deferred += s.deferred;
-        for (int m = kSkipSrcWrite; m <= kSkipRedirect; ++m) {
+        total.exchanged += s.exchanged;
+        for (int m = kSkipSrcWrite; m < kMutants; ++m) {
             if (elided(ev, static_cast<Mutant>(m)) != want) ++caught[m];
         }
     }
     // Every copy is either made or dropped or still pending at the end.
     CHECK(total.made + total.dropped <= total.deferred);
-    CHECK(total.dropped > 0 && total.redirected > 0 && total.made > 0 && total.asked > 0);
-    std::printf("random: %d runs, %llu copies left unmade, %llu made later, %llu never made, %llu reads redirected; with the history, "
-                "%llu made where asked\n",
-                runs, static_cast<unsigned long long>(total.deferred), static_cast<unsigned long long>(total.made),
-                static_cast<unsigned long long>(total.dropped), static_cast<unsigned long long>(total.redirected),
-                static_cast<unsigned long long>(total.asked));
-    const char* const names[5] = {"", "a source write that skips the ledger", "a partial write taken for a whole one",
-                                  "a readback that skips the ledger", "a sampled read bound without asking"};
-    for (int m = kSkipSrcWrite; m <= kSkipRedirect; ++m) {
+    CHECK(total.dropped > 0 && total.redirected > 0 && total.made > 0 && total.asked > 0 && total.exchanged > 0);
+    std::printf("random: %d runs, %llu copies left unmade (%llu of them by exchanged images), %llu made later, %llu never made, %llu reads "
+                "redirected; with the history, %llu made where asked\n",
+                runs, static_cast<unsigned long long>(total.deferred), static_cast<unsigned long long>(total.exchanged),
+                static_cast<unsigned long long>(total.made), static_cast<unsigned long long>(total.dropped),
+                static_cast<unsigned long long>(total.redirected), static_cast<unsigned long long>(total.asked));
+    const char* const names[kMutants] = {"", "a source write that skips the ledger", "a partial write taken for a whole one",
+                                         "a readback that skips the ledger", "a sampled read bound without asking",
+                                         "images the ledger knows exchanged", "an exchange the ledger is not told of"};
+    for (int m = kSkipSrcWrite; m < kMutants; ++m) {
         std::printf("mutant %d (%s): caught in %d of %d runs\n", m, names[m], caught[m], runs);
         CHECK(caught[m] > 0);
     }
@@ -262,6 +288,27 @@ void cases() {
         l.defer(S, D, 0, make, drop);
         l.touch(S, copy_elide::kRetire, make, drop);
         CHECK(made == 3 && ends.back() == copy_elide::kEndSrcRetire);
+    }
+    {
+        // The last pass left undrawn, frame after frame (render.cpp screen_copy_locked): the picture's target P and the display
+        // buffers S, D and E in turn. After each exchange P is read from the display buffer; the next frame clears P whole, so
+        // nothing is ever made, and the pair stays worth leaving unmade.
+        made = dropped = 0;
+        ends.clear();
+        Ledger l;
+        const std::uint64_t P = base_of(3), shown[3] = {S, D, E};
+        for (int frame = 0; frame < 12; ++frame) {
+            l.touch(P, copy_elide::kOverwrite, make, drop);  // its clear
+            l.touch(P, copy_elide::kWrite, make, drop);      // the picture and the interface drawn
+            const std::uint64_t to = shown[frame % 3];
+            CHECK(!l.is_src(P) && !l.is_dst(P) && !l.is_src(to) && !l.is_dst(to) && l.worth_deferring(to, P));
+            l.defer(to, P, 0, make, drop);
+            CHECK(l.redirect(P) == to && l.redirect(to) == 0);
+        }
+        CHECK(made == 0 && dropped == 11 && l.size() == 1);
+        // A frame that is not cleared, only drawn into: the copy made first.
+        l.touch(P, copy_elide::kWrite, make, drop);
+        CHECK(made == 1 && ends.back() == copy_elide::kEndDstWrite && !l.live());
     }
     {
         // The limit makes the oldest; a flush makes the rest.

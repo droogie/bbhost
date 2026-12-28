@@ -14,7 +14,8 @@
 //   - the display buffer's address noted (+0x350, from the buffer's Gnm
 //     render target, the swap chain's buffers at +0, 0x2c bytes each);
 //   - the output merger's end of frame and the copy to the display buffer
-//     (0x2ad1eb0, 0x2ab6cb0);
+//     (0x2ad1eb0, 0x2ab6cb0), which takes the picture through the brightness
+//     table; ours says where that lies while it runs (present.h);
 //   - the frame's last segment submitted with the flip
 //     (gx_command_buffer_flip, decomp/gx/command_list.cpp) - flip mode 2
 //     (immediate) for a sync interval of 0, 1 (on the vblank) otherwise, the
@@ -31,6 +32,8 @@
 // point a frame ends (docs/modding.md). Leaves: the game's calls - VideoOut's
 // and the kernel's imports among them, which switch to the host's FS
 // themselves - in the game's order.
+#include "decomp/gx/present.h"
+
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
 
@@ -56,6 +59,7 @@ constexpr u64 kInFlight = 0x328;    // u32: display buffers, flips in flight at 
 constexpr u64 kCopyState = 0x348;   // what the copy to the display buffer keeps
 constexpr u64 kDisplayAddress = 0x350;
 constexpr u64 kCopyTarget = 0x380;
+constexpr u64 kBrightness = 0x3b8;  // float[1025][3], as SetGammaRamp (0x2ad6b20) last had it
 constexpr u64 kFrameState = 0x33d0;
 constexpr u64 kRenderThread = 0xb718;  // of the context: the thread it records on
 // VideoOut's flip status (SceVideoOutFlipStatus, 0x40 bytes): the last completed flip's argument at +0x18.
@@ -83,6 +87,8 @@ u64 self() { return game_function<Self>(kPthreadSelf)(); }
 
 }  // namespace
 
+std::uint64_t g_gx_present_table = 0;
+
 // gx_swap_chain_present_frame(swap chain, frame state, sync interval).
 DECOMP_LEAF u32 gx_swap_chain_present_frame(u64 sc, u64 frame, u32 sync) {
     const u64 buffers = load<u32>(sc + kInFlight);
@@ -109,7 +115,9 @@ DECOMP_LEAF u32 gx_swap_chain_present_frame(u64 sc, u64 frame, u32 sync) {
         const u64 shown = static_cast<u64>(flips % static_cast<s64>(buffers));
         store<u64>(sc + kDisplayAddress, static_cast<u64>(load<u32>(sc + shown * 0x2c)) << 8);
         game_function<Three>(kEndOfFrame)(ctx + 0xb558, ctx, frame);
+        g_gx_present_table = MUTANT(4) ? 0 : sc + kBrightness;
         game_function<Four>(kCopyToDisplay)(ctx, sc + kCopyState, frame + 0x18, sc + kCopyTarget);
+        if (!MUTANT(5)) g_gx_present_table = 0;
         const u64 mode = MUTANT(2) ? 1 : 1 + (sync < 1 ? 1 : 0);
         const u32 r = static_cast<u32>(game_function<Five>(kFlip)(ctx + 0x10, load<u32>(sc + kVideoOut), buffer, mode, load<u64>(sc + kFlips)));
         if (r) return r;
