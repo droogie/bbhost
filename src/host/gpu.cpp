@@ -1,6 +1,7 @@
 #include "core/config.h"
 #include "core/profile.h"
 #include "core/host_clock.h"
+#include "core/linux_vm.h"
 #include "core/paced_file.h"
 #include "core/portable.h"
 #include "core/access_watch.h"
@@ -648,6 +649,10 @@ VkResult host_span(Chunk& c, void* ptr, std::uint64_t size) {
     mai.pNext = &flags;
     mai.allocationSize = size;
     mai.memoryTypeIndex = type;
+#if !defined(_WIN32)
+    // Kernel 7.3 pins unfaulted pages quadratically.
+    linux_vm_populate(ptr, size);
+#endif
     MemOwner own_mem("guest memory imports");
     if (g_import_heap.load(std::memory_order_relaxed) < 0)
         g_import_heap.store(static_cast<int>(g.mem_props.memoryTypes[type].heapIndex), std::memory_order_relaxed);
