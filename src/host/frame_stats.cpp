@@ -145,7 +145,8 @@ void log_detail(const GpuStats& was, const GpuStats& now, const std::vector<doub
         host_log("frame detail: dispatches %llu: lifted %llu, translated %llu", static_cast<unsigned long long>(n),
                  static_cast<unsigned long long>(lifted), static_cast<unsigned long long>(n - lifted));
     }
-    if (const std::string line = draw_runs::lately(); !line.empty()) host_log("frame detail: %s", line.c_str());
+    for (const std::string& line : {draw_runs::lately(), host_gpu_card_limit_report(false)})
+        if (!line.empty()) host_log("frame detail: %s", line.c_str());
     constexpr std::size_t kPerLine = 100;  // 100 x " 16.67": well inside host_log's 1 KiB
     for (std::size_t at = 0; at < intervals_ms.size(); at += kPerLine) {
         std::string line;

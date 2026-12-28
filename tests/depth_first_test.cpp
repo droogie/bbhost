@@ -340,13 +340,20 @@ void by_hand() {
 }
 
 void modes() {
-    CHECK(mode_for(nullptr, true, true) == kOn && mode_for("", true, true) == kOn, "unset, AMD's integrated GPUs have it on");
-    CHECK(mode_for(nullptr, true, false) == kOff && mode_for(nullptr, false, true) == kOff && mode_for("", false, false) == kOff, "and no other");
+    constexpr std::int64_t kIntel = 0x8086, kNotKnown = -1;
+    for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
+        CHECK(mode_for(unset, true, false, kAmd) == kOn, "unset, AMD's integrated GPUs have it on");
+        CHECK(mode_for(unset, true, false, kNvidia) == kOff && mode_for(unset, true, false, kIntel) == kOff, "and no other integrated one");
+        CHECK(mode_for(unset, false, true, kAmd) == kByLimit && mode_for(unset, false, true, kNvidia) == kByLimit, "AMD's and NVIDIA's cards while they are the limit");
+        CHECK(mode_for(unset, false, true, kIntel) == kOff && mode_for(unset, false, true, kNotKnown) == kOff, "and no other card");
+        CHECK(mode_for(unset, false, false, kAmd) == kOff && mode_for(unset, false, false, kNvidia) == kOff, "nor what is neither");
+    }
     for (const bool integrated : {false, true}) {
-        for (const bool amd : {false, true}) {
-            CHECK(mode_for("0", integrated, amd) == kOff && mode_for("1", integrated, amd) == kOn, "0 and 1 say it for any");
-            CHECK(mode_for("compare", integrated, amd) == kCompare && mode_for("2", integrated, amd) == kCompare, "and so does compare");
-            CHECK(mode_for("no", integrated, amd) == kOff, "anything else is off");
+        for (const std::int64_t vendor : {kAmd, kNvidia, kIntel, kNotKnown}) {
+            const bool card = !integrated;
+            CHECK(mode_for("0", integrated, card, vendor) == kOff && mode_for("1", integrated, card, vendor) == kOn, "0 and 1 say it for any");
+            CHECK(mode_for("compare", integrated, card, vendor) == kCompare && mode_for("2", integrated, card, vendor) == kCompare, "and so does compare");
+            CHECK(mode_for("no", integrated, card, vendor) == kOff, "anything else is off");
         }
     }
 }

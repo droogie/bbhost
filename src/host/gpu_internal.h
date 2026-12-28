@@ -638,8 +638,15 @@ struct Gpu {
     PFN_vkCmdDrawMultiIndexedEXT cmd_draw_multi_indexed = nullptr;
     // The main geometry pass's walls drawn first, by their depth alone (host/depth_first.h; BBHOST_DEPTH_FIRST): its Mode.
     int depth_first = 0;
-    // Whether a draw of the world's meshes is asked which of its triangles are where, for either.
+    // Whether a draw of the world's meshes may be asked which of its triangles are where, for either.
     bool asks_meshes() const { return mesh_runs || depth_first; }
+    // On a graphics card only while it is what the frame rate waits for: whether that goes for the one and for the other, and
+    // whether it is now (host/card_limit.cpp). A draw may find it changed in the middle of a pass: the pass takes no more walls
+    // from there on.
+    bool runs_by_limit = false, walls_by_limit = false;
+    std::atomic<bool> card_limit{false};
+    bool cuts_now() const { return mesh_runs && (!runs_by_limit || card_limit.load(std::memory_order_relaxed)); }
+    bool walls_now() const { return depth_first && (!walls_by_limit || card_limit.load(std::memory_order_relaxed)); }
     // VK_EXT_depth_clip_control (BBHOST_GL_CLIP_SPACE=0 turns it off): a draw
     // in GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear) clips z
     // at -w as the PS4 does, not at 0 (GfxFixedState::gl_clip_space).
@@ -3804,6 +3811,14 @@ void record_draw_call(VkCommandBuffer cmd, const DrawCall& call, const VkViewpor
 // the report's line on all of them, empty before the first.
 void record_left_out(VkCommandBuffer cmd, const DrawCall& call, const VkViewport* viewport);
 std::string left_out_report();
+// Whether the graphics card is what the frame rate waits for (host/card_limit.cpp): the device has a saving that goes by it;
+// and a submission of the renderer's is about to go to the queue, with everything up to the timeline's value `before` handed
+// over ahead of it.
+void card_limit_start();
+// BBHOST_TEST_CARD_LIMIT, or -1: 0 and 1 are taken for the answer, the signs counted all the same, and with a higher number it
+// changes every so many frames, wherever the thread that draws is, for the savings' checks too.
+int card_limit_told();
+void card_limit_submits(std::uint64_t before);
 // Native+ HDR: the draw again with `second` bound, then `restore` (DrawCmds::second_draw).
 void record_second_draw(VkCommandBuffer cmd, VkPipeline second, VkPipeline restore, const DrawCall& call);
 

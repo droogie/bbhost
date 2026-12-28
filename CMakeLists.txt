@@ -462,7 +462,7 @@ if(Vulkan_FOUND)
                                 src/host/nativeplus.cpp
                                 src/host/copy_census.cpp src/host/copy_compare.cpp src/host/post_tiles.cpp src/host/glow_regions.cpp src/host/merge_draws.cpp src/host/grading_table.cpp src/host/motion_tiles.cpp src/host/front_compare.cpp src/host/mw_copies.cpp
                                 src/host/vertex_affine.cpp src/host/recipe_table.cpp src/host/mesh_runs.cpp src/host/mesh_table.cpp
-                               src/host/mesh_thread.cpp src/host/home_bytes.cpp src/host/draw_runs.cpp src/host/draw_runs_check.cpp
+                               src/host/mesh_thread.cpp src/host/home_bytes.cpp src/host/draw_runs.cpp src/host/draw_runs_check.cpp src/host/card_limit.cpp
                                 src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
   target_link_libraries(bbhost PRIVATE Vulkan::Vulkan gcn replay_common)
   # FSR 4 on Linux through AMD's own Windows DLLs (host/pe_loader.h; experimental, off unless
@@ -2237,6 +2237,10 @@ if(UNIX)
     add_executable(depth_first_test tests/depth_first_test.cpp)
     target_include_directories(depth_first_test PRIVATE src)
     add_test(NAME depth_first_test COMMAND depth_first_test)
+    # Whether a graphics card is what the frame rate waits for (host/card_limit.h): cards and processors of any speed acted out.
+    add_executable(card_limit_test tests/card_limit_test.cpp)
+    target_include_directories(card_limit_test PRIVATE src)
+    add_test(NAME card_limit_test COMMAND card_limit_test)
     # A pixel shader given the colour of the copy drawn before it (host/merge_draws.h).
     add_executable(merge_draws_test tests/merge_draws_test.cpp src/host/merge_draws.cpp)
     target_include_directories(merge_draws_test PRIVATE src)

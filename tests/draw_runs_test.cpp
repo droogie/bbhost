@@ -746,15 +746,19 @@ void pieces() {
     }
 }
 
-// Who cuts the meshes: the switch on any device, and without it an integrated GPU.
+// Who cuts the meshes: the switch on any device, and without it an integrated GPU, and a graphics card while it is the limit.
 void modes() {
     using draw_runs::mode_for;
     for (const bool integrated : {false, true}) {
-        CHECK(mode_for("0", integrated) == 0);
-        CHECK(mode_for("1", integrated) == 1);
-        CHECK(mode_for("2", integrated) == 2);
-        CHECK(mode_for("x", integrated) == 0);
-        CHECK(mode_for(nullptr, integrated) == (integrated ? 1 : 0) && mode_for("", integrated) == (integrated ? 1 : 0));
+        const bool card = !integrated;
+        CHECK(mode_for("0", integrated, card) == 0 && mode_for("0", false, false) == 0);
+        CHECK(mode_for("1", integrated, card) == 1 && mode_for("1", false, false) == 1);
+        CHECK(mode_for("2", integrated, card) == 2 && mode_for("2", false, false) == 2);
+        CHECK(mode_for("x", integrated, card) == 0);
+        for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
+            CHECK(mode_for(unset, integrated, card) == (integrated ? 1 : draw_runs::kByLimit));
+            CHECK(mode_for(unset, false, false) == 0);  // (a software driver)
+        }
     }
 }
 

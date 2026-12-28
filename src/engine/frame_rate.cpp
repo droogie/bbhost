@@ -2299,6 +2299,7 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
             return !(e && e[0] == '0');
         }();
         host_gpu_recorder_paced(steady_recorder_rest ? waited_ns : rest_ns, cap_fps, loading_screen_up());
+        host_gpu_frame_paced(waited_ns, loading_screen_up(), fg_generating());
         g_fast_target = false;
         host_fps_frame_start();  // the FPS counter: the frame starts as the limiter lets it go (host/window.h)
         hle_gnm_tl_main_frame();  // BBHOST_FLIP_TIMELINE=2: when each frame began (hle/gnm.cpp)

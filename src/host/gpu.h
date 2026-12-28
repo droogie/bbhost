@@ -520,6 +520,11 @@ bool host_gpu_recorder_ns(std::uint64_t* replay_ns, std::uint64_t* spin_ns);
 // The main loop's frame limiter, once a frame (engine/frame_rate.cpp): how long it waited, the rate it held the frame to
 // and whether a loading screen is up - the recorder's rest at a frame cap (host/recorder_rest.h, BBHOST_RECORDER_REST).
 void host_gpu_recorder_paced(std::uint64_t wait_ns, float cap_fps, bool loading);
+// And whether frames are generated between the game's: what a graphics card is spared while it is the limit
+// (host/card_limit.h).
+void host_gpu_frame_paced(std::uint64_t wait_ns, bool loading, bool generating);
+// In how many frames it was, in the run so far (`all`) or since the last time; empty where nothing goes by it.
+std::string host_gpu_card_limit_report(bool all);
 // A test's (engine/frame_rate.cpp BBHOST_STEADY_AB with BBHOST_AB_WHAT=recorder_rest): the recorder rests always (1),
 // never (0), or by its rule again (-1), from the next frame paced.
 void host_gpu_recorder_test_rest(int rest);

@@ -14671,7 +14671,7 @@ void clear_colours_locked(ColourClear (&c)[8], std::uint32_t n) {
 }
 
 // The main geometry pass, whose walls go first (BBHOST_DEPTH_FIRST, host/depth_first.h): no other draws into so many targets.
-bool walls_go_first(const DrawState& s) { return g.depth_first && s.color[5] && s.depth && s.pass_layers == 1; }
+bool walls_go_first(const DrawState& s) { return g.walls_now() && s.color[5] && s.depth && s.pass_layers == 1; }
 // Whether the recording can be cut ahead of it, once: with the draw that begins it going on in a packet behind the cut.
 bool can_cut_for_walls_locked() {
     const DrawCmds* const c = DrawCmds::open();
@@ -16613,6 +16613,7 @@ void render_report() {
     cb_proof::report();
     cb_census::report();
     if (g.mesh_runs) mesh_runs_report();
+    if (const std::string line = host_gpu_card_limit_report(true); !line.empty()) host_log("render: %s", line.c_str());
     if (g.cb_uniform_dwords) {
         const auto [uniform_draws, uniform_bindings] = uniform_counts_sum();
         host_log("render: constant buffers as uniform buffers: %llu draws pushed %llu of them; %llu copied onto the %llu-byte step from "
@@ -28880,7 +28881,7 @@ __attribute__((noinline)) void cut_draw(DrawCall& call, const GpuDraw& d, const 
         front->ranges = cut.front.data();
         front->nranges = static_cast<std::uint32_t>(cut.front.size());
     }
-    if (!less || !g.mesh_runs) return;
+    if (!less || !g.cuts_now()) return;
     call.cut = true;
     call.nranges = static_cast<std::uint32_t>(cut.ranges.size());
     call.ranges = cut.ranges.data();
@@ -30861,7 +30862,7 @@ static bool draw_impl(const GpuDraw& d) {
     // What of a world mesh is off the screen is left out (host/draw_runs.h): asked of the draw below, with what its vertex
     // stage's constant buffers are bound with; null: the draw does not ask. And the buffer its indices are bound from.
     static thread_local draw_runs::Source t_run_sources[draw_runs::kMostBuffers];
-    draw_runs::Source* run_sources = g.asks_meshes() && use_vertex_input && !(part && !run->list) && runs_asked(s, d) ? t_run_sources : nullptr;
+    draw_runs::Source* run_sources = (g.cuts_now() || g.walls_now()) && use_vertex_input && !(part && !run->list) && runs_asked(s, d) ? t_run_sources : nullptr;
     std::uint32_t run_indices = 0;
     bool camera_draw = false;  // its vertex stage reads the camera's view block (the upscaler's jitter)
     GfxPipeline* capturing = nullptr;   // the variant a draw of the characters' capture binds, given its place as captured_order

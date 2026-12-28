@@ -37,12 +37,17 @@
 namespace gpu::depth_first {
 
 // BBHOST_DEPTH_FIRST (`env`): 0 as the game draws, 1 the walls first, "compare" the pass drawn both ways and compared. Unset,
-// AMD's integrated GPUs draw them first, the ones it has been compared and measured on under Linux (a Steam Deck) and under
-// Windows (a Radeon 680M), and the others as the game does.
-enum Mode : int { kOff, kOn, kCompare };
-inline int mode_for(const char* env, bool integrated, bool amd) {
+// it goes by the device. Whether a wall's depth comes out the same both times is the driver's doing, so only the makers it has
+// been compared on have it: AMD under Linux (a Steam Deck) and Windows (a Radeon 680M), NVIDIA under both (an RTX 4070 and an
+// RTX 3070 Ti). On Mesa's software driver it doesn't: at one place in the Cathedral Ward some 250 pixels of a pass come out
+// otherwise. An integrated GPU draws the walls first, a graphics card (`card`) while it is what the frame rate waits for
+// (host/card_limit.h), and anything else as the game does.
+enum Mode : int { kOff, kOn, kCompare, kByLimit };
+constexpr std::int64_t kAmd = 0x1002, kNvidia = 0x10de;  // `vendor`, the PCI ids
+inline int mode_for(const char* env, bool integrated, bool card, std::int64_t vendor) {
     if (env && *env) return std::strcmp(env, "compare") == 0 || env[0] == '2' ? kCompare : env[0] == '1' ? kOn : kOff;
-    return integrated && amd ? kOn : kOff;
+    if (integrated) return vendor == kAmd ? kOn : kOff;
+    return card && (vendor == kAmd || vendor == kNvidia) ? kByLimit : kOff;
 }
 
 // What a fragment that passes its draw's tests may change in its pixel, and of that, what it leaves nothing of.

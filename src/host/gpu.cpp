@@ -384,6 +384,7 @@ void submit_job_now(const SubmitJob& job) {
         si.pSignalSemaphores = &job.signal;
     }
     tl.add(si, job.serial);
+    if (job.serial != ~0ull) card_limit_submits(g_stream_submitted.load(std::memory_order_relaxed));
     VkResult r;
     {
         slow_calls::Scope timed(kSubmitLockSite);
@@ -474,6 +475,7 @@ void submit_jobs_merged(const SubmitJob* jobs, std::uint32_t n) {
     SubmitWaits waits;
     waits.set(si, tl.wait_values, first.wait, first.wait_stage, first.wait_value, ring);
     tl.add(si, last.serial);
+    card_limit_submits(g_stream_submitted.load(std::memory_order_relaxed));
     VkResult r;
     std::uint32_t fences = 0;
     {
@@ -6046,9 +6048,16 @@ bool start_locked() {
             one_call = qm.multiDraw && pm.maxMultiDrawCount >= draw_runs::kMostRanges && !(e && e[0] == '0');
         }
         const bool integrated = memory_policy::is_integrated(host_gpu_memory_policy().device);
-        g.mesh_runs = draw_runs::mode_for(std::getenv("BBHOST_MESH_RUNS"), integrated);
+        const bool card = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        g.mesh_runs = draw_runs::mode_for(std::getenv("BBHOST_MESH_RUNS"), integrated, card);
+        if ((g.runs_by_limit = g.mesh_runs == draw_runs::kByLimit)) g.mesh_runs = 1;
         // And the walls of the pass they are drawn in ahead of it, by their depth alone (BBHOST_DEPTH_FIRST=0|1, =compare checked).
-        g.depth_first = depth_first::mode_for(std::getenv("BBHOST_DEPTH_FIRST"), integrated, g_vendor.load() == 0x1002);
+        g.depth_first = depth_first::mode_for(std::getenv("BBHOST_DEPTH_FIRST"), integrated, card, g_vendor.load());
+        if ((g.walls_by_limit = g.depth_first == depth_first::kByLimit)) g.depth_first = depth_first::kOn;
+        if (card_limit_told() > 1) {
+            g.runs_by_limit = g.mesh_runs != 0;
+            g.walls_by_limit = g.depth_first != depth_first::kOff;
+        }
         multi_draw = g.asks_meshes() && one_call;
         // GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear: z clipped at
         // -w, not 0 - the point lights' cube shadows' casters): VK_EXT_depth_clip_control's
@@ -6748,7 +6757,8 @@ bool start_locked() {
     if (g.mesh_runs) {
         const char* const e = std::getenv("BBHOST_MESH_RUNS");
         host_log("gpu: the world's meshes drawn without what of them is off the screen (%s), the rest of one %s",
-                 !(e && *e)         ? "the default on this GPU; BBHOST_MESH_RUNS=0 draws them whole"
+                 g.runs_by_limit    ? "while the card is what the frame rate waits for; BBHOST_MESH_RUNS=0 never, =1 always"
+                 : !(e && *e)       ? "the default on this GPU; BBHOST_MESH_RUNS=0 draws them whole"
                  : g.mesh_runs == 2 ? "BBHOST_MESH_RUNS=2: and checked"
                                     : "BBHOST_MESH_RUNS=1",
                  g.cmd_draw_multi_indexed ? "in one call (VK_EXT_multi_draw)" : "in a call a range (no VK_EXT_multi_draw, or BBHOST_MULTI_DRAW=0)");
@@ -6756,7 +6766,8 @@ bool start_locked() {
     if (g.depth_first) {
         const char* const e = std::getenv("BBHOST_DEPTH_FIRST");
         host_log("gpu: the main geometry pass's walls first, by their depth alone (%s)",
-                 !(e && *e)                               ? "the default on this GPU; BBHOST_DEPTH_FIRST=0 draws the pass as it comes"
+                 g.walls_by_limit                         ? "while the card is what the frame rate waits for; BBHOST_DEPTH_FIRST=0 never, =1 always"
+                 : !(e && *e)                             ? "the default on this GPU; BBHOST_DEPTH_FIRST=0 draws the pass as it comes"
                  : g.depth_first == depth_first::kCompare ? "BBHOST_DEPTH_FIRST=compare: and compared with the pass as it comes"
                                                           : "BBHOST_DEPTH_FIRST=1");
     }
@@ -7191,6 +7202,7 @@ bool start_locked() {
     // default) - those cores sat idle with every other GPU-feeding thread kept off them. They go back, before the
     // submission thread starts.
     if (const char* why = host_gpu_run_commit_never()) host_thread_drop_run_workers(why);
+    if (g.runs_by_limit || g.walls_by_limit) card_limit_start();
     start_submit_thread();
     start_hang_watchdog();
     start_memory_reserve();
@@ -11746,6 +11758,7 @@ void submit_locked() {
         const std::uint64_t ring = rings_xfer_cmd && rings_xfer_submit(&rings_xfer_cmd, 1, rings_wait) ? rings_wait : 0;
         waits.set(si, tl.wait_values, bind.sem, bind_stage, bind.value, ring);
         tl.add(si, cur.serial);
+        card_limit_submits(g_stream_submitted.load(std::memory_order_relaxed));
         VkResult r;
         {
             slow_calls::Scope timed(kSubmitInPlaceSite);

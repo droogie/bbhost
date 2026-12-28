@@ -19,14 +19,16 @@ struct BufferEntry;
 
 namespace draw_runs {
 
-// How a run draws the world's meshes: 0 whole, as the game does; 1 cut; 2 cut and checked (draw_runs_check.cpp).
+// How a run draws the world's meshes: 0 whole, as the game does; 1 cut; 2 cut and checked (draw_runs_check.cpp); 3 cut while
+// the graphics card is what the frame rate waits for (host/card_limit.h).
 //
 // BBHOST_MESH_RUNS (`env`) says it for any device. Unset, an integrated GPU cuts them. Uncapped that made 1.8 to 5.1% more
 // frames on a Steam Deck at 1280x800, and 2.4 to 5.1% on a Radeon 680M under Windows, whose driver wants a call for each run
-// (no VK_EXT_multi_draw). A graphics card draws them whole: at 3840x2160 an RTX 3070 Ti gained nothing outside the noise.
-constexpr int mode_for(const char* env, bool integrated) {
+// (no VK_EXT_multi_draw). A graphics card (`card`) cuts them while it is the limit; anything else draws them whole.
+constexpr int kByLimit = 3;
+constexpr int mode_for(const char* env, bool integrated, bool card) {
     if (env && *env) return *env == '1' ? 1 : *env == '2' ? 2 : 0;
-    return integrated ? 1 : 0;
+    return integrated ? 1 : card ? kByLimit : 0;
 }
 
 // Where the bytes of a constant buffer are for the CPU.
