@@ -116,6 +116,7 @@ bool cut(const Draw& d, Cut& out) {
     mesh.base = d.base;
     const mesh_runs::Mesh* const runs = mesh_table::find(mesh);
     if (!runs) return whole(kMesh);
+    mesh_runs::fetch(*runs);
 
     Buffer bytes[kMostBuffers];
     for (std::uint32_t m = r->buffers; m; m &= m - 1) {
@@ -144,9 +145,7 @@ bool cut(const Draw& d, Cut& out) {
                 for (float& w : m.at[3]) w *= mutant() == 1 ? 0.8f : 0.99f;
             if (!vertex_affine::planes(m, runs->reach, sides[k])) return whole(kNumbers);
         }
-        const std::size_t before = out.ranges.size();
-        mesh_runs::keep(*runs, sides, d.base, instance, out.ranges);
-        if (d.wall > 0) mesh_runs::walls(*runs, surfaces, d.wall, out.ranges.data() + before, out.ranges.size() - before, out.front);
+        mesh_runs::choose(*runs, sides, surfaces, d.wall, d.base, instance, out.ranges, d.wall > 0 ? &out.front : nullptr);
     }
     if (out.front.size() > kMostRanges) out.front.clear();
     if (!out.front.empty()) {

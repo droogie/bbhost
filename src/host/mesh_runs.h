@@ -21,6 +21,7 @@ namespace mesh_runs {
 
 constexpr std::uint32_t kRun = 128;       // triangles
 constexpr std::uint32_t kMostParts = 64;  // a mesh of more is drawn whole
+constexpr std::size_t kFetched = 1280;    // bytes fetch() asks for: the first 32 runs' (the processor sees where it goes from there)
 
 // Where a vertex's element holds its part: of the `bytes` bytes at `byte`, the lowest first, `bits` bits from bit `shift`.
 struct Field {
@@ -60,12 +61,17 @@ struct Piece {  // what one part has in one run
     // times its a. How much surface a run turns to the screen, from wherever it is seen, comes out of these four (pixels()).
     float cross[3], off;
 };
+// The pieces of eight runs of a mesh of one part, each of their numbers side by side, for choose().
+struct alignas(64) Eight {
+    float middle[3][8], half[3][8], cross[3][8], off[8];
+};
 struct Mesh {
     std::uint32_t triangles = 0;
     float reach[3] = {};                    // no box goes farther from 0 along x, y and z
     std::vector<std::uint32_t> parts;       // the numbers its vertices name
     std::vector<vertex_affine::Box> whole;  // the box around all that each of them has
     std::vector<Piece> pieces;              // by run
+    std::vector<Eight> eights;              // the same of a mesh of one part, whose run k has piece k alone; 0 behind the last. Else none
 };
 // Null, or why the mesh has to be drawn whole.
 const char* make(const Source& s, Mesh& out);
@@ -109,5 +115,16 @@ inline float pixels(const Piece& p, const Surface& s) {
 // Of the `n` ranges keep() gave for one instance, the runs that fill at least `least` pixels a triangle, in order and
 // neighbours as one, put behind what `out` holds. surfaces[k]: of parts[k].
 void walls(const Mesh& m, const Surface* surfaces, float least, const Range* kept, std::size_t n, std::vector<Range>& out);
+
+// keep() and walls() in one, to the same ranges, the walls' put behind what `front` holds; null: keep() alone, and `surfaces` and
+// `least` (above 0) are not looked at. Of a mesh of one part, as nearly all of the game's are, eight runs are asked about at a time.
+void choose(const Mesh& m, const vertex_affine::Planes* planes, const Surface* surfaces, float least, std::int32_t base, std::uint32_t instance,
+            std::vector<Range>& out, std::vector<Range>* front);
+// The mesh's numbers on their way to the processor, for a choose() soon to come.
+inline void fetch(const Mesh& m) {
+    const char* const at = reinterpret_cast<const char*>(m.eights.data());
+    const std::size_t bytes = m.eights.size() * sizeof(Eight);
+    for (std::size_t k = 0; k < bytes && k < kFetched; k += 64) __builtin_prefetch(at + k);
+}
 
 }  // namespace mesh_runs
