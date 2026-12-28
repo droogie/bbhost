@@ -611,8 +611,8 @@ void trace_mark(std::uint32_t value) {  // a draw or dispatch with its marker, r
     }
 }
 // Which ops between draws get the front end's word (host/gpu_markers.h): those where the front end stops or the pass
-// changes - barriers, pass ends and begins, the host's own dispatches, the presenter's command
-// buffer. Every op is noted all the same. The front end runs on past the others until such an op, so the word it
+// changes - barriers, pass ends and begins, the host's own dispatches. (The presenter's command buffer has a word of its
+// own.) Every op is noted all the same. The front end runs on past the others until such an op, so the word it
 // leaves at a loss is one of these as a rule, and the loss report lists the ops after it that had none. What that
 // gives up: where the front end itself was held between two of them (a full queue ahead of it), which a word on every
 // op would show. BBHOST_GPU_MARKER_OPS=all writes it before every op, for that, at a cost: on NVIDIA's GPUs a word
@@ -632,7 +632,6 @@ bool word_on(Op kind) {
     case Op::kBeginRendering:
     case Op::kDispatch:
     case Op::kDispatchIndirect:
-    case Op::kForeignSubmit:
     case Op::kMarkerWindow: return true;
     default: return false;
     }
@@ -1907,14 +1906,15 @@ int recorder_note_buffers(const gpu_markers::Note& n, NoteBuffer (&out)[2]) {
     }
 }
 
-// The last op number given to an op with the front end's word (host/gpu_markers.h, word_on), 0 before any.
+// The last op number given to an op of the stream with the front end's word (host/gpu_markers.h, word_on), 0 before any.
 std::uint32_t recorder_last_op_note() {
     std::lock_guard<std::mutex> lk(g_op_notes_mu);
     std::uint32_t seq = g_op_notes.last;
     for (std::uint32_t steps = 0; seq && steps < 4096; --seq, ++steps) {
         const gpu_markers::Note* n = g_op_notes.find(seq);
         if (!n) break;
-        if (word_on(static_cast<Op>(n->kind))) return seq;
+        const Op kind = static_cast<Op>(n->kind);
+        if (kind != Op::kForeignSubmit && word_on(kind)) return seq;
     }
     return 0;
 }

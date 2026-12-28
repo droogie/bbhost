@@ -3400,13 +3400,14 @@ void gpu_write_markers(VkCommandBuffer cmd, std::uint32_t value);
 // The word between the draws (host/gpu_markers.h): the top-of-pipe marker
 // before an op the recorder replays between draws - one where the front end
 // stops or the pass changes, or any with BBHOST_GPU_MARKER_OPS=all - with its
-// sequence number. The recorder's replay writes it while the markers are on.
-void gpu_write_op_marker(VkCommandBuffer cmd, std::uint32_t seq);
+// sequence number. The recorder's replay writes it while the markers are on
+// (`word`: the presenter has one of its own).
+void gpu_write_op_marker(VkCommandBuffer cmd, std::uint32_t seq, std::uint32_t word = gpu_markers::kOpReached);
 // The recorder's note of op `seq` (host/gpu_markers.h), as one line: its
 // kind, its words and the draw or dispatch replayed before it; "" when the
 // ring has moved past it, or its lock stayed busy (it is only tried).
 std::string recorder_op_note_text(std::uint32_t seq);
-// The last op number given to an op with the front end's word, 0 before any.
+// The last op number given to an op of the stream with the front end's word, 0 before any.
 std::uint32_t recorder_last_op_note();
 // The ops around the front end's word as a device-loss report reads them,
 // copied out of the recorder's notes (whose lock is only tried, never waited
@@ -3447,8 +3448,8 @@ int recorder_note_buffers(const gpu_markers::Note& n, NoteBuffer (&out)[2]);
 // A device-loss report of the words as they would read (host/gpu_markers.h): the started, finished and op words given,
 // not the marker buffer's - the loss report's own reading of them (report_checkpoints), or a test's.
 // `locked`: the caller holds the renderer's lock (every loss path does); otherwise it is only tried, for the
-// buffers' memory.
-void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uint32_t reached, bool locked);
+// buffers' memory. `presenter`: the presenter's word, 0 with none.
+void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uint32_t reached, bool locked, std::uint32_t presenter = 0);
 void report_between_draws(std::uint32_t started, std::uint32_t reached, bool locked);
 // BBHOST_TEST_LOSS_REPORT=<flip> (gpu.cpp): the loss report made once from the ops the recorder noted
 // (BBHOST_GPU_CHECKPOINTS=markers-dry records them on lavapipe) and words made to fit them - no loss, no GPU hang.

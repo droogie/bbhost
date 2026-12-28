@@ -8839,8 +8839,22 @@ void gpu_write_markers(VkCommandBuffer cmd, std::uint32_t value) {
     g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kFinishedBefore, value);
 }
 
-void gpu_write_op_marker(VkCommandBuffer cmd, std::uint32_t seq) {
-    g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kOpReached, seq);
+void gpu_write_op_marker(VkCommandBuffer cmd, std::uint32_t seq, std::uint32_t word) {
+    g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.marker_buf.buffer, word, seq);
+}
+
+// The marker buffer's words as they stand.
+struct MarkerWords {
+    std::uint32_t started = 0, finished = 0, reached = 0, presenter = 0;
+};
+MarkerWords marker_words() {
+    MarkerWords w;
+    const auto* at = static_cast<const std::uint8_t*>(g.marker_buf.map);
+    std::memcpy(&w.started, at + gpu_markers::kStarted, 4);
+    std::memcpy(&w.finished, at + gpu_markers::kFinishedBefore, 4);
+    std::memcpy(&w.reached, at + gpu_markers::kOpReached, 4);
+    std::memcpy(&w.presenter, at + gpu_markers::kPresentReached, 4);
+    return w;
 }
 
 // Where a recording begins (begin_recording_locked, under g.mu): the markers'
@@ -8865,15 +8879,16 @@ void gpu_write_op_marker(VkCommandBuffer cmd, std::uint32_t seq) {
 }
 
 }  // namespace gpu
-// The presenter's command buffer (window.cpp): an op's marker at its start and at its end, noted as another thread's
-// (host/gpu_markers.h), while the markers' window is open - the window its start found, for both. The presenter records
-// it under the renderer's lock.
+// The presenter's command buffer (window.cpp): an op's marker at its start and at its end, in a word of its own and noted
+// as another thread's (host/gpu_markers.h), while the markers' window is open - the window its start found, for both. The
+// presenter records it under the renderer's lock.
 void host_gpu_present_markers(void* cmd, bool end) {
     using namespace gpu;
     static thread_local bool marked = false;
     if (!end) marked = g.cmd_buffer_marker && markers_live();
     if (!marked || !cmd) return;
-    gpu_write_op_marker(static_cast<VkCommandBuffer>(cmd), recorder_note_op(static_cast<std::uint16_t>(stream::Op::kForeignSubmit), end ? 1 : 0));
+    gpu_write_op_marker(static_cast<VkCommandBuffer>(cmd), recorder_note_op(static_cast<std::uint16_t>(stream::Op::kForeignSubmit), end ? 1 : 0),
+                        gpu_markers::kPresentReached);
 }
 namespace gpu {
 
@@ -9028,12 +9043,6 @@ void report_between_draws(std::uint32_t started, std::uint32_t reached, bool loc
     const bool window = kind == 0 && (started & 1);
     const bool inferable = kind == 1 || kind == 2 || window;
     const std::string what = marker_text(started);
-    if (w.other) {
-        host_log("gpu: buffer marker: that is the presenter's command buffer, whose place among the stream's ops its number does not "
-                 "give: nothing said of %s from it",
-                 what.c_str());
-        return;
-    }
     if (!w.word.seq) {
         host_log("gpu: buffer marker: the recorder's notes no longer hold op %u (they keep the last 4096): nothing more said from it", reached);
         return;
@@ -9143,9 +9152,18 @@ void report_between_draws(std::uint32_t started, std::uint32_t reached, bool loc
     }
 }
 
+// The presenter's own word: how far the front end had come with its command buffers, beside the stream's ops - on a queue of
+// their own where its copies have one, whose place among those ops the numbers do not give.
+void report_presenter_word(std::uint32_t reached) {
+    if (!reached) return;
+    const std::string s = recorder_op_note_text(reached);
+    host_log("gpu: buffer marker: with the presenter's command buffers the GPU's front end had come to op %u%s%s", reached, s.empty() ? "" : ": ",
+             s.c_str());
+}
+
 // The words read as a device loss reads them (host/gpu_markers.h): where the markers' window was, what the GPU had
 // started and finished, and the ops around the front end's word. `locked`: the caller holds the renderer's lock.
-void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uint32_t reached, bool locked) {
+void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uint32_t reached, bool locked, std::uint32_t presenter) {
     const auto say = [](const char* what, std::uint32_t v) {
         const unsigned kind = v >> 30;
         const std::uint64_t which = v & 0x3fffffff;
@@ -9188,6 +9206,7 @@ void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uin
                  loading_only ? " (a loading screen's)" : "");
         if (!at.finished_all) say("finished everything before", finished);
         report_between_draws(started, reached, locked);
+        report_presenter_word(presenter);
         return;
     case gpu_markers::Where::kInside:
         if (loading_only) {
@@ -9198,6 +9217,7 @@ void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uin
         say("finished everything before", finished);
         say("started", started);
         report_between_draws(started, reached, locked);
+        report_presenter_word(presenter);
         return;
     }
 }
@@ -9214,11 +9234,8 @@ void report_checkpoints() {
                      "loading-dry; BBHOST_TEST_LOSS_REPORT reads the recorded ops as a loss would)");
             return;
         }
-        std::uint32_t started = 0, finished = 0, reached = 0;
-        std::memcpy(&started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kStarted, 4);
-        std::memcpy(&finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFinishedBefore, 4);
-        std::memcpy(&reached, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kOpReached, 4);
-        report_marker_words(started, finished, reached, true);
+        const MarkerWords w = marker_words();
+        report_marker_words(w.started, w.finished, w.reached, true, w.presenter);
         return;
     }
     auto get_data = reinterpret_cast<PFN_vkGetQueueCheckpointDataNV>(vkGetDeviceProcAddr(g.device, "vkGetQueueCheckpointDataNV"));
@@ -14752,14 +14769,12 @@ void host_gpu_resources_report() {
         return e && *e;
     }();
     if (snapshot && g.cmd_buffer_marker && g.marker_buf.map && !g_dry_buffer_marker) {
-        std::uint32_t started = 0, finished = 0, reached = 0;
-        std::memcpy(&started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kStarted, 4);
-        std::memcpy(&finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFinishedBefore, 4);
-        std::memcpy(&reached, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kOpReached, 4);
+        const gpu::MarkerWords w = gpu::marker_words();
         host_log("gpu: marker snapshot (as a device loss now would read the words; the GPU runs on): last started %s, everything "
                  "finished before %s",
-                 gpu::marker_text(started).c_str(), gpu::marker_text(finished).c_str());
-        gpu::report_between_draws(started, reached, false);
+                 gpu::marker_text(w.started).c_str(), gpu::marker_text(w.finished).c_str());
+        gpu::report_between_draws(w.started, w.reached, false);
+        gpu::report_presenter_word(w.presenter);
     }
     // BBHOST_TEST_LOSS_REPORT=<flip>: once, at the first of these reports when that many flips have been shown, the loss
     // report from the ops the recorder noted (gpu.cpp test_loss_report).
@@ -16944,14 +16959,12 @@ void host_gpu_report() {
             QueueGuard queue;
             vkQueueWaitIdle(g.queue);
         }
-        std::uint32_t started = 0, finished = 0, reached = 0;
-        std::memcpy(&started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kStarted, 4);
-        std::memcpy(&finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFinishedBefore, 4);
-        std::memcpy(&reached, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kOpReached, 4);
+        const MarkerWords w = marker_words();
         host_log("gpu: buffer markers at exit (%s, %u window%s, the last %s): last started %s, everything finished before %s; ops between "
-                 "draws: the last the front end reached %u (the last noted with a word %u)",
+                 "draws: the last the front end reached %u (the last noted with a word %u); the presenter's %u",
                  g_marker_mode == gpu_markers::Mode::kAlways ? "everywhere" : "in loading screens", windows, windows == 1 ? "" : "s",
-                 open ? "open" : "closed", marker_text(started).c_str(), marker_text(finished).c_str(), reached, recorder_last_op_note());
+                 open ? "open" : "closed", marker_text(w.started).c_str(), marker_text(w.finished).c_str(), w.reached, recorder_last_op_note(),
+                 w.presenter);
     }
     host_log("gpu: dispatches=%llu draws=%llu draw-failures=%llu flushes=%llu failures=%llu pipelines=%llu/%llu dummy-images=%llu gpu-time=%llu ms",
              static_cast<unsigned long long>(g.dispatches.load()), static_cast<unsigned long long>(g.draws.load()),

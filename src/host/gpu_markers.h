@@ -20,8 +20,11 @@
 // a top-of-pipe marker with the op's number (kOpReached: the last op the GPU's
 // front end reached) before the ops where the front end stops or the pass
 // changes: barriers, pass ends and begins, the host's own dispatches,
-// secondaries executed, the presenter's command buffer (recorder.cpp
-// word_on). The front end runs on past the other ops until one of these, so
+// secondaries executed (recorder.cpp word_on). The presenter's command buffer
+// has a word of its own (kPresentReached): where its copies go on a queue of
+// their own (AMD), it would write over the stream's at any moment, and the
+// report know nothing of where the game's work stood.
+// The front end runs on past the other ops until one of these, so
 // that is where its word is left at a loss, and the report lists the ops
 // after it that had none. What that gives up is where the front end was held
 // between two such ops (by a full queue ahead of it): BBHOST_GPU_MARKER_OPS=all
@@ -50,6 +53,7 @@ namespace gpu_markers {
 constexpr std::uint32_t kStarted = 0;         // top of the pipe before a draw or dispatch: its marker value
 constexpr std::uint32_t kFinishedBefore = 4;  // bottom of the pipe there: everything before it had finished
 constexpr std::uint32_t kOpReached = 8;       // top of the pipe before an op between draws: its sequence number
+constexpr std::uint32_t kPresentReached = 12;  // top of the pipe at the start and the end of the presenter's command buffer: the same
 
 // An op the recorder replayed between draws: its kind (gpu::stream::Op), the
 // draw or dispatch marker value replayed before it, and up to three words.
