@@ -1,5 +1,6 @@
 #include "core/config.h"
 #include "core/config_move.h"
+#include "core/settings_file.h"
 #include "core/sfo.h"
 #include "log.h"
 #include "bbhost_version.h"
@@ -415,6 +416,12 @@ constexpr KeySpec kUserKeys[] = {
     {"online", "scheme", "\"https\"", "http or https for that server"},
 };
 
+bool write_lines(const std::string& path, const std::vector<std::string>& lines) {
+    HostSettingsFile out(path);
+    for (const std::string& l : lines) out.write(l + "\n");
+    return out.commit();
+}
+
 // Adds what kUserKeys says is missing to the file, each under its section,
 // leaving everything already there - comments included - as it was.
 void upgrade_user_config(const std::string& path) {
@@ -461,8 +468,7 @@ void upgrade_user_config(const std::string& path) {
         changed = true;
     }
     if (!changed) return;
-    std::ofstream out(path, std::ios::trunc);
-    for (const std::string& l : lines) out << l << "\n";
+    if (!write_lines(path, lines)) host_log("config: could not write %s", path.c_str());
 }
 
 // The live server takes only https and signed-in players, as the playtest
@@ -619,9 +625,9 @@ bool import_legacy(const std::string& from, const std::string& to, bool paths_on
         out << l << "\n";
     }
     if (!make_dirs(dir_of(to))) return false;
-    std::ofstream o(to);
-    o << out.str();
-    if (!o) return false;
+    HostSettingsFile o(to);
+    o.write(out.str());
+    if (!o.commit()) return false;
     host_log("config: imported %s into %s (the per-user config every copy of bbhost reads)", from.c_str(), to.c_str());
     return true;
 }
@@ -1059,11 +1065,9 @@ App0Version config_app0_version(const std::string& app0) {
 }
 
 bool config_write_template(const std::string& path) {
-    std::ofstream out(path);
-    if (!out) {
-        return false;
-    }
-    out << "# bbhost configuration. Set the two paths under [paths], then run bbhost.\n"
+    HostSettingsFile out(path);
+    out.write(
+           "# bbhost configuration. Set the two paths under [paths], then run bbhost.\n"
            "# On Windows write them either way: \"C:\\Games\\Bloodborne\" or \"C:/Games/Bloodborne\".\n"
            "# A relative path is taken from the folder this file is in.\n"
            "# This file is the per-user one (%APPDATA%\\bbhost on Windows, ~/.local/share/bbhost\n"
@@ -1178,9 +1182,8 @@ bool config_write_template(const std::string& path) {
            "# back = \"Backspace\"               # menus: Return, the same bit as `interact`\n"
            "\n[startup]\n"
            "# Skip the three company logos and the Exit Game warning (Bloodborne 1.09 only).\n"
-           "skip_intro = true\n"
-           "";
-    return true;
+           "skip_intro = true\n");
+    return out.commit();
 }
 
 std::string config_exe_dir() { return exe_dir(); }
@@ -1197,6 +1200,9 @@ bool config_set_values(const std::string& path, const std::vector<ConfigEdit>& e
             if (!l.empty() && l.back() == '\r') l.pop_back();
             lines.push_back(l);
         }
+        // There but not readable: written now, it would hold the edits alone.
+        std::error_code ec;
+        if (in.bad() || (!in.is_open() && std::filesystem::exists(path, ec))) return false;
     }
     for (const ConfigEdit& e : edits) {
         // Where the key is now, and where its section's block ends.
@@ -1231,9 +1237,7 @@ bool config_set_values(const std::string& path, const std::vector<ConfigEdit>& e
         }
     }
     if (!make_dirs(dir_of(path))) return false;
-    std::ofstream out(path, std::ios::trunc);
-    for (const std::string& l : lines) out << l << "\n";
-    return static_cast<bool>(out);
+    return write_lines(path, lines);
 }
 
 bool config_parse_toml(const std::string& path, std::map<std::string, std::string>* kv, std::string* err) {

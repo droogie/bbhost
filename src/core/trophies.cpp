@@ -1,5 +1,6 @@
 #include "core/trophies.h"
 
+#include "core/settings_file.h"
 #include "core/trophy_defs.h"
 #include "log.h"
 
@@ -26,25 +27,20 @@ void save_locked() {
     if (g_dir.empty()) return;
     std::error_code ec;
     std::filesystem::create_directories(g_dir, ec);
-    const std::string path = file_path(), tmp = path + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            host_log("trophies: could not write %s", tmp.c_str());
-            return;
-        }
-        out << "# bbhost trophies: each unlocked trophy's id = when it unlocked (Unix seconds).\n"
-               "# The setup window's Game page lists them and can reset them; deleting this file resets them too.\n"
-               "[unlocked]\n";
-        for (const auto& [id, when] : g_unlocked) {
-            const TrophyDef* d = trophy_def(id);
-            out << id << " = " << when;
-            if (d) out << "   # " << d->name;
-            out << "\n";
-        }
+    const std::string path = file_path();
+    std::ostringstream out;
+    out << "# bbhost trophies: each unlocked trophy's id = when it unlocked (Unix seconds).\n"
+           "# The setup window's Game page lists them and can reset them; deleting this file resets them too.\n"
+           "[unlocked]\n";
+    for (const auto& [id, when] : g_unlocked) {
+        const TrophyDef* d = trophy_def(id);
+        out << id << " = " << when;
+        if (d) out << "   # " << d->name;
+        out << "\n";
     }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) host_log("trophies: could not replace %s (%s)", path.c_str(), ec.message().c_str());
+    HostSettingsFile f(path, false);
+    f.write(out.str());
+    if (!f.commit()) host_log("trophies: could not write %s; the file before it is kept", path.c_str());
 }
 
 void load_locked() {

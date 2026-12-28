@@ -8,6 +8,7 @@
 #include "host/nativeplus.h"
 
 #include "core/config.h"
+#include "core/settings_file.h"
 #include "host/gpu_internal.h"
 #include "host/nativeplus_variants.h"
 #include "host/options.h"
@@ -268,17 +269,9 @@ void save() {
             if (!g_slots[s].empty()) out += "hdr_preset" + std::to_string(s + 1) + "=" + g_slots[s] + "\n";
         }
     }
-    const std::string tmp = g_path + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) {
-            host_log("Native+: cannot write %s", tmp.c_str());
-            return;
-        }
-        f << out;
-    }
-    std::remove(g_path.c_str());
-    if (std::rename(tmp.c_str(), g_path.c_str()) != 0) host_log("Native+: cannot write %s", g_path.c_str());
+    HostSettingsFile f(g_path, false);
+    f.write(out);
+    if (!f.commit()) host_log("Native+: cannot write %s", g_path.c_str());
 }
 
 void select_preset(int preset) {
