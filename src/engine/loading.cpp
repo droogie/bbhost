@@ -9,6 +9,7 @@
 #include "engine/addr.h"
 #include "engine/frame_rate.h"
 #include "engine/map_parts.h"
+#include "hle/fs.h"
 #include "hle/modules.h"
 #include "hle/np.h"
 #include "host/gpu.h"
@@ -263,6 +264,7 @@ void loading_tick(std::uint64_t flip) {
     static std::chrono::steady_clock::time_point began;
     static std::uint64_t began_flip = 0, began_unshown = 0;
     static UnpackTotals began_unpacked;
+    static FsTotals began_files;
     static std::uint64_t broken_files = 0;
     const bool requested = at<std::uint8_t>(guest(kNowLoadingRequested)) != 0;
     const std::uint64_t helper = at<std::uint64_t>(guest(kNowLoadingHelper));
@@ -290,14 +292,19 @@ void loading_tick(std::uint64_t flip) {
         began_flip = flip;
         began_unshown = hle_video_loading_unshown();
         began_unpacked = unpack_totals();
+        began_files = hle_fs_totals();
         if (seen_world) host_log("loading: begins, flip %llu", static_cast<unsigned long long>(flip));  // a death or a warp
     } else if (!loading && was) {
         hle_np_load_ended();  // an arrival's load is over: the next load is judged as any other
         if (host_gpu_load_hold_active()) host_gpu_set_load_hold(false);  // its step ended while held: no later call ends the wait
         const UnpackTotals u = unpack_totals();
-        host_log("loading: %.2f s (flips %llu-%llu, %llu of them not shown); %llu packed files, %.0f MiB to %.0f in %.2f s of their threads",
+        const FsTotals f = hle_fs_totals();
+        host_log("loading: %.2f s (flips %llu-%llu, %llu of them not shown); %llu files opened in %.2f s, %.0f MiB read in %.2f; %llu packed files, "
+                 "%.0f MiB to %.0f in %.2f s of their threads",
                  std::chrono::duration<double>(now - began).count(), static_cast<unsigned long long>(began_flip),
                  static_cast<unsigned long long>(flip), static_cast<unsigned long long>(hle_video_loading_unshown() - began_unshown),
+                 static_cast<unsigned long long>(f.opens - began_files.opens), static_cast<double>(f.open_ns - began_files.open_ns) / 1e9,
+                 static_cast<double>(f.read_bytes - began_files.read_bytes) / 1048576.0, static_cast<double>(f.read_ns - began_files.read_ns) / 1e9,
                  static_cast<unsigned long long>(u.files - began_unpacked.files), static_cast<double>(u.packed - began_unpacked.packed) / 1048576.0,
                  static_cast<double>(u.unpacked - began_unpacked.unpacked) / 1048576.0,
                  static_cast<double>(u.ticks - began_unpacked.ticks) / task_loop_ticks_per_ms() / 1000.0);

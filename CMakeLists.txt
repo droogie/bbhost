@@ -1667,6 +1667,12 @@ if(UNIX)
   add_executable(paced_file_test tests/paced_file_test.cpp src/core/paced_file.cpp)
   target_include_directories(paced_file_test PRIVATE src)
   add_test(NAME paced_file_test COMMAND paced_file_test)
+  # The game's file calls (hle/fs.cpp): which file a path names under mods, plugins and the update, links, errors, and a read
+  # that waits for its drive holding up nobody else.
+  add_executable(fs_test tests/fs_test.cpp src/hle/fs.cpp src/core/portable.cpp)
+  target_include_directories(fs_test PRIVATE src include)
+  target_link_libraries(fs_test PRIVATE pthread)
+  add_test(NAME fs_test COMMAND fs_test)
   # The unpacker of the game's packed files (core/inflate_stream.h) on streams made at random and on broken ones,
   # its input and output each against a page that cannot be touched, with mutants.
   add_executable(inflate_stream_test tests/inflate_stream_test.cpp)
