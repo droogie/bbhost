@@ -991,6 +991,9 @@ What keeps them short, all of it on unless you turn it off:
   them a frame, which in play spreads the work of a street coming up; on a
   loading screen that is only waiting, 150 frames a round in Cathedral Ward
   (`BBHOST_LOADING_PARTS=20`: 20 there too).
+- A new area's files are asked for three frames after the last of an old one is
+  gone. The game waits 0.1 s there, which is three frames at its own 30 a second
+  and 15 to 30 of a loading screen's (`BBHOST_LOADING_WAIT=100`: 100 ms).
 - On Windows the game's files are opened by threads of their own, up to sixteen
   at a time, and read once ahead of the game. The system's virus scanner looks
   through a file as it is opened, and it does so anew after each update of its

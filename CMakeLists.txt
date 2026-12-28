@@ -1732,6 +1732,13 @@ if(UNIX)
   target_include_directories(map_parts_test PRIVATE src tests)
   add_test(NAME map_parts_test COMMAND map_parts_test)
   set_tests_properties(map_parts_test PROPERTIES SKIP_RETURN_CODE 77)
+  # The wait between an old area and a new one, counted in frames on a loading screen (engine/area_wait.h): the world's
+  # own update with ours in place. Skips without the eboot.
+  add_executable(area_wait_test tests/area_wait_test.cpp)
+  target_link_libraries(area_wait_test PRIVATE eboot_kit pthread)
+  target_include_directories(area_wait_test PRIVATE src tests)
+  add_test(NAME area_wait_test COMMAND area_wait_test)
+  set_tests_properties(area_wait_test PROPERTIES SKIP_RETURN_CODE 77)
   # An area's lights straight up or down, and all of them over many frames (engine/light_angles.h): every place of the
   # game's inline arcsine, its own code against ours, and the light set's update. Skips without the eboot.
   add_executable(light_angles_test tests/light_angles_test.cpp)

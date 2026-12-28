@@ -7,6 +7,7 @@
 #include "engine/graphics_patch.h"
 
 #include "engine/addr.h"
+#include "engine/area_wait.h"
 #include "engine/frame_rate.h"
 #include "engine/map_parts.h"
 #include "hle/fs.h"
@@ -229,12 +230,39 @@ void loading_parts_install(ElfImage* image) {
     host_log("loading: a loading screen goes through all of a map block's parts in a frame (BBHOST_LOADING_PARTS=20: 20, as the game has it)");
 }
 
+// ---- the wait between two areas, counted in frames on a loading screen (engine/area_wait.h) ----
+std::atomic<float> g_frame_counts{area_wait::kInPlay};  // the least a frame takes off the game's countdown (loading_tick)
+void loading_wait_install(ElfImage* image) {
+    using namespace area_wait;
+    if (const char* e = std::getenv("BBHOST_LOADING_WAIT"); e && std::atoi(e) == 100) {
+        host_log("loading: a loading screen waits 100 ms between two areas, as the game has it (BBHOST_LOADING_WAIT=100)");
+        return;
+    }
+    static_assert(sizeof(g_frame_counts) == 4 && decltype(g_frame_counts)::is_always_lock_free);
+    const std::uint64_t slide = image->mem.slide - kPreferredGuestSlide, read = slide + kRead;
+    auto* p = static_cast<std::uint8_t*>(guest_ptr(image->mem, read));
+    const bool ours = std::memcmp(p, kReadBytes, sizeof(kReadBytes)) == 0 && std::memcmp(p + (kReadOn - kRead), kOnBytes, sizeof(kOnBytes)) == 0;
+    auto* c = ours ? static_cast<std::uint8_t*>(engine_exec_page_near(read)) : nullptr;
+    const std::uint64_t at = reinterpret_cast<std::uint64_t>(c);
+    const std::uint64_t lo = read & ~0xfffull, hi = (read + sizeof(kReadBytes) + 0xfff) & ~0xfffull;
+    std::uint8_t to_stub[sizeof(kReadBytes)];
+    if (!c || stub(c, at, slide, &g_frame_counts) != kStubBytes || !jump(to_stub, slide, at) || !guest_protect_rwx(&image->mem, lo, hi - lo)) {
+        host_log("loading: refused, 0x%llx is not where the wait between two areas is counted; a loading screen waits 100 ms there",
+                 static_cast<unsigned long long>(kRead));
+        return;
+    }
+    std::memcpy(p, to_stub, sizeof(to_stub));
+    guest_protect_rx(&image->mem, lo, hi - lo);
+    host_log("loading: a loading screen waits three frames between two areas (BBHOST_LOADING_WAIT=100: 100 ms, as the game has it)");
+}
+
 }  // namespace
 
 void loading_install(ElfImage* image) {
     if (!image || image->sha256 != kEboot109Sha256) return;
     loading_unpackers_install(image);
     loading_parts_install(image);
+    loading_wait_install(image);
     if (!g_hold_enabled) {
         host_log("loading: the loading screen does not wait for the shaders (BBHOST_LOAD_HOLD=0)");
         return;
@@ -284,6 +312,7 @@ void loading_tick(std::uint64_t flip) {
         host_log("cutscene: %s, flip %llu", cutscene ? "begins" : "ends", static_cast<unsigned long long>(flip));
     // (While a cutscene plays or is queued the frames count, as below.)
     g_parts_a_frame.store(loading && !cutscene ? map_parts::kAll : map_parts::kInPlay, std::memory_order_relaxed);
+    g_frame_counts.store(loading && !cutscene ? area_wait::kOnLoadingScreens : area_wait::kInPlay, std::memory_order_relaxed);
     const bool fast = g_fast_enabled && loading && !cutscene && frame_rate_converted();  // every converted rate
     if (g_fast.exchange(fast, std::memory_order_relaxed) != fast) hle_video_set_loading_uncapped(fast);
     if (loading && !was) {
