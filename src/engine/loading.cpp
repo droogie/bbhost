@@ -299,11 +299,14 @@ void loading_tick(std::uint64_t flip) {
         if (host_gpu_load_hold_active()) host_gpu_set_load_hold(false);  // its step ended while held: no later call ends the wait
         const UnpackTotals u = unpack_totals();
         const FsTotals f = hle_fs_totals();
-        host_log("loading: %.2f s (flips %llu-%llu, %llu of them not shown); %llu files opened in %.2f s, %.0f MiB read in %.2f; %llu packed files, "
+        const std::uint64_t behind = f.behind - began_files.behind;
+        char each[64] = "";
+        if (behind) std::snprintf(each, sizeof(each), " (behind it, %.2f ms each)", static_cast<double>(f.behind_ns - began_files.behind_ns) / 1e6 / static_cast<double>(behind));
+        host_log("loading: %.2f s (flips %llu-%llu, %llu of them not shown); %llu files opened in %.2f s%s, %.0f MiB read in %.2f; %llu packed files, "
                  "%.0f MiB to %.0f in %.2f s of their threads",
                  std::chrono::duration<double>(now - began).count(), static_cast<unsigned long long>(began_flip),
                  static_cast<unsigned long long>(flip), static_cast<unsigned long long>(hle_video_loading_unshown() - began_unshown),
-                 static_cast<unsigned long long>(f.opens - began_files.opens), static_cast<double>(f.open_ns - began_files.open_ns) / 1e9,
+                 static_cast<unsigned long long>(f.opens - began_files.opens), static_cast<double>(f.open_ns - began_files.open_ns) / 1e9, each,
                  static_cast<double>(f.read_bytes - began_files.read_bytes) / 1048576.0, static_cast<double>(f.read_ns - began_files.read_ns) / 1e9,
                  static_cast<unsigned long long>(u.files - began_unpacked.files), static_cast<double>(u.packed - began_unpacked.packed) / 1048576.0,
                  static_cast<double>(u.unpacked - began_unpacked.unpacked) / 1048576.0,

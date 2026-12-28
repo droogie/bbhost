@@ -991,6 +991,15 @@ What keeps them short, all of it on unless you turn it off:
   them a frame, which in play spreads the work of a street coming up; on a
   loading screen that is only waiting, 150 frames a round in Cathedral Ward
   (`BBHOST_LOADING_PARTS=20`: 20 there too).
+- On Windows the game's files are opened by threads of their own, up to sixteen
+  at a time, and read once ahead of the game. The system's virus scanner looks
+  through a file as it is opened, and it does so anew after each update of its
+  signatures, several times a day; the game opens its files one after another
+  and would wait for each. On a laptop the first visit to a place after such an
+  update took two to three times as long as the second, and takes a tenth
+  longer now (`BBHOST_OPEN_AHEAD=0`: each file opened by the game's own call).
+  On Linux, which has no such scanner, that is how it is done, and the system is
+  asked to read each file ahead (`BBHOST_OPEN_AHEAD=1`: the threads there too).
 
 A load whose shaders are not built yet waits for them, up to 10 seconds
 ([rendering](rendering.md)): the world's first frames would stutter otherwise.
@@ -998,13 +1007,16 @@ A load whose shaders are not built yet waits for them, up to 10 seconds
 The log has a line for each load:
 
 ```
-loading: 1.98 s (flips 3458-3653, 100 of them not shown); 2088 packed files, 555 MiB to 1191 in 3.19 s of their threads
+loading: 1.36 s (flips 6058-6327, 194 of them not shown); 655 files opened in 0.02 s (behind it, 0.06 ms each), 585 MiB read in 0.16; 2414 packed files, 575 MiB to 1191 in 2.13 s of their threads
 ```
 
-The last number is the time the unpacking threads were at work, added up. Close
-to three times the load's length means they were busy all the time; much less,
-that they waited: for the drive the game lies on, most often on an area's
-first visit, or for the game's main thread to take in what they had made.
+The files' times are what the game's threads spent in its calls, and "behind it"
+is what an open took the threads that make it: some 5 ms each, and the virus
+scanner is looking through the files. The last number is the time the unpacking
+threads were at work, added up. Close to three times the load's length means
+they were busy all the time; much less, that they waited: for the drive the game
+lies on, most often on an area's first visit, or for the game's main thread to
+take in what they had made.
 
 ## Upscaling
 

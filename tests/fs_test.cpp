@@ -7,6 +7,9 @@
 //
 // The calls themselves: errors, folders, places. And that a read that waits for its drive holds up nobody but itself: the read
 // of a pipe nobody writes to, with every other call made beside it, its own file's close included.
+//
+// All of it with the game's files opened by the call that asks for them and opened behind it (BBHOST_OPEN_AHEAD), and once more
+// with each of the host's opens held for a fifth of a second, as a virus scanner may hold it: then nothing but a read waits.
 
 #include "core/config.h"
 #include "guest_abi.h"
@@ -28,6 +31,7 @@
 #include <random>
 #include <string>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -49,6 +53,7 @@ GameFolders config_game_folders(const std::string& app0) {
 namespace {
 
 int g_failed = 0;
+bool g_behind = false, g_held = false;  // the way this process has its files opened
 #define CHECK(ok, ...)                                                       \
     do {                                                                     \
         if (!(ok)) {                                                         \
@@ -79,7 +84,7 @@ Ftruncate f_ftruncate;
 
 constexpr int kWrOnly = 1, kRdWr = 2, kCreat = 0x200, kTrunc = 0x400, kDir = 0x20000;
 constexpr int bsd(int e) { return static_cast<int>(0x80020000u | static_cast<unsigned>(e)); }
-constexpr int kNoEnt = bsd(2), kBadF = bsd(9), kNotDir = bsd(20), kIsDir = bsd(21);
+constexpr int kNoEnt = bsd(2), kBadF = bsd(9), kNoAccess = bsd(13), kNotDir = bsd(20), kIsDir = bsd(21), kInval = bsd(22);
 
 std::mt19937 g_rng(20271227);
 int pick(int n) { return static_cast<int>(g_rng() % static_cast<unsigned>(n)); }
@@ -258,7 +263,10 @@ void check_calls(const std::string& top) {
     CHECK(f_read(fd, b.data(), 65536) == 0, "its end");
     CHECK(f_seek(fd, 1000, 0) == 1000 && f_seek(fd, 24, 1) == 1024 && f_read(fd, b.data(), 16) == 16 && std::memcmp(b.data(), text.data() + 1024, 16) == 0,
           "a place in it");
-    CHECK(f_seek(fd, 0, 2) == 100000, "its size by its end");
+    CHECK(f_seek(fd, 0, 2) == 100000 && f_seek(fd, -8, 2) == 99992 && f_read(fd, b.data(), 16) == 8 && std::memcmp(b.data(), text.data() + 99992, 8) == 0,
+          "its size by its end, and its last bytes");
+    CHECK(f_seek(fd, -1, 0) == kInval && f_seek(fd, 0, 7) == kInval && f_seek(fd, 0, 1) == 100000, "places there are none of");
+    CHECK(f_seek(fd, 200000, 0) == 200000 && f_read(fd, b.data(), 16) == 0, "a place past its end");
     CHECK(f_read(fd, nullptr, 16) < 0 && f_read(fd, nullptr, 0) == 0, "no buffer");
     unsigned char sb[120];
     std::uint64_t size = 0;
@@ -267,10 +275,19 @@ void check_calls(const std::string& top) {
     CHECK(size == 100000, "fstat's size: %llu", static_cast<unsigned long long>(size));
     CHECK(f_close(fd) == 0 && f_close(fd) == kBadF && f_read(fd, b.data(), 1) == kBadF && f_seek(fd, 0, 0) == kBadF && f_fstat(fd, sb) == kBadF, "closed");
     const FsTotals after = hle_fs_totals();
-    CHECK(after.opens - before.opens == 1 && after.read_bytes - before.read_bytes == 100016 && after.open_ns > before.open_ns && after.read_ns > before.read_ns,
+    CHECK(after.opens - before.opens == 1 && after.read_bytes - before.read_bytes == 100024 && after.open_ns > before.open_ns && after.read_ns > before.read_ns,
           "what the calls cost: %llu opens, %llu bytes", static_cast<unsigned long long>(after.opens - before.opens),
           static_cast<unsigned long long>(after.read_bytes - before.read_bytes));
 
+    CHECK(after.behind - before.behind == (g_behind ? 1 : 0), "opened behind the call: %llu", static_cast<unsigned long long>(after.behind - before.behind));
+
+    // A file that is there and cannot be opened: the open says so, or, made behind the call, the read.
+    if (::geteuid() != 0) {
+        put(app0 + "/dvdroot_ps4/real/closed.bin", "closed");
+        fs::permissions(app0 + "/dvdroot_ps4/real/closed.bin", fs::perms::none);
+        const int d = f_open("/app0/dvdroot_ps4/real/closed.bin", 0, 0);
+        CHECK(g_behind ? d >= 0 && f_read(d, b.data(), 4) == kNoAccess && f_close(d) == 0 : d == kNoAccess, "a file that may not be read: 0x%x", d);
+    }
     CHECK(f_open("/app0/dvdroot_ps4/real/none.bin", 0, 0) == kNoEnt, "a file that is not there");
     CHECK(f_open("/app0/dvdroot_ps4/none", kDir, 0) == kNoEnt, "a folder that is not there");
     CHECK(f_open("/app0/dvdroot_ps4/real/big.bin", kDir, 0) == kNotDir, "a file asked for as a folder");
@@ -294,6 +311,14 @@ void check_calls(const std::string& top) {
     const int w = f_open("/data/save.bin", kRdWr | kCreat | kTrunc, 0644);
     CHECK(w >= 0 && f_write(w, "0123456789", 10) == 10 && f_ftruncate(w, 4) == 0 && f_seek(w, 0, 0) == 0 && f_read(w, b.data(), 16) == 4, "a file written");
     CHECK(f_close(w) == 0 && get(top + "/data/save.bin") == "0123", "what it holds");
+    // A file of the game that is written too is opened by the call, and its one place serves both.
+    put(app0 + "/dvdroot_ps4/real/both.bin", "0123456789");
+    const auto behind = hle_fs_totals().behind;
+    const int both = f_open("/app0/dvdroot_ps4/real/both.bin", kRdWr, 0);
+    CHECK(both >= 0 && f_read(both, b.data(), 4) == 4 && f_write(both, "xy", 2) == 2 && f_read(both, b.data(), 16) == 4 && std::memcmp(b.data(), "6789", 4) == 0 &&
+              f_close(both) == 0 && get(app0 + "/dvdroot_ps4/real/both.bin") == "0123xy6789",
+          "a file read and written");
+    CHECK(hle_fs_totals().behind == behind, "a file to be written, opened behind the call");
     CHECK(f_open("/data", kWrOnly, 0) >= 0, "a folder opened to be written is a folder");
 }
 
@@ -318,7 +343,7 @@ void check_waiting(const std::string& top) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     std::thread([&] {  // everything another thread may ask for meanwhile
         std::vector<char> c(100000);
-        for (int i = 0; i < 200; ++i) {
+        for (int i = 0; i < (g_held ? 4 : 200); ++i) {
             const int other = f_open("/app0/dvdroot_ps4/real/big.bin", 0, 0);
             CHECK(other >= 0 && f_read(other, c.data(), 1000) == 1000 && f_seek(other, 0, 0) == 0 && f_close(other) == 0, "a call beside the read that waits");
         }
@@ -349,7 +374,7 @@ void check_threads(const std::string& top) {
         threads.emplace_back([&, t] {
             std::mt19937 rng(static_cast<unsigned>(t));
             std::vector<char> b(65536);
-            for (int i = 0; i < 400; ++i) {
+            for (int i = 0; i < (g_held ? 8 : 400); ++i) {
                 const std::size_t k = rng() % 16;
                 const int fd = f_open(("/app0/dvdroot_ps4/many/f" + std::to_string(k)).c_str(), 0, 0);
                 std::string all;
@@ -362,9 +387,47 @@ void check_threads(const std::string& top) {
     CHECK(wrong == 0, "%d files read wrong by eight threads", wrong.load());
 }
 
-}  // namespace
+// Nothing but a read waits for a file that is still being opened, and one closed before its turn is not opened at all.
+void check_held(const std::string& top) {
+    const std::string app0 = top + "/CUSA";
+    const auto ms = [t0 = std::chrono::steady_clock::now()] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    };
+    std::vector<int> fds;
+    for (int i = 0; i < 80; ++i) {
+        const std::string path = "/app0/dvdroot_ps4/many/f" + std::to_string(i % 16);
+        const int fd = f_open(path.c_str(), 0, 0);
+        const std::int64_t want = static_cast<std::int64_t>(fs::file_size(app0 + path.substr(5)));
+        unsigned char sb[120];
+        std::int64_t size = 0;
+        CHECK(fd >= 0 && f_fstat(fd, sb) == 0, "opened: 0x%x", fd);
+        std::memcpy(&size, sb + 72, 8);
+        CHECK(size == want && f_seek(fd, 0, 2) == want && f_seek(fd, 0, 0) == 0, "its size while it is being opened: %lld", static_cast<long long>(size));
+        fds.push_back(fd);
+    }
+    const FsTotals before = hle_fs_totals();
+    for (std::size_t i = 0; i < 76; ++i) CHECK(f_close(fds[i]) == 0, "closed while it is being opened");
+    const long long calls = ms();
+    CHECK(calls < 1000, "the calls waited: %lld ms, and eighty opens one after another take 16,000", calls);
+    std::vector<char> b(65536);
+    for (std::size_t i = 76; i < 80; ++i) {
+        std::string all;
+        for (std::int64_t n; (n = f_read(fds[i], b.data(), 5000)) > 0;) all.append(b.data(), static_cast<std::size_t>(n));
+        CHECK(all == get(app0 + "/dvdroot_ps4/many/f" + std::to_string(i % 16)) && f_close(fds[i]) == 0, "read once it is open");
+    }
+    const auto opened = hle_fs_totals().behind - before.behind;
+    CHECK(opened >= 4 && opened < 40, "%llu files opened, and 76 of 80 were closed before their turn", static_cast<unsigned long long>(opened));
 
-int main() {
+    // Several are opened at a time.
+    const long long from = ms();
+    fds.clear();
+    for (int i = 0; i < 16; ++i) fds.push_back(f_open(("/app0/dvdroot_ps4/many/f" + std::to_string(i)).c_str(), 0, 0));
+    for (const int fd : fds) CHECK(f_read(fd, b.data(), 16) == 16 && f_close(fd) == 0, "a file's first bytes");
+    const long long took = ms() - from;
+    CHECK(took < 2400, "sixteen files took %lld ms, and one after another they take 3,200", took);
+}
+
+int run() {
     const char* limit = std::getenv("FS_TEST_ALARM");
     ::alarm(limit ? static_cast<unsigned>(std::atoi(limit)) : 120);  // a call that waits where it should not
     char name[] = "/tmp/bbhost-fs-XXXXXX";
@@ -389,8 +452,39 @@ int main() {
     check_calls(top);
     check_waiting(top);
     check_threads(top);
+    if (g_held) check_held(top);
     std::error_code ec;
     fs::remove_all(top, ec);
-    std::printf("fs_test: %s\n", g_failed ? "FAILED" : "ok");
     return g_failed ? 1 : 0;
+}
+
+}  // namespace
+
+int main() {
+    // Each way in a process of its own: the switches are read once.
+    struct Way {
+        const char *what, *ahead, *hold;
+    };
+    int failed = 0;
+    for (const Way& w : {Way{"as the system has it", "", "0"}, Way{"opened by the call", "0", "0"}, Way{"opened behind it", "1", "0"},
+                         Way{"opened behind it, each open held", "1", "200"}}) {
+        std::printf("%s:\n", w.what);
+        std::fflush(stdout);
+        const pid_t child = ::fork();
+        if (child == 0) {
+            ::setenv("BBHOST_OPEN_AHEAD", w.ahead, 1);
+            ::setenv("BBHOST_TEST_OPEN_MS", w.hold, 1);
+            g_behind = *w.ahead == '1';
+            g_held = *w.hold != '0';
+            const int rc = run();
+            std::fflush(stdout);
+            ::_exit(rc);
+        }
+        int end = 0;
+        ::waitpid(child, &end, 0);
+        if (end != 0) ++failed;
+        if (WIFSIGNALED(end)) std::printf("ended by signal %d\n", WTERMSIG(end));
+    }
+    std::printf("fs_test: %s\n", failed ? "FAILED" : "ok");
+    return failed ? 1 : 0;
 }
