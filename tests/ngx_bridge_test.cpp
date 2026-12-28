@@ -215,7 +215,9 @@ struct Run {
 
 // One pass of bbhost's order (host/gpu.cpp init_locked with host/upscaler.cpp)
 // on the pretend GPU: the reason DLSS gives.
-std::string run_order(const ub_api* api, const std::string& vendor_folder, const std::string& data_folder) {
+// `then_nvidia`: the instance made a second time, with an NVIDIA GPU listed, and
+// the reason as it is then.
+std::string run_order(const ub_api* api, const std::string& vendor_folder, const std::string& data_folder, bool then_nvidia = false) {
     ub_open_desc od{};
     od.struct_size = sizeof(od);
     od.vendor_folder = vendor_folder.c_str();
@@ -243,6 +245,18 @@ std::string run_order(const ub_api* api, const std::string& vendor_folder, const
     check(ici_use == &ici, "the instance as the host asks it (nothing added off NVIDIA)");
     check(fake_vk::g_live_instances == 0, "a probe instance is destroyed");
     api->instance_done(c, VK_SUCCESS);
+    if (then_nvidia) {
+        // Another instance, the card listed by now (host/gpu_search.h): looked for anew.
+        fake_vk::g_vendor = 0x10de;
+        fake_vk::g_name = "Pretend NVIDIA GPU";
+        fake_vk::g_driver = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+        api->prepare_instance(c, &fake_vk::get_instance_proc_addr, &ici, &ici_use);
+        api->instance_done(c, VK_SUCCESS);
+        check(api->get_caps(c, &caps) == UB_OK, "caps after the second instance");
+        const std::string reason = caps.dlss_reason;
+        api->close_context(c);
+        return reason;
+    }
     // The device: bbhost's chain, which must come back as it went.
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     f12.bufferDeviceAddress = VK_TRUE;
@@ -383,6 +397,10 @@ int test_library(const char* path) {
     why = run_order(api, vendor, data);
     check(why.find("DLSS needs an NVIDIA RTX card (this GPU is Pretend AMD GPU)") != std::string::npos, "an AMD GPU: DLSS needs an NVIDIA RTX card");
     check(logged("libnvidia-ngx-dlss.so.310.9.16") && logged("attached: DLSS off"), "the bridge logs its runtime and what is off");
+    // An AMD GPU alone at the first look, NVIDIA's at the second: the first look's word is not the last. (Without NVIDIA's
+    // kernel driver both end there; NGX stays out by the guard.)
+    why = run_order(api, vendor, data, true);
+    check(why.find("BBHOST_NGX_OFF") != std::string::npos || why.find("which is not loaded") != std::string::npos, "a card listed at the second look");
     // 3. An NVIDIA GPU run by NVK (Mesa): not NVIDIA's driver.
     fake_vk::g_vendor = 0x10de;
     fake_vk::g_name = "Pretend NVIDIA GPU";

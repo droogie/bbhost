@@ -316,6 +316,11 @@ bool host_gpu_init(const char* const* instance_exts, std::uint32_t n_exts, bool 
 // True when a Vulkan device with the required features is available;
 // initialises it (headless) on first use.
 bool host_gpu_available();
+// Why there is none, for the player: what is wrong and what to do about it
+// (host/gpu_search.h). Empty before the first try, with a device, and with
+// BBHOST_GPU=0.
+std::string host_gpu_failure();
+bool host_gpu_off();  // BBHOST_GPU=0: none wanted
 // The device was lost (VK_ERROR_DEVICE_LOST: the GPU hung and the system reset
 // it). Nothing will be drawn again this run; the window's loop tells the
 // player and closes.

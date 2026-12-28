@@ -1448,6 +1448,10 @@ if(UNIX)
   add_executable(memory_policy_test tests/memory_policy_test.cpp)
   target_include_directories(memory_policy_test PRIVATE src)
   add_test(NAME memory_policy_test COMMAND memory_policy_test)
+  # A start without a graphics card: how long it looks again, what it runs on in the end, what the player is told.
+  add_executable(gpu_search_test tests/gpu_search_test.cpp)
+  target_include_directories(gpu_search_test PRIVATE src)
+  add_test(NAME gpu_search_test COMMAND gpu_search_test)
   # Where a direct mapping goes when the kernel chooses its address: the view's blocks, the offset kept, the alignment.
   add_executable(dmem_place_test tests/dmem_place_test.cpp)
   target_include_directories(dmem_place_test PRIVATE src)

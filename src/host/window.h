@@ -61,6 +61,10 @@ struct PadState {
 // Creates the window (and Vulkan presenter when possible). Returns false when
 // no display or SDL is unavailable; the caller then runs headless.
 bool host_window_start(int width, int height, const char* title);
+// Why the window made has no picture and never will - no graphics card, or one
+// that did not start (host/gpu_search.h) - for the player: what is wrong and
+// what to do about it. Empty with a picture, and with BBHOST_GPU=0.
+std::string host_window_failure();
 // Pump events once. Returns false when the user asked to quit.
 bool host_window_pump();
 // Ends the run as closing the window does (the title menu's Quit Game). Any thread.

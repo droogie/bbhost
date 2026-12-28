@@ -18,6 +18,7 @@
 #include "hle/modules.h"
 #include "host/bindings.h"
 #include "host/framegen.h"
+#include "host/gpu_search.h"
 #include "host/options.h"
 #include "host/settings.h"
 #include "host/overlay.h"
@@ -1449,6 +1450,9 @@ void framegen_end_for_idle() {
 // Native+'s HDR pass failed to build once: the rest of the run presents in SDR.
 bool g_hdr_refused = false;
 
+// What the driver said to the last swapchain asked of it.
+VkResult g_swapchain_said = VK_SUCCESS;
+
 bool vk_create_swapchain() {
     VkSurfaceCapabilitiesKHR caps{};
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps);
@@ -1500,6 +1504,7 @@ bool vk_create_swapchain() {
     // the restored window - back at that swapchain's size, so the acquire said
     // nothing and nothing rebuilt it - showed the picture from before the
     // minimize for good (Kyo, 2026-10-28).
+    g_swapchain_said = VK_SUCCESS;
     if (extent.width == 0 || extent.height == 0) {
         return false;
     }
@@ -1601,6 +1606,7 @@ bool vk_create_swapchain() {
     static int creations = 0;
     if (fail_at > 0 && ++creations == fail_at) {
         g_vk.swapchain = VK_NULL_HANDLE;
+        g_swapchain_said = VK_ERROR_INITIALIZATION_FAILED;
         host_log("vulkan: swapchain creation %d failed on purpose (BBHOST_TEST_SWAPCHAIN_FAIL)", creations);
         return false;
     }
@@ -1610,6 +1616,7 @@ bool vk_create_swapchain() {
     if (!fg) {
         if (const VkResult made = vkCreateSwapchainKHR(g_vk.device, &sci, nullptr, &g_vk.swapchain); made != VK_SUCCESS) {
             g_vk.swapchain = VK_NULL_HANDLE;
+            g_swapchain_said = made;
             static int told = 0;
             if (told++ < 8) host_log("vulkan: swapchain creation failed (VkResult %d)%s; tried again at the next frame", static_cast<int>(made), policy.text);
             return false;
@@ -1722,15 +1729,22 @@ bool vk_create_swapchain() {
     return true;
 }
 
+// Why the window has no picture, for the player (host_window_failure): `what`
+// the driver or SDL would not do.
+std::string g_no_picture;
+bool no_picture(const std::string& what) {
+    host_log("vulkan: %s", what.c_str());
+    g_no_picture = gpu_search::told({gpu_search::Step::kWindow, gpu_search::kOk, {}, what, {}});
+    return false;
+}
+
 bool vk_start() {
     std::uint32_t next = 0;
     const char* const* ext = SDL_Vulkan_GetInstanceExtensions(&next);
-    if (!ext) {
-        host_log("vulkan: SDL has no instance extensions (%s)", SDL_GetError());
-        return false;
-    }
+    if (!ext) return no_picture(std::string("SDL has no instance extensions: ") + SDL_GetError());
     if (!host_gpu_init(ext, next, true)) {
         host_log("vulkan: shared GPU device unavailable");
+        g_no_picture = host_gpu_failure();
         return false;
     }
     const GpuHandles h = host_gpu_handles();
@@ -1756,24 +1770,33 @@ bool vk_start() {
             vkGetInstanceProcAddr(g_vk.instance, "vkGetPhysicalDeviceSurfacePresentModes2EXT"));
     }
 #endif
-    if (!SDL_Vulkan_CreateSurface(g_window, g_vk.instance, nullptr, &g_vk.surface)) {
-        host_log("vulkan: surface creation failed: %s", SDL_GetError());
-        return false;
-    }
+    if (!SDL_Vulkan_CreateSurface(g_window, g_vk.instance, nullptr, &g_vk.surface))
+        return no_picture(std::string("surface creation failed: ") + SDL_GetError());
     VkBool32 present = VK_FALSE;
     vkGetPhysicalDeviceSurfaceSupportKHR(g_vk.phys, g_vk.family, g_vk.surface, &present);
-    if (!present) {
-        host_log("vulkan: the GPU queue family cannot present to this surface");
-        return false;
-    }
+    if (!present) return no_picture("the GPU queue family cannot present to this surface");
     VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     props2.pNext = &drv;
     vkGetPhysicalDeviceProperties2(g_vk.phys, &props2);
     const VkPhysicalDeviceProperties& props = props2.properties;
     g_vk.gpu_wait = present_gpu_wait_default(drv.driverID);
-    if (!vk_create_swapchain()) {
-        return false;
+    // The first swapchain. A minimized window has nothing to make one for (its
+    // surface is 0x0 under Windows): the presenting thread makes it once the
+    // window is back, as after any other time it was minimized; until
+    // 2026-12-27 such a start stayed black for good. One the driver could not
+    // make is asked for again for a while (host/gpu_search.h).
+    gpu_search::Search search;
+    while (!vk_create_swapchain()) {
+        if (surface_empty()) {
+            host_log("vulkan: the window shows nothing (minimized); its swapchain is made once it is back");
+            g_swap_dirty.store(true);
+            break;
+        }
+        if (!search.again(static_cast<double>(host_clock_monotonic_ns()) * 1e-9, gpu_search::kOk))
+            return no_picture("no swapchain: " + gpu_search::name(g_swapchain_said));
+        SDL_PumpEvents();  // the window answers meanwhile
+        host_sleep_us(static_cast<std::uint64_t>(gpu_search::kPause * 1e6));
     }
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -4898,6 +4921,13 @@ const char* host_present_step(double& seconds) {
         std::chrono::steady_clock::duration(g_present_step_ns.load(std::memory_order_relaxed))};
     seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return g_present_step.load(std::memory_order_relaxed);
+}
+
+std::string host_window_failure() {
+#if defined(BBHOST_HAVE_SDL3)
+    if (!host_gpu_off()) return g_no_picture;
+#endif
+    return {};
 }
 
 void host_window_error_box(const char* title, const char* text) {

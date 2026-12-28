@@ -302,6 +302,17 @@ November and in none of 1,870 with them in system memory, which costs it about
 3% of the frame rate where the GPU sets the pace. Releases since run with them
 in video memory, as every release up to v0.2.39 did.
 
+**bbhost says that the driver lists no graphics card, or could not start it.**
+A graphics driver needs a little of the card's memory before it can show the
+card to a game. While another program holds all of it - an AI model, a video
+editor, a second game - NVIDIA's driver under Linux lists no card at all.
+bbhost asks again for ten seconds; then it says what is wrong and ends, with
+exit code 5. Close what uses the card and start again. The box also says when
+no Vulkan driver is installed, and names a card that is too old for Vulkan 1.3.
+With only a software renderer listed (llvmpipe) bbhost ends too: the game would
+draw a frame or two a second. `BBHOST_GPU_DEVICE=llvmpipe` runs on it all the
+same.
+
 **A crash just after arriving somewhere, with `fmod ring:` in the log.** FMOD,
 the game's sound library, lists every sound it has loaded, and it frees the one
 subsound object a stream of many sounds (a voice bank) shares even when that

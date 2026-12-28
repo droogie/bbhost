@@ -20,6 +20,7 @@
 #include "host/gpu_catch_up.h"
 #include "host/gpu_internal.h"
 #include "host/gpu_markers.h"
+#include "host/gpu_search.h"
 #include "host/grading_table.h"
 #include "host/gxvk.h"
 #include "host/gxvk_table.h"
@@ -4565,8 +4566,11 @@ static void shader_caches_check_build() {
     std::ofstream(stamp, std::ios::trunc) << ours << '\n';
 }
 
-// Rebuild the guest page tables when the mapping list changed.
+// Rebuild the guest page tables when the mapping list changed. False without a
+// device (none found, lost, BBHOST_GPU=0): a caller that did not ask crashed in
+// import_anon, at the first memory the game handed to the card (2026-12-27).
 bool rebuild_page_tables() {
+    if (!g.ok) return false;
     static std::atomic<std::uint64_t> seen_gen{0};  // (atomic: stage 4b.1b's pool asks it beside the command processor)
     const std::uint64_t gen = hle_kernel_maps_generation();
     if (gen == seen_gen.load(std::memory_order_acquire)) {
@@ -5123,16 +5127,128 @@ struct Candidate {
     std::uint32_t vendor = 0;  // its PCI vendor (the memory policy: NVIDIA's driver stalls a frame at a staging chunk's free)
 };
 
+// ---- A start that gets no card (host/gpu_search.h) ---------------------------
+static_assert(gpu_search::kOk == VK_SUCCESS && gpu_search::kNoHostMemory == VK_ERROR_OUT_OF_HOST_MEMORY &&
+              gpu_search::kNoCardMemory == VK_ERROR_OUT_OF_DEVICE_MEMORY && gpu_search::kNotStarted == VK_ERROR_INITIALIZATION_FAILED &&
+              gpu_search::kLost == VK_ERROR_DEVICE_LOST && gpu_search::kNoExtension == VK_ERROR_EXTENSION_NOT_PRESENT &&
+              gpu_search::kNoFeature == VK_ERROR_FEATURE_NOT_PRESENT && gpu_search::kNoDriver == VK_ERROR_INCOMPATIBLE_DRIVER);
+// This start's looks - the probe's, then the device's own - and why there is no
+// card in the end (host_gpu_failure).
+std::mutex g_search_mu;
+gpu_search::Search g_search;
+std::string g_no_card;
+
+double search_now() { return static_cast<double>(host_clock_monotonic_ns()) * 1e-9; }
+
+void no_card(const gpu_search::Failure& f) {
+    std::lock_guard<std::mutex> lk(g_search_mu);
+    if (g_no_card.empty()) g_no_card = gpu_search::told(f);
+}
+
+// Something the driver could not do for the moment: true once the pause before
+// asking again is over.
+bool ask_again(const char* what, int result) {
+    bool begins = false;
+    {
+        std::lock_guard<std::mutex> lk(g_search_mu);
+        begins = !g_search.asking();
+        if (!g_search.again(search_now(), result)) return false;
+    }
+    if (begins)
+        host_log("gpu: %s (%s); asked again twice a second, for up to %.0f s (host/gpu_search.h)", what,
+                 result == VK_SUCCESS ? "no error given" : gpu_search::name(result).c_str(), gpu_search::kLongest);
+    host_sleep_us(static_cast<std::uint64_t>(gpu_search::kPause * 1e6));
+    return true;
+}
+
+// Whether to run on the device a look chose (kTake), after the pause before
+// another look (kAgain), or to end without one.
+gpu_search::Next after_look(const gpu_search::Look& look, bool window) {
+    bool began = false, asking = false;
+    gpu_search::Next next;
+    {
+        std::lock_guard<std::mutex> lk(g_search_mu);
+        began = g_search.asking();
+        next = g_search.next(look, search_now(), window);
+        asking = g_search.asking();
+    }
+    if (next == gpu_search::Next::kAgain) {
+        if (!began)
+            host_log("gpu: %s%s%s%s; looked for again twice a second, for up to %.0f s (host/gpu_search.h)",
+                     look.started ? "no graphics card listed" : "the graphics driver did not start", look.card.empty() ? "" : ", only ",
+                     look.card.c_str(), look.result == VK_SUCCESS ? "" : (" (" + gpu_search::name(look.result) + ")").c_str(),
+                     gpu_search::kLongest);
+        host_sleep_us(static_cast<std::uint64_t>(gpu_search::kPause * 1e6));
+    } else if (began && !asking) {
+        host_log("gpu: the graphics card is listed again");
+    }
+    return next;
+}
+
+// Whether a Vulkan driver is installed at all, where the loader found none that
+// would start: the surface extensions are the drivers' own, named without
+// starting them.
+bool driver_installed() {
+    std::uint32_t n = 0;
+    vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> ie(n);
+    if (n) vkEnumerateInstanceExtensionProperties(nullptr, &n, ie.data());
+    for (std::uint32_t i = 0; i < n && i < ie.size(); ++i)
+        if (std::strcmp(ie[i].extensionName, VK_KHR_SURFACE_EXTENSION_NAME) == 0) return true;
+    return false;
+}
+
+// What a look brings whose instance could not be made.
+gpu_search::Look not_started(VkResult r) {
+    gpu_search::Look look;
+    look.started = false;
+    look.installed = r != VK_ERROR_INCOMPATIBLE_DRIVER || driver_installed();
+    look.result = r;
+    return look;
+}
+
+// BBHOST_TEST_NO_DEVICE=<n>[,<after>] (tests): of this start's looks, `after`
+// as they come and the next n with no card listed, as a driver answers whose
+// card another program has filled.
+bool test_no_device() {
+    static const auto asked = [] {
+        std::pair<int, int> v{0, 0};
+        if (const char* e = std::getenv("BBHOST_TEST_NO_DEVICE")) std::sscanf(e, "%d,%d", &v.first, &v.second);
+        return v;
+    }();
+    static std::atomic<int> looks{0};
+    const int k = looks.fetch_add(1);
+    return asked.first > 0 && k >= asked.second && k - asked.second < asked.first;
+}
+
+// BBHOST_TEST_DEVICE_FAIL=<n> (tests): the card's first n starts fail, as with
+// no memory left for them.
+bool test_device_fails() {
+    static std::atomic<int> left{[] {
+        const char* e = std::getenv("BBHOST_TEST_DEVICE_FAIL");
+        return e ? std::atoi(e) : 0;
+    }()};
+    return left.load() > 0 && left.fetch_sub(1) > 0;
+}
+
 // The usable devices of `instance` and the index of the one to run on in
-// `usable` (-1: none); each device is logged when `say`.
-int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable) {
+// `usable` (-1: none); each device is logged when `say`. `look`: the same for
+// host/gpu_search.h.
+int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable, gpu_search::Look& look) {
     usable.clear();
+    look = {};
     std::uint32_t ndev = 0;
-    vkEnumeratePhysicalDevices(instance, &ndev, nullptr);
-    std::vector<VkPhysicalDevice> devs(ndev);
-    vkEnumeratePhysicalDevices(instance, &ndev, devs.data());
+    VkResult listed = vkEnumeratePhysicalDevices(instance, &ndev, nullptr);
+    std::vector<VkPhysicalDevice> devs(listed == VK_SUCCESS ? ndev : 0);
+    if (!devs.empty()) {
+        listed = vkEnumeratePhysicalDevices(instance, &ndev, devs.data());
+        devs.resize(listed < 0 ? 0 : std::min<std::size_t>(ndev, devs.size()));
+    }
+    if (test_no_device()) devs.clear();
+    look.result = listed < 0 ? listed : VK_SUCCESS;  // (VK_INCOMPLETE: one more since the count)
     const char* want = std::getenv("BBHOST_GPU_DEVICE");
     int chosen = -1;
+    std::vector<std::string> names;  // the usable ones'
     for (std::uint32_t index = 0; index < devs.size(); ++index) {
         VkPhysicalDevice d = devs[index];
         std::uint32_t next = 0;
@@ -5180,11 +5296,11 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             }
             break;
         }
-        c.type_rank = dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? 4
-                      : dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 3
-                      : dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU    ? 2
-                      : dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU            ? 1
-                                                                                  : 0;
+        c.type_rank = dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? gpu_search::kCard
+                      : dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? gpu_search::kIntegrated
+                      : dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU    ? gpu_search::kVirtual
+                      : dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU            ? gpu_search::kSoftware
+                                                                                  : gpu_search::kOther;
         static const char* const kType[5] = {"other", "CPU", "virtual", "integrated", "discrete"};
         const char* missing = nullptr;
         std::string fams;  // the queue families, for the device's line (a copy engine's: transfer only)
@@ -5227,7 +5343,10 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             host_log("gpu: device %u: %s (%s, %llu MiB device-local)%s%s%s%s", index, dp.deviceName, kType[c.type_rank],
                      static_cast<unsigned long long>(c.local >> 20), missing ? " - unusable: " : "", missing ? missing : "",
                      fams.empty() ? "" : "; queue families: ", fams.c_str());
-        if (missing) continue;
+        if (missing) {
+            if (c.type_rank != gpu_search::kSoftware) look.unfit.push_back(std::string(dp.deviceName) + ": " + missing);
+            continue;
+        }
         if (want && *want) {
             char* end = nullptr;
             const long n = std::strtol(want, &end, 10);
@@ -5241,8 +5360,13 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             if (number ? n == static_cast<long>(index) : lname.find(lwant) != std::string::npos) chosen = static_cast<int>(usable.size());
         }
         usable.push_back(c);
+        names.emplace_back(dp.deviceName);
     }
     if (usable.empty()) return -1;
+    look.named = chosen >= 0;
+    // The loader's own ways to say which driver: a software renderer meant to be run on (a test's).
+    for (const char* v : {"VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_LOADER_DRIVERS_SELECT"})
+        if (const char* e = std::getenv(v); e && *e) look.named = true;
     if (chosen < 0) {
         if (want && *want && say) host_log("gpu: BBHOST_GPU_DEVICE=%s matches no usable device; choosing by type and memory", want);
         chosen = 0;
@@ -5252,6 +5376,8 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             if (a.type_rank > best.type_rank || (a.type_rank == best.type_rank && a.local > best.local)) chosen = static_cast<int>(k);
         }
     }
+    look.kind = usable[static_cast<std::size_t>(chosen)].type_rank;
+    look.card = names[static_cast<std::size_t>(chosen)];
     return chosen;
 }
 
@@ -5396,7 +5522,8 @@ void obs_capture_policy_once() {
         VkInstance instance = VK_NULL_HANDLE;
         if (vkCreateInstance(&ici, nullptr, &instance) == VK_SUCCESS) {
             std::vector<Candidate> usable;
-            const int chosen = choose_device(instance, false, usable);
+            gpu_search::Look look;
+            const int chosen = choose_device(instance, false, usable, look);
             if (chosen >= 0) {
                 VkPhysicalDeviceProperties dp{};
                 vkGetPhysicalDeviceProperties(usable[static_cast<std::size_t>(chosen)].device, &dp);
@@ -5430,6 +5557,7 @@ static bool bindless_device_ok(VkPhysicalDevice phys, bool push, VkPhysicalDevic
            q2.features.shaderSampledImageArrayDynamicIndexing && q2.features.shaderStorageImageArrayDynamicIndexing;
 }
 
+bool start_locked();
 bool init_locked() {
     if (g.tried) {
         return g.ok;
@@ -5439,6 +5567,20 @@ bool init_locked() {
         host_log("gpu: disabled by BBHOST_GPU=0");
         return false;
     }
+    if (start_locked()) return true;
+    // A step behind the card's own start, unless one before it has said why (no_card keeps the first).
+    gpu_search::Failure f;
+    f.step = gpu_search::Step::kSetup;
+    if (g.phys) {
+        VkPhysicalDeviceProperties dp{};
+        vkGetPhysicalDeviceProperties(g.phys, &dp);
+        f.card = dp.deviceName;
+    }
+    no_card(f);
+    return false;
+}
+
+bool start_locked() {
     obs_capture_policy();
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "bbhost";
@@ -5515,12 +5657,33 @@ bool init_locked() {
     // The upscaler bridge (host/upscaler.h) adds what DLSS needs to the
     // instance and the device; without it, or when that fails, ours as asked.
     upscaler_open();
-    const VkInstanceCreateInfo* ici_use = upscaler_prepare_instance(&ici);
-    VkResult ir = vkCreateInstance(ici_use, nullptr, &g.instance);
-    upscaler_instance_done(ir);
-    if (ir != VK_SUCCESS && upscaler_instance_retry(&ici, ici_use)) ir = vkCreateInstance(&ici, nullptr, &g.instance);
-    if (ir != VK_SUCCESS) {
-        host_log("gpu: no Vulkan 1.3 instance%s", g_validate ? " (validation layer requested)" : "");
+    // An instance of its own for every look (host/gpu_search.h): a driver may keep its first answer for one.
+    std::vector<Candidate> usable;
+    int chosen = -1;
+    for (;;) {
+        const VkInstanceCreateInfo* ici_use = upscaler_prepare_instance(&ici);
+        VkResult ir = vkCreateInstance(ici_use, nullptr, &g.instance);
+        upscaler_instance_done(ir);
+        if (ir != VK_SUCCESS && upscaler_instance_retry(&ici, ici_use)) ir = vkCreateInstance(&ici, nullptr, &g.instance);
+        gpu_search::Look look;
+        if (ir == VK_SUCCESS) {
+            chosen = choose_device(g.instance, true, usable, look);
+        } else {
+            g.instance = VK_NULL_HANDLE;
+            look = not_started(ir);
+        }
+        const gpu_search::Next next = after_look(look, g_want_present);
+        if (next == gpu_search::Next::kTake) break;
+        if (g.instance) vkDestroyInstance(g.instance, nullptr);
+        g.instance = VK_NULL_HANDLE;
+        if (next == gpu_search::Next::kAgain) continue;
+        if (ir != VK_SUCCESS)
+            host_log("gpu: no Vulkan 1.3 instance (%s)%s", gpu_search::name(ir).c_str(), g_validate ? " (validation layer requested)" : "");
+        else if (chosen >= 0)
+            host_log("gpu: only %s, which draws on the processor (BBHOST_GPU_DEVICE=<part of its name> runs on it all the same)", look.card.c_str());
+        else
+            host_log("gpu: no Vulkan 1.3 device with VK_EXT_external_memory_host and a graphics+compute queue");
+        no_card(gpu_search::failure(look));
         return false;
     }
     if (g_validate) {
@@ -5551,12 +5714,6 @@ bool init_locked() {
         }
     }
     bool has_swapchain = false;
-    std::vector<Candidate> usable;
-    const int chosen = choose_device(g.instance, true, usable);
-    if (chosen < 0) {
-        host_log("gpu: no Vulkan 1.3 device with VK_EXT_external_memory_host and a graphics+compute queue");
-        return false;
-    }
     {
         const Candidate& c = usable[static_cast<std::size_t>(chosen)];
         g.phys = c.device;
@@ -6504,10 +6661,24 @@ bool init_locked() {
     dci.pQueueCreateInfos = qcis;
     dci.enabledExtensionCount = static_cast<std::uint32_t>(dext.size());
     dci.ppEnabledExtensionNames = dext.data();
-    const VkDeviceCreateInfo* dci_use = upscaler_prepare_device(g.instance, g.phys, &dci);
-    VkResult dr = vkCreateDevice(g.phys, dci_use, nullptr, &g.device);
-    upscaler_device_done(dr);
-    if (dr != VK_SUCCESS && dci_use != &dci) dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    VkResult dr = VK_SUCCESS;
+    for (;;) {
+        const VkDeviceCreateInfo* dci_use = upscaler_prepare_device(g.instance, g.phys, &dci);
+        dr = vkCreateDevice(g.phys, dci_use, nullptr, &g.device);
+        upscaler_device_done(dr);
+        if (dr != VK_SUCCESS && dci_use != &dci) dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+        if (dr == VK_SUCCESS && test_device_fails()) {
+            vkDestroyDevice(g.device, nullptr);
+            dr = VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (dr == VK_SUCCESS) {
+            std::lock_guard<std::mutex> lk(g_search_mu);
+            g_search.started();
+            break;
+        }
+        g.device = VK_NULL_HANDLE;
+        if (!ask_again("the graphics card could not be started", dr)) break;
+    }
     if (dr == VK_SUCCESS) upscaler_attach(g.instance, g.phys, g.device, kSlots + 2);
     if (dr == VK_SUCCESS && g.has_push_descriptor) {
         g.cmd_push_descriptor_set =
@@ -6590,7 +6761,11 @@ bool init_locked() {
                                                           : "BBHOST_DEPTH_FIRST=1");
     }
     if (g.device == VK_NULL_HANDLE) {
-        host_log("gpu: device creation failed (needs Vulkan 1.3 dynamic rendering, bufferDeviceAddress, shaderInt64, geometry shaders, host memory import)");
+        host_log("gpu: device creation failed (%s; needs Vulkan 1.3 dynamic rendering, bufferDeviceAddress, shaderInt64, geometry shaders, host memory import)",
+                 gpu_search::name(dr).c_str());
+        VkPhysicalDeviceProperties dp{};
+        vkGetPhysicalDeviceProperties(g.phys, &dp);
+        no_card({gpu_search::Step::kDevice, dr, dp.deviceName, {}, {}});
         return false;
     }
     g.get_host_pointer_props = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
@@ -11761,21 +11936,26 @@ void probe_before_device() {
             app.apiVersion = VK_API_VERSION_1_3;
             VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
             ici.pApplicationInfo = &app;
-            VkInstance instance = VK_NULL_HANDLE;
-            if (vkCreateInstance(&ici, nullptr, &instance) == VK_SUCCESS) {
-                std::vector<Candidate> usable;
-                const int chosen = choose_device(instance, false, usable);
-                if (chosen >= 0) {
-                    const Candidate& c = usable[static_cast<std::size_t>(chosen)];
-                    tight = memory_tight(c);
-                    small = small_vram(c);
-                    few = short_shared(c);
-                    integrated = c.type_rank == 3;
-                    room = integrated_room(c);
-                    free = static_cast<std::int64_t>(start_vram_free(c));
-                    vendor = c.vendor;
+            for (;;) {  // (a card not listed for the moment is looked for again: host/gpu_search.h)
+                VkInstance instance = VK_NULL_HANDLE;
+                gpu_search::Look look;
+                if (const VkResult r = vkCreateInstance(&ici, nullptr, &instance); r != VK_SUCCESS) {
+                    look = not_started(r);
+                } else {
+                    std::vector<Candidate> usable;
+                    if (const int chosen = choose_device(instance, false, usable, look); chosen >= 0) {
+                        const Candidate& c = usable[static_cast<std::size_t>(chosen)];
+                        tight = memory_tight(c);
+                        small = small_vram(c);
+                        few = short_shared(c);
+                        integrated = c.type_rank == 3;
+                        room = integrated_room(c);
+                        free = static_cast<std::int64_t>(start_vram_free(c));
+                        vendor = c.vendor;
+                    }
+                    vkDestroyInstance(instance, nullptr);
                 }
-                vkDestroyInstance(instance, nullptr);
+                if (after_look(look, false) != gpu_search::Next::kAgain) break;
             }
         }
         int unknown = -1;
@@ -11863,6 +12043,13 @@ const memory_policy::Policy& host_gpu_memory_policy() {
 bool host_gpu_available() {
     std::lock_guard<GpuMutex> lock(g.mu);
     return init_locked();
+}
+
+bool host_gpu_off() { return !g_enabled; }
+
+std::string host_gpu_failure() {
+    std::lock_guard<std::mutex> lk(g_search_mu);
+    return g_no_card;
 }
 
 GpuStats host_gpu_stats() {

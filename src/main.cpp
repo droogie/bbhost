@@ -446,6 +446,25 @@ void log_cpu() {
              hybrid ? ", hybrid" : "", std::thread::hardware_concurrency());
 }
 
+// What the player has to read before bbhost ends, in a box on a thread of its
+// own: the exit goes on after two minutes even if nobody closes it - three
+// seconds in a `test`, where nobody is there to.
+void tell_player(const char* title, const std::string& text, bool test) {
+    static std::atomic<bool> closed{false};
+    static std::string head, box;
+    head = title;
+    box = text;
+    std::thread([] {
+        host_window_error_box(head.c_str(), box.c_str());
+        closed.store(true);
+    }).detach();
+    const int ticks = test ? 30 : 1200;
+    g_exit_pumps.store(true);  // the game's window answers while the box is up
+    for (int i = 0; i < ticks && !closed.load(); ++i) {
+        exit_step("showing the player a message");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
 }  // namespace
 
 // The reports a run prints when it is ended from outside: SIGTERM from
@@ -476,21 +495,7 @@ void device_lost_exit(bool windowed) {
         }
         text += "Loading screens record where the GPU was, so if it happens again in one, the log says more. Please send the log "
                 "(run-bbhost.bat writes it to the logs folder).";
-        // The box on a thread of its own: the exit goes on after a while even
-        // if nobody closes it.
-        static std::atomic<bool> closed{false};
-        static std::string box;
-        box = text;
-        std::thread([] {
-            host_window_error_box("bbhost: the graphics card stopped responding", box.c_str());
-            closed.store(true);
-        }).detach();
-        const int ticks = test ? 30 : 1200;  // 3 s / 2 min
-        g_exit_pumps.store(true);  // the game's window answers while the box is up
-        for (int i = 0; i < ticks && !closed.load(); ++i) {
-            exit_step("showing the device-lost message");
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
+        tell_player("bbhost: the graphics card stopped responding", text, test);
     }
     // A save being written finishes first.
     exit_wait_for_saves(windowed);
@@ -684,6 +689,17 @@ void start_failure(const std::string& text, bool headless) {
     if (n > 0) MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), w.data(), n);
     MessageBoxW(nullptr, w.c_str(), L"bbhost", MB_OK | MB_ICONERROR);
 #endif
+}
+
+// A window that no picture will ever come to: no graphics card, or one that did
+// not start (host/gpu_search.h). The game would run behind it, heard and not
+// seen, so the player is told why and bbhost ends before the game has begun:
+// exit code 5.
+[[noreturn]] void no_picture_exit(const std::string& text) {
+    decide_log(true);  // its text in the log whatever the setting, as start_failure's
+    host_log("exit: no picture for the window; bbhost ends (exit code 5):\n%s", text.c_str());
+    tell_player("bbhost cannot draw the game", text, std::getenv("BBHOST_TEST_NO_DEVICE") || std::getenv("BBHOST_TEST_DEVICE_FAIL"));
+    host_end_process(5);
 }
 }  // namespace
 
@@ -1548,6 +1564,8 @@ int main(int argc, char** argv) {
         windowed = host_window_start(cfg.width, cfg.height, "Bloodborne (bbhost)");
         if (!windowed) {
             host_log("running headless");
+        } else if (const std::string why = host_window_failure(); !why.empty()) {
+            no_picture_exit(why);
         } else {
             discord_presence_start();  // its thread; the setting turns it on (host_options_apply)
             host_options_apply();  // the display settings, now that there is one
