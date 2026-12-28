@@ -1,10 +1,13 @@
 // A start without a graphics card (host/gpu_search.h): how long it looks again
 // and for what, over all of its looks together, what it runs on in the end,
-// and what the player is told.
+// and what the player is told, in lines a message box can show.
+#include "host/box_lines.h"
 #include "host/gpu_search.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -223,6 +226,51 @@ void the_texts() {
     CHECK(brief("") == "" && brief("One.") == "One" && brief("One.\n\nTwo.") == "One");
 }
 
+// The texts cut into lines (host/box_lines.h): only blanks become line breaks,
+// no line is longer than asked but one of a single word, and none ends before
+// it has to.
+void the_lines() {
+    const auto characters = [](const std::string& s) {
+        std::size_t n = 0;
+        for (const char c : s) n += (static_cast<unsigned char>(c) & 0xc0) != 0x80;
+        return n;
+    };
+    const auto check = [&](const std::string& text, std::size_t most) {
+        const std::string c = box_lines::cut(text, most);
+        CHECK(c.size() == text.size());
+        if (c.size() != text.size()) return;
+        for (std::size_t from = 0; from <= c.size();) {
+            const std::size_t end = std::min(c.find('\n', from), c.size());
+            const std::string line = c.substr(from, end - from);
+            CHECK(characters(line) <= most || line.find(' ') == std::string::npos);
+            if (end < c.size() && text[end] == ' ') {  // cut here: the next word had no room
+                const std::size_t next = std::min(c.find_first_of(" \n", end + 1), c.size());
+                CHECK(characters(line) + 1 + characters(c.substr(end + 1, next - end - 1)) > most);
+            }
+            from = end + 1;
+        }
+        for (std::size_t i = 0; i < c.size(); ++i) CHECK(c[i] == text[i] || (text[i] == ' ' && c[i] == '\n'));
+    };
+    std::vector<std::string> texts = {"", "One.", "One.\n\nTwo.", "\n", "abcdefghijklmnopqrstuvwxyz and more", "a b c d e f g h i j k l m n o p"};
+    for (const Step st : {Step::kNoDriver, Step::kDriver, Step::kCards, Step::kSoftware, Step::kUnfit, Step::kDevice, Step::kSetup, Step::kWindow})
+        texts.push_back(told({st, kNotStarted, "NVIDIA GeForce RTX 4070", "a detail", {"GeForce GTX 660: Vulkan below 1.3"}}));
+    unsigned seed = 1;
+    const auto roll = [&seed](unsigned n) { return (seed = seed * 1103515245u + 12345u) / 65536u % n; };
+    for (int i = 0; i < 400; ++i) {
+        std::string t;
+        for (unsigned w = roll(40); w; --w) {
+            for (unsigned l = 1 + roll(roll(10) ? 9 : 40); l; --l)
+                t += roll(12) ? std::string(1, static_cast<char>('a' + roll(26))) : std::string("\xc3\xa4");
+            t += roll(9) ? " " : "\n";
+        }
+        texts.push_back(t + "end");
+    }
+    for (const std::string& t : texts)
+        for (const std::size_t most : {std::size_t{10}, std::size_t{31}, box_lines::kMost}) check(t, most);
+    CHECK(box_lines::cut("one two three", 7) == "one two\nthree");
+    CHECK(box_lines::cut("one two three", 6) == "one\ntwo\nthree");
+}
+
 }  // namespace
 
 int main() {
@@ -230,6 +278,7 @@ int main() {
     what_ends_it();
     what_it_runs_on();
     the_texts();
+    the_lines();
     std::printf("gpu_search_test: %d failed\n", g_fail);
     return g_fail ? 1 : 0;
 }

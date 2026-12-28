@@ -49,6 +49,7 @@
 #include "host/plugins.h"
 #include "host/sampler.h"
 #include "host/audio.h"
+#include "host/box_lines.h"
 #include "host/foreign_hooks.h"
 #include "host/frame_stats.h"
 #include "host/perf_meter.h"
@@ -453,7 +454,7 @@ void tell_player(const char* title, const std::string& text, bool test) {
     static std::atomic<bool> closed{false};
     static std::string head, box;
     head = title;
-    box = text;
+    box = box_lines::cut(text);
     std::thread([] {
         host_window_error_box(head.c_str(), box.c_str());
         closed.store(true);
