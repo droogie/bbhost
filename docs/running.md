@@ -984,6 +984,9 @@ What keeps them short, all of it on unless you turn it off:
 - The game's packed files are unpacked by bbhost's own code, in about half the
   time the game's zlib takes ([decomp](decomp.md#packed-files-srcdecompfiles);
   `BBHOST_DECOMP_OFF=sub_2a19910`: the game's).
+- All three of the game's unpacking threads work on it. The game lets two work,
+  another pair on a loading screen than in play (`BBHOST_LOADING_UNPACKERS=2`:
+  two; `[streaming] all_post_processors` is the same for play, and off).
 - It goes through all of a map's parts in one frame. The game looks at 20 of
   them a frame, which in play spreads the work of a street coming up; on a
   loading screen that is only waiting, 150 frames a round in Cathedral Ward
@@ -999,7 +1002,7 @@ loading: 1.98 s (flips 3458-3653, 100 of them not shown); 2088 packed files, 555
 ```
 
 The last number is the time the unpacking threads were at work, added up. Close
-to twice the load's length means they were busy all the time; much less,
+to three times the load's length means they were busy all the time; much less,
 that they waited: for the drive the game lies on, most often on an area's
 first visit, or for the game's main thread to take in what they had made.
 

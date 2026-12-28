@@ -22,8 +22,8 @@ with the functions added since):
 | Rewritten as source, on the decomp list (`src/decomp/`) | 232, all of which a default run places |
 | Others whose first instructions lead into bbhost (hooks of GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus; four functions replaced before the list existed) | 166 |
 | **Rewritten or hooked at the entry** | **398** |
-| With a byte changed further in only (redirected calls, byte patches) | 117; 195 at 60 fps |
-| **With any code byte changed** | **515; 593 at 60 fps** |
+| With a byte changed further in only (redirected calls, byte patches) | 118; 196 at 60 fps |
+| **With any code byte changed** | **516; 594 at 60 fps** |
 | The game's own code | everything else |
 
 The TLS rewrite also changes one instruction at each of 17,127 sites in about

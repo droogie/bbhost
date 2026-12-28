@@ -167,6 +167,40 @@ GUEST_ABI std::int64_t last_state_hook(std::uint64_t, const std::uint64_t* saved
     return 0;  // the state runs as ever
 }
 
+// ---- all the unpacking threads on a loading screen ----
+// What the file loaders read is unpacked and built by the resource system's
+// post-processors (Core.Res.PostProcessor_0 to _2; decomp/files/unpack.cpp),
+// and SprjFileRepository::ApplyWorkerMode (sub_1827e50) lets two of the three
+// work: _0 and _1 in play, _0 and _2 on a loading screen. The third is held,
+// by a 0 in its state word. Here _1 goes on working on a loading screen: the
+// 0 becomes the 2 it starts with and play leaves there, so it needs no waking.
+// (All three in play: patches/ingame-post-processors.toml.)
+// BBHOST_LOADING_UNPACKERS=2: two, as the game has it.
+constexpr std::uint64_t kHoldsPostProcessor1 = 0x182804f;
+void loading_unpackers_install(ElfImage* image) {
+    if (const char* e = std::getenv("BBHOST_LOADING_UNPACKERS"); e && e[0] == '2') {
+        host_log("loading: two of the three unpacking threads work on a loading screen, as the game has it (BBHOST_LOADING_UNPACKERS=2)");
+        return;
+    }
+    static constexpr std::uint8_t kStores[8] = {0x41, 0xc7, 0x84, 0x24, 0x88, 0x09, 0x00, 0x00};  // mov dword [r12+0x988], and the 4 bytes it writes
+    const std::uint64_t at = image->mem.slide + (kHoldsPostProcessor1 - kPreferredGuestSlide);
+    auto* p = static_cast<std::uint8_t*>(guest_ptr(image->mem, at));
+    if (std::memcmp(p, kStores, sizeof kStores) != 0) {
+        host_log("loading: refused, 0x%llx is not where the second unpacking thread is held; two work on a loading screen",
+                 static_cast<unsigned long long>(kHoldsPostProcessor1));
+        return;
+    }
+    if (p[8] == 0) {  // (a player's patch file may have set it)
+        if (!guest_protect_rwx(&image->mem, at & ~0xfffull, 0x1000)) {
+            host_log("loading: cannot unprotect the unpacking threads' switch; two work on a loading screen");
+            return;
+        }
+        p[8] = 2;
+        guest_protect_rx(&image->mem, at & ~0xfffull, 0x1000);
+    }
+    host_log("loading: all three unpacking threads work on a loading screen (BBHOST_LOADING_UNPACKERS=2: two, as the game has it)");
+}
+
 // ---- all of a map block's parts in a frame on a loading screen (engine/map_parts.h) ----
 std::atomic<std::int32_t> g_parts_a_frame{map_parts::kInPlay};  // what the game's walk of them reads (loading_tick)
 void loading_parts_install(ElfImage* image) {
@@ -198,6 +232,7 @@ void loading_parts_install(ElfImage* image) {
 
 void loading_install(ElfImage* image) {
     if (!image || image->sha256 != kEboot109Sha256) return;
+    loading_unpackers_install(image);
     loading_parts_install(image);
     if (!g_hold_enabled) {
         host_log("loading: the loading screen does not wait for the shaders (BBHOST_LOAD_HOLD=0)");
