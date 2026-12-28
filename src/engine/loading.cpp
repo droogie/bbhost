@@ -1,12 +1,14 @@
 #include "guest_abi.h"
 #include "engine/loading.h"
 #include "core/elf.h"
+#include "core/memory.h"
 #include "decomp/files/unpack.h"
 #include "decomp/tasks/runner.h"
 #include "engine/graphics_patch.h"
 
 #include "engine/addr.h"
 #include "engine/frame_rate.h"
+#include "engine/map_parts.h"
 #include "hle/modules.h"
 #include "hle/np.h"
 #include "host/gpu.h"
@@ -18,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 
 namespace {
 
@@ -164,10 +167,38 @@ GUEST_ABI std::int64_t last_state_hook(std::uint64_t, const std::uint64_t* saved
     return 0;  // the state runs as ever
 }
 
+// ---- all of a map block's parts in a frame on a loading screen (engine/map_parts.h) ----
+std::atomic<std::int32_t> g_parts_a_frame{map_parts::kInPlay};  // what the game's walk of them reads (loading_tick)
+void loading_parts_install(ElfImage* image) {
+    using namespace map_parts;
+    if (const char* e = std::getenv("BBHOST_LOADING_PARTS"); e && std::atoi(e) == kInPlay) {
+        host_log("loading: a loading screen goes through a map block's parts 20 a frame, as the game has it (BBHOST_LOADING_PARTS=20)");
+        return;
+    }
+    static_assert(sizeof(g_parts_a_frame) == 4 && decltype(g_parts_a_frame)::is_always_lock_free);
+    const std::uint64_t slide = image->mem.slide - kPreferredGuestSlide, budget = slide + kBudget;
+    auto* p = static_cast<std::uint8_t*>(guest_ptr(image->mem, budget));
+    const bool ours = std::memcmp(p, kBudgetBytes, sizeof(kBudgetBytes)) == 0 && std::memcmp(p + (kBudgetOn - kBudget), kOnBytes, sizeof(kOnBytes)) == 0;
+    auto* c = ours ? static_cast<std::uint8_t*>(engine_exec_page_near(budget)) : nullptr;
+    const std::uint64_t at = reinterpret_cast<std::uint64_t>(c);
+    const std::uint64_t lo = budget & ~0xfffull, hi = (slide + kAgain + sizeof(kNop) + 0xfff) & ~0xfffull;
+    std::uint8_t to_stub[sizeof(kBudgetBytes)];
+    if (!c || stub(c, at, slide, &g_parts_a_frame) != kStubBytes || !jump(to_stub, slide, at) || !guest_protect_rwx(&image->mem, lo, hi - lo)) {
+        host_log("loading: refused, 0x%llx is not where a map block's parts are counted; a loading screen goes through them 20 a frame",
+                 static_cast<unsigned long long>(kBudget));
+        return;
+    }
+    std::memcpy(p + (kAgain - kBudget), kNop, sizeof(kNop));
+    std::memcpy(p, to_stub, sizeof(to_stub));
+    guest_protect_rx(&image->mem, lo, hi - lo);
+    host_log("loading: a loading screen goes through all of a map block's parts in a frame (BBHOST_LOADING_PARTS=20: 20, as the game has it)");
+}
+
 }  // namespace
 
 void loading_install(ElfImage* image) {
     if (!image || image->sha256 != kEboot109Sha256) return;
+    loading_parts_install(image);
     if (!g_hold_enabled) {
         host_log("loading: the loading screen does not wait for the shaders (BBHOST_LOAD_HOLD=0)");
         return;
@@ -214,6 +245,8 @@ void loading_tick(std::uint64_t flip) {
     }
     if (g_cutscene.exchange(cutscene, std::memory_order_relaxed) != cutscene)
         host_log("cutscene: %s, flip %llu", cutscene ? "begins" : "ends", static_cast<unsigned long long>(flip));
+    // (While a cutscene plays or is queued the frames count, as below.)
+    g_parts_a_frame.store(loading && !cutscene ? map_parts::kAll : map_parts::kInPlay, std::memory_order_relaxed);
     const bool fast = g_fast_enabled && loading && !cutscene && frame_rate_converted();  // every converted rate
     if (g_fast.exchange(fast, std::memory_order_relaxed) != fast) hle_video_set_loading_uncapped(fast);
     if (loading && !was) {

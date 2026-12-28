@@ -984,6 +984,10 @@ What keeps them short, all of it on unless you turn it off:
 - The game's packed files are unpacked by bbhost's own code, in about half the
   time the game's zlib takes ([decomp](decomp.md#packed-files-srcdecompfiles);
   `BBHOST_DECOMP_OFF=sub_2a19910`: the game's).
+- It goes through all of a map's parts in one frame. The game looks at 20 of
+  them a frame, which in play spreads the work of a street coming up; on a
+  loading screen that is only waiting, 150 frames a round in Cathedral Ward
+  (`BBHOST_LOADING_PARTS=20`: 20 there too).
 
 A load whose shaders are not built yet waits for them, up to 10 seconds
 ([rendering](rendering.md)): the world's first frames would stutter otherwise.

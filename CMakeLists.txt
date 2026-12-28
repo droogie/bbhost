@@ -1715,6 +1715,13 @@ if(UNIX)
   target_include_directories(safe_place_test PRIVATE src tests)
   add_test(NAME safe_place_test COMMAND safe_place_test)
   set_tests_properties(safe_place_test PROPERTIES SKIP_RETURN_CODE 77)
+  # A map block's parts, 20 a frame in play and all at once on a loading screen (engine/map_parts.h): the game's own walk
+  # of them with ours in place. Skips without the eboot.
+  add_executable(map_parts_test tests/map_parts_test.cpp)
+  target_link_libraries(map_parts_test PRIVATE eboot_kit pthread)
+  target_include_directories(map_parts_test PRIVATE src tests)
+  add_test(NAME map_parts_test COMMAND map_parts_test)
+  set_tests_properties(map_parts_test PROPERTIES SKIP_RETURN_CODE 77)
   # An area's lights straight up or down, and all of them over many frames (engine/light_angles.h): every place of the
   # game's inline arcsine, its own code against ours, and the light set's update. Skips without the eboot.
   add_executable(light_angles_test tests/light_angles_test.cpp)
