@@ -997,6 +997,11 @@ if(UNIX)
     else()
       add_test(NAME ngx_bridge_test COMMAND ngx_bridge_test)
     endif()
+    # What AMD's library is told of a device's memory (host/ffx_memory.h).
+    add_executable(ffx_memory_test tests/ffx_memory_test.cpp)
+    target_include_directories(ffx_memory_test PRIVATE src)
+    target_link_libraries(ffx_memory_test PRIVATE Vulkan::Headers)
+    add_test(NAME ffx_memory_test COMMAND ffx_memory_test)
     # host/upscaler.cpp's FSR on Linux: bbhost's FidelityFX library beside
     # bbhost, alone and with the NGX bridge, and on a device it cannot run on.
     if(TARGET bbhost_fidelityfx_vk)

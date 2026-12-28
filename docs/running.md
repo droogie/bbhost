@@ -1138,6 +1138,17 @@ lines say whether it runs (`FSR available: 3.1.6`) or why not. It needs a
 Vulkan 1.1 GPU with subgroup quad operations in compute shaders, which every
 current driver has.
 
+AMD's library chooses the memory of the pictures it works on by itself: the
+last type in the driver's list that lies on the GPU and that the processor does
+not see. Mesa's driver for AMD's GPUs, the Steam Deck's, ends that list with
+the types the GPU does not cache, and in those FSR ran slower than it needs
+to. Since v0.3.2 bbhost leaves these types out of what the library is told
+(`host/ffx_memory.h`). On a Steam Deck, at 1280x800, FSR 3 takes 3.5 ms of the
+GPU's frame at Native AA where it took 6.6, 2.9 at Quality where it took 4.0
+and 2.5 at Performance where it took 3.1. The log says
+`upscaler: AMD's library is kept out of the memory this GPU does not cache`,
+and `BBHOST_FFX_UNCACHED=1` leaves the choice to the library again.
+
 On Linux, DLSS needs an NVIDIA RTX card with NVIDIA's own driver, a recent
 one (the driver brings NVIDIA's NGX, which runs DLSS; Nouveau and NVK cannot).
 The Linux package carries `libbbhost_ngx_bridge.so`, bbhost's NGX bridge (the

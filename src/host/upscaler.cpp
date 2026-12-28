@@ -2,6 +2,7 @@
 
 #include "bbhost_version.h"
 #include "core/config.h"
+#include "host/ffx_memory.h"
 #include "host/plugins.h"
 #include "host/settings.h"
 #include "log.h"
@@ -334,7 +335,10 @@ void upscaler_attach(VkInstance instance, VkPhysicalDevice phys, VkDevice device
     dd.physical_device = phys;
     dd.device = device;
     dd.get_instance_proc_addr = vkGetInstanceProcAddr;
-    dd.get_device_proc_addr = vkGetDeviceProcAddr;
+    VkPhysicalDeviceMemoryProperties mp{};
+    if (auto memory = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties")))
+        memory(phys, &mp);
+    dd.get_device_proc_addr = ffx_memory::look_up(mp);
     UpscalerCaps c;
     if (g_ub && g_ub->attach_device(g_ctx, &dd) != UB_OK) {
         host_log("upscaler: attach failed: %s", g_ub->last_error(g_ctx));

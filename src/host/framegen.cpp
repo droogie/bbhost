@@ -3,6 +3,7 @@
 #include "core/config.h"
 #include "engine/loading.h"
 #include "hle/modules.h"
+#include "host/ffx_memory.h"
 #include "host/gpu.h"
 #include "host/settings.h"
 #include "log.h"
@@ -454,7 +455,9 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
     backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
     backend.deviceContext.vkDevice = device;
     backend.deviceContext.vkPhysicalDevice = phys;
-    backend.deviceContext.vkDeviceProcAddr = vkGetDeviceProcAddr;
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+    backend.deviceContext.vkDeviceProcAddr = ffx_memory::look_up(mp);
     ffxCreateContextDescFrameGeneration fg{};
     fg.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
     fg.header.pNext = &backend.header;
