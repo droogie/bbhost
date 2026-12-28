@@ -2033,14 +2033,14 @@ first three, and no sooner than 10 s after a loading screen, as the first
 probe: the pool working at Central Yharnam at 2560x1600 ran up to 5% under its
 later rate in those seconds while resting did not, so a trial there compared
 the arrival, not the place. 8% slower resting after the switch's 1.5 s and
-1.5 s counted is a clear answer at once - the pool works, and no trial and no
-probe come for 40 s, then 160, then 240; else, after 4 s counted, the pool
-works again as long, and the rest goes on as the GPU's where it ran within 2%
-of the work on either side of it (the laptop below, 96-98% busy resting and
-0.2-1.0% slower; Central Yharnam at 2560x1600 on an RTX 4070, 0.1-0.9% slower),
-else the pool works and the next trial waits for the next experiment. A rest
-so kept ends as any GPU-bound rest, and also where its frame falls 5% under
-what its trial found with the game held
+1.5 s counted, or 20% slower in two windows in a row before that, is a clear
+answer at once - the pool works, and no trial and no probe come for 40 s, then
+160, then 240; else, after 4 s counted, the pool works again as long, and the
+rest goes on as the GPU's where it ran within 2% of the work on either side of
+it (the laptop below, 96-98% busy resting and 0.2-1.0% slower; Central Yharnam
+at 2560x1600 on an RTX 4070, 0.1-0.9% slower), else the pool works and the next
+trial waits for the next experiment. A rest so kept ends as any GPU-bound rest,
+and also where its frame falls 5% under what its trial found with the game held
 back 20% (a heavier place) or, the GPU under 90% resting, when the next
 experiment comes due - an answer 2% from the line can be the windows' noise -
 and a trial asks anew; resting GPU-bound it is never asked. At a cap nothing
@@ -2050,90 +2050,92 @@ v0.2.39 it ran only with tooling (off by default there), the performance overlay
 or the GPU busy graph, so a player's pool decided by the cap's rule and the
 experiments alone and the same player's with the overlay on - or our tests,
 tooling on - by the GPU-bound rest too; since v0.2.40 the meter runs whenever a
-duty decides by it, whatever Tooling says (the log's `gpu: busy meter on`
-line says why): the pool's, the run commit's, or the recorder's rest - its
-GPU-bound rest and its rest at a cap, which begins only with the GPU busy under
-85% of the frame (`host/recorder_rest.h`), so on every setup that records on
-the recorder's thread (the default). `BBHOST_GPU_BUSY=0` still turns it off: no window is then
+duty decides by it, whatever Tooling says (the log's `gpu: busy meter on` line
+says why): the pool's, the run commit's, or the recorder's rest - its GPU-bound
+rest and its rest at a cap, which begins only with the GPU busy under 85% of the
+frame (`host/recorder_rest.h`), so on every setup that records on the recorder's
+thread (the default). `BBHOST_GPU_BUSY=0` still turns it off: no window is then
 GPU-bound, no GPU-bound rest or trial begins, and the cap's rule and the
-experiments decide alone, under either rule (the trial's measure and verdict
-are frame rates; its start and a kept rest's end read the meter).
-The steady pace's held rate (V-Sync off or Variable, a cap the frames do not
-reach: [docs/performance.md](performance.md)) is no cap under rule 1 either:
-a frame it holds is judged as uncapped. Taken for a cap, a rest begun in a menu
-that met the real one went on through the world - the pace followed the resting
-frames down, so the frame was never far under its rate - and on an RTX 3070 Ti
-Laptop GPU with V-Sync off two runs of three rested the pool for every second
-in the world.
-Where the GPU is the limit and no cap holds the frame the pool works: no GPU
-trial, no probe while the frame is the GPU's, and a rest the GPU takes over
+experiments decide alone, under either rule (the trial's measure and verdict are
+frame rates; its start and a kept rest's end read the meter). The steady pace's
+held rate (V-Sync off or Variable, a cap the frames do not reach:
+[docs/performance.md](performance.md)) is no cap under rule 1 either: a frame it
+holds is judged as uncapped. Taken for a cap, a rest begun in a menu that met
+the real one went on through the world - the pace followed the resting frames
+down, so the frame was never far under its rate - and on an RTX 3070 Ti Laptop
+GPU with V-Sync off two runs of three rested the pool for every second in the
+world. Where the GPU is the limit and no cap holds the frame the pool works: no
+GPU trial, no probe while the frame is the GPU's, and a rest the GPU takes over
 ends - one at a cap too, once the limiter no longer waits: a rest the title's
-menus began at an uncapped game's 960 cap went on through GPU-bound places
-for good in v0.2.40 (`BBHOST_GXVK_REST_GPU=1`: the trial decides, as above).
-Resting, the command processor draws every draw in order, and its long draws land on the
-frame where the pool's do not: on an RTX 3070 Ti Laptop GPU uncapped at 1080p
-the trial's GPU-bound rests held the frame rate (within 1%) with the
+menus began at an uncapped game's 960 cap went on through GPU-bound places for
+good in v0.2.40 (`BBHOST_GXVK_REST_GPU=1`: the trial decides, as above).
+Resting, the command processor draws every draw in order, and its long draws
+land on the frame where the pool's do not: on an RTX 3070 Ti Laptop GPU uncapped
+at 1080p the trial's GPU-bound rests held the frame rate (within 1%) with the
 99th-percentile frame at 13.2 / 11.6 / 13.9 ms against 11.6 / 10.7 / 11.5 with
-the pool always working (Old Yharnam, Central Yharnam, the Nightmare of
-Mensis), and its 4-s phases could not tell - the work after a trial's rest
-came as unevenly as the rest (their 99th percentiles within 3% at Old Yharnam,
-where the runs' differed 14%). Elsewhere a rest an experiment's frame rate
-allows goes on only where its frames come as evenly as working's: a probe and
-an ask compare their resting phase with their working one, and a rest at a cap
-is judged 5.5 s into it and again 4 s later against the 4 s of working windows
-at the cap before it (with the frames measured, a rest at a cap waits for
-them). A frame is the interval between two of the game's flips - those the
-frame statistics take their percentiles of: the main loop's own interval is
-the limiter's at a cap (at Central Yharnam at a 120 cap on an RTX 4070 it read
-8.3 ms resting while the flips' 99th percentile was 11.5 against 9.2 working
-at the same 119.9 fps). The phases' late frames are counted - longer than 1.3
-times their half-second window's mean interval: there 1.4-1.5% of the resting
-frames against 0.0-0.1% working. Where more of the rest's frames are late than
-working's share of them would bring by chance one time in twenty, and at
-least half a percent of its frames more, the pool works, and at a cap the next
-rest there waits the cap's backoff, doubled. Not the 99th percentile: with
-about 1% of the frames long anyway, a 4-s phase's 99th percentile jumps
-between the bulk and the long ones - on an RTX 3070 Ti Laptop GPU at a 60 cap
-two 4-s phases of one working run differed by up to 37%, and a rule of 6%
-longer would have woken 44% of such rests at that cap and a third of its real
-ones, whose frames came as evenly as working's; the count, replayed on both
-machines' recorded flips, wakes none of either and every one of the RTX
-4070's uneven rests at Central Yharnam. A rest at a cap carried across a
-loading screen (from the title's menus) works at the next place's first window
-with flips, and that place's frames judge its next rest there. Rule 0 judges
-no evenness and rests GPU-bound as v0.2.38 did. `BBHOST_GXVK_REST_EVEN=0`: the
-frame rate alone; `=L,C,S`: a frame late at L times its window's mean, the
-chance C and the share S. The duty's windows in the log
-(`BBHOST_GXVK_LISTS_REST_LOG=1`) carry their flips' 99th percentile and late
-ones, and the verdicts both phases'.
-`BBHOST_GXVK_REST_RULE=0` keeps v0.2.38's rule; `=2` runs the trial with
-v0.2.38's rule stepped beside it on the same windows, the places where the two
-would part logged and counted in the duty's report. Whether resting costs the
-frame nothing is measured at each place, both ways: 10 s after the pool began
-to work there, an experiment rests it for 5.5 s and lets it work for 5.5 s
-more, and compares the
-frame rate resting with the windows on either side of it; under 0.5% slower
-resting, the pool rests, and an ask now and then (work, then rest again,
-compared the same way) looks again, twice as far apart each time (to 4
-minutes). An 8% difference decides in 3 s and puts the next experiment four
-times as far away. Where resting holds the game back by the command processor's
-backlog under 10% of the time, the pool has nothing to shorten: it rests unless
-resting is 8% slower, and no ask is made while that lasts (the frame rate
-alone, a few seconds each way, can be 2-3% off at such a place). Each switch
-takes 1-2 s to settle either way, and the first 1.5 s of each phase are not
-counted. On an RTX 4070 with two Xeon Gold 6230 (1080p, uncapped) the pool is
-worth 9-13% at Old Yharnam and 7-11% at Cainhurst's courtyard, and costs 1-3.5%
-in the sewers under Central Yharnam, where its two threads beside the game's
-slow the game's own code; under Windows on an RTX 3070 Ti Laptop GPU (16
-hardware threads) it is worth 24-32% at Old Yharnam, 2-4% at the Nightmare of
-Mensis and Cainhurst's courtyard, about 4% in the sewer pit, and 0-4% at
-Central Yharnam from one sitting to the next. Each place after a loading screen
-starts working, and a rest at a cap ends once the frame is under 85% of the cap
-for 3 s (the title's menus meet an uncapped game's 960 cap).
-`BBHOST_GXVK_LISTS_REST=0`: the pool never rests; `=always`: it always does
-(what resting costs against the pool off); `=cycle:N` rests and works N frames
-each in turn (a check); `BBHOST_GXVK_LISTS_REST_LOG=1`: every window of the
-rule in the log.
+the pool always working (Old Yharnam, Central Yharnam, the Nightmare of Mensis),
+and its 4-s phases could not tell - the work after a trial's rest came as
+unevenly as the rest (their 99th percentiles within 3% at Old Yharnam, where the
+runs' differed 14%). Elsewhere a rest an experiment's frame rate allows goes on
+only where its frames come as evenly as working's: a probe and an ask compare
+their resting phase with their working one, and a rest at a cap is judged 5.5 s
+into it and again 4 s later against the 4 s of working windows at the cap before
+it (with the frames measured, a rest at a cap waits for them). A frame is the
+interval between two of the game's flips - those the frame statistics take their
+percentiles of: the main loop's own interval is the limiter's at a cap (at
+Central Yharnam at a 120 cap on an RTX 4070 it read 8.3 ms resting while the
+flips' 99th percentile was 11.5 against 9.2 working at the same 119.9 fps). The
+phases' late frames are counted - longer than 1.3 times their half-second
+window's mean interval: there 1.4-1.5% of the resting frames against 0.0-0.1%
+working. Where more of the rest's frames are late than working's share of them
+would bring by chance one time in twenty, and at least half a percent of its
+frames more, the pool works, and at a cap the next rest there waits the cap's
+backoff, doubled. Not the 99th percentile: with about 1% of the frames long
+anyway, a 4-s phase's 99th percentile jumps between the bulk and the long ones -
+on an RTX 3070 Ti Laptop GPU at a 60 cap two 4-s phases of one working run
+differed by up to 37%, and a rule of 6% longer would have woken 44% of such
+rests at that cap and a third of its real ones, whose frames came as evenly as
+working's; the count, replayed on both machines' recorded flips, wakes none of
+either and every one of the RTX 4070's uneven rests at Central Yharnam. A rest
+at a cap carried across a loading screen (from the title's menus) works at the
+next place's first window with flips, and that place's frames judge its next
+rest there. Rule 0 judges no evenness and rests GPU-bound as v0.2.38 did.
+`BBHOST_GXVK_REST_EVEN=0`: the frame rate alone; `=L,C,S`: a frame late at L
+times its window's mean, the chance C and the share S. The duty's windows in the
+log (`BBHOST_GXVK_LISTS_REST_LOG=1`) carry their flips' 99th percentile and late
+ones, and the verdicts both phases'. `BBHOST_GXVK_REST_RULE=0` keeps v0.2.38's
+rule; `=2` runs the trial with v0.2.38's rule stepped beside it on the same
+windows, the places where the two would part logged and counted in the duty's
+report. Whether resting costs the frame nothing is measured at each place, both
+ways: 10 s after the pool began to work there, an experiment rests it for 5.5 s
+and lets it work for 5.5 s more, and compares the frame rate resting with the
+windows on either side of it; under 0.5% slower resting, the pool rests, and an
+ask now and then (work, then rest again, compared the same way) looks again,
+twice as far apart each time (to 4 minutes). An 8% difference decides in 3 s, a
+rest 20% slower in two half-second windows in a row (the switch's own among
+them) in 1 s, and either puts the next experiment four times as far away - the
+next place's first too, 40 s after its loading screen: on an RTX 4070 at
+2560x1440 the places run 28-47% slower resting, which was three seconds at 95
+frames a second in the middle of 166, 10 s after every arrival. Of 384 such
+experiments on record at that machine and the laptop below, none that found
+resting to cost under 8% had a second window under 86% of the frame rate before
+it. Where resting holds the game back by the command processor's backlog under
+10% of the time, the pool has nothing to shorten: it rests unless resting is 8%
+slower, and no ask is made while that lasts (the frame rate alone, a few seconds
+each way, can be 2-3% off at such a place). Each switch takes 1-2 s to settle
+either way, and the first 1.5 s of each phase are not counted. On an RTX 4070
+with two Xeon Gold 6230 (1080p, uncapped) the pool is worth 9-13% at Old Yharnam
+and 7-11% at Cainhurst's courtyard, and costs 1-3.5% in the sewers under Central
+Yharnam, where its two threads beside the game's slow the game's own code; under
+Windows on an RTX 3070 Ti Laptop GPU (16 hardware threads) it is worth 24-32% at
+Old Yharnam, 2-4% at the Nightmare of Mensis and Cainhurst's courtyard, about 4%
+in the sewer pit, and 0-4% at Central Yharnam from one sitting to the next. Each
+place after a loading screen starts working, and a rest at a cap ends once the
+frame is under 85% of the cap for 3 s (the title's menus meet an uncapped game's
+960 cap). `BBHOST_GXVK_LISTS_REST=0`: the pool never rests; `=always`: it always
+does (what resting costs against the pool off); `=cycle:N` rests and works N
+frames each in turn (a check); `BBHOST_GXVK_LISTS_REST_LOG=1`: every window of
+the rule in the log.
 
 **The upload heap's vertex records (`BBHOST_GXVK_LISTS_VERTEX`, on since
 v0.2.41 where vertex data is copied as recorded, below).** The pool refuses every tessellated draw -
