@@ -2702,10 +2702,11 @@ the same range in 4 bytes a pixel for 8 (`scene-colour`,
 | Reduced | R11G11B10F: steps of 1.6% of a value, 3.1% in blue, so a slow gradient in fog or a dark sky can show them |
 
 An integrated GPU reads and writes the computer's own memory, and there
-`Reduced` tells most: 1.8% more frames on a Steam Deck over five places (0.16 ms
-a frame), 3% on a Radeon 680M under Windows at 1280x800, against 1.6% on an RTX
-3070 Ti at 3840x2160. From v0.2.27 to v0.3.1 everybody had it. A change makes
-the scene's targets again while the game runs; a plugin's 8-bit colour
+`Reduced` tells at any size: 1.8% more frames on a Steam Deck over five places
+(0.16 ms a frame), 3% on a Radeon 680M under Windows at 1280x800. A graphics
+card has something of it at 3840x2160: 1.6% on an RTX 3070 Ti, 3% on an RTX
+4070. From v0.2.27 to v0.3.1 everybody had it. A change makes the scene's
+targets again while the game runs; a plugin's 8-bit colour
 (`scene_colour_bits`) goes over it, and `BBHOST_COLOUR_PRECISION=auto`, `full`
 or `reduced` over the setting for one run. The pipeline list a release carries
 has the pipelines for both formats, and a start builds those of its own

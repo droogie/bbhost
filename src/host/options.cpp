@@ -643,8 +643,8 @@ Setting g_set[kSettingCount] = {
     // The lit scene's format (engine/patch_manifest.cpp scene_colour_manifest).
     {"colour_precision", "Colour precision", {"Auto", "Full", "Reduced"}, 0,
      "How finely the lit scene's colours are kept until they are brought to the screen's range. Reduced halves their size, "
-     "which is a little faster where the graphics chip shares the computer's memory; slow gradients, in fog or a dark sky, "
-     "can show faint steps. Changes at once.",
+     "which is a little faster where the graphics chip shares the computer's memory, and at 4K; slow gradients, in fog or a "
+     "dark sky, can show faint steps. Changes at once.",
      false},
     // The temporal upscaler (host/upscaler.h, Numity1504's bridge): its
     // picture in place of the game's after the 3D, before the post effects.
