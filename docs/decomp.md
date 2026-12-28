@@ -14,20 +14,20 @@ the game runs.
 ## Where it stands
 
 The 1.09 executable has about 169,000 functions. In a default run (30 fps, no
-plugin; counted on 2026-12-25 from the running game's code against the eboot,
-with the functions added since):
+plugin; counted on 2026-12-27 from the running game's code against the eboot,
+with the function added since):
 
 | | Functions |
 |---|---|
 | Rewritten as source, on the decomp list (`src/decomp/`) | 232, all of which a default run places |
-| Others whose first instructions lead into bbhost (hooks of GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus; four functions replaced before the list existed) | 166 |
-| **Rewritten or hooked at the entry** | **398** |
-| With a byte changed further in only (redirected calls, byte patches) | 118; 196 at 60 fps |
-| **With any code byte changed** | **516; 594 at 60 fps** |
+| Others whose first instructions lead into bbhost (hooks of GX's writers and passes, the resource registry, live resolution, settings, key prompts, menus; four functions replaced before the list existed) | 143 |
+| **Rewritten or hooked at the entry** | **375** |
+| With a byte changed further in only (redirected calls, byte patches) | 71; 146 at 60 fps |
+| **With any code byte changed** | **446; 521 at 60 fps** |
 | The game's own code | everything else |
 
 The TLS rewrite also changes one instruction at each of 17,127 sites in about
-8,100 functions, to make the game's thread-local accesses work on the host.
+7,900 functions, to make the game's thread-local accesses work on the host.
 
 Functions are taken over when there is a reason to change them - a mod
 surface, a fix, a cost - not for their own sake.
