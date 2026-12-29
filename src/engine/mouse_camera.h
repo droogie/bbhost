@@ -21,9 +21,9 @@
 // with.
 //
 // While the keyboard and mouse were used last and the mouse turns the camera,
-// the camera's own turns as the character moves are held - unless the
-// "Mouse auto-rotation" setting is on. A controller always has the game's own
-// camera.
+// the camera's own turns as the character moves are held: Camera auto-rotate's
+// default, whose Off holds them with a controller too and On with nothing.
+// Camera avoids walls has the turn away from walls follow it or not.
 
 #include <cstdint>
 
@@ -40,9 +40,14 @@ float mouse_camera_degrees_per_count(float sensitivity);
 // version 8), on today's: the same degrees a count.
 int mouse_camera_setting_from_ds3(int setting);
 
-// For the pad read, every read: what the camera turns by, and whether the
+// For the pad read, every read: what the camera turns by, and which of the
 // camera's own turns are held (engine/mouse_camera_step.h).
-void mouse_camera_publish(float sensitivity, bool invert_x, bool invert_y, bool hold_auto_rotation);
+struct MouseCameraHold {
+    bool auto_rotation = false;
+    bool wall_turn = false;
+    bool recentre = false;  // the lock-on button's, without a target
+};
+void mouse_camera_publish(float sensitivity, bool invert_x, bool invert_y, const MouseCameraHold& hold);
 
 // For the pad read: whether the mouse has just flicked for a lock-on target
 // switch, and the right stick that switches it (-1..1, x right, y down).

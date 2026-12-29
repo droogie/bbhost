@@ -76,6 +76,10 @@ struct HostSettings {
     // while the keyboard and mouse were used last and the mouse turns the
     // camera - a controller then has the game's camera.
     int cam_auto_rotate = 2;
+    // The camera's turn away from walls: 0 held, 1 the game's own, 2 as
+    // cam_auto_rotate has the other turns.
+    int cam_avoid_walls = 2;
+    bool cam_recentre = true;  // the lock-on button without a target turns the camera behind the character
     // How fast the follow camera catches up with the character: 1 the game's
     // own, 2 twice, 4 four times (engine/frame_rate_step.h g_camera_chase).
     int cam_chase = 1;

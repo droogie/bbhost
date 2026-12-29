@@ -16,7 +16,8 @@
 // hold of auto-rotation: the community patch's nops go into the game's code
 // at all four of its stores or at one, and ours, reading them, must hold the
 // same; with the three the mouse holds, ours also runs on the game's own
-// bytes holding them by its flag alone.
+// bytes holding them by its flags alone. (What ours adds to the hold, the
+// game's code cannot show: tests/decomp/follow_camera_hold_test.cpp.)
 #include "decomp/decomp.h"
 #include "engine/camera_target.h"
 #include "engine/frame_rate_step.h"
@@ -522,7 +523,7 @@ int main(int argc, char** argv) {
         const u32 axes = (g_rng.chance(0.3) ? mouse_camera::kInvertX : 0u) | (g_rng.chance(0.3) ? mouse_camera::kInvertY : 0u);
         // The hold: none on most cameras, all four sites, or one of them; on
         // every other all-four camera the three the mouse holds instead, and
-        // ours holds them by its flag alone.
+        // ours holds them by its flags alone.
         const int hold_mode = c % 7;
         const bool by_flag = hold_mode == 2 && (c / 7) % 2 == 1;
         const unsigned nops = by_flag ? mouse_camera::kHeldWithMouse
@@ -584,7 +585,7 @@ int main(int argc, char** argv) {
             g_drawn.clear();
             g_draw_begins = 0;
             bb_mouse_camera_free_now = free_before;
-            mouse_camera::g_flags.store(axes | (by_flag ? mouse_camera::kHoldAutoRotation : 0u));
+            mouse_camera::g_flags.store(axes | (by_flag ? mouse_camera::kHoldAutoRotation | mouse_camera::kHoldWallTurn : 0u));
             mouse_camera::g_counts.store(mouse_camera::pack(dx, dy));
             if (by_flag) place_hold_nops(0);
             follow_cam_update(b, followed, world, dt);

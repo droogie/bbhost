@@ -487,9 +487,8 @@ struct Saved {
 };
 
 // The camera's own turns as the character moves, each held or not in this
-// update: the three the mouse holds (all but R3's recentre) while
-// auto-rotation is held, and each whose store in the game's code is a nop - a
-// patch's, or a compare run's holding the game's update beside ours
+// update: those the settings hold, and each whose store in the game's code is
+// a nop - a patch's, or a compare run's holding the game's update beside ours
 // (engine/mouse_camera_step.h).
 struct Hold {
     bool read_back = false;      // the yaw read back from where the camera is (P11, the game's 0x183c6e8)
@@ -498,6 +497,9 @@ struct Hold {
     bool wall_turn = false;      // the turn away from a wall (P17, 0x183dde6)
     bool stick_pitch = false;    // the pitch read back as the stick turns (P13, 0x183cb56)
     bool stick_yaw = false;      // the yaw read back as the stick turns (P13, 0x183cb97)
+    // Ours alone, not the game's with any patch:
+    bool steady = false;    // the return's weight keeps to free play (P12)
+    bool recentre = false;  // a turn-behind request does nothing (P11)
 };
 
 // Two more stores a plugin may make no-ops (plugins/iso): as the stick turns
@@ -512,18 +514,23 @@ constexpr mouse_camera::HoldSite kStickReadBack[2] = {
 };
 
 Hold held_turns() {
-    const bool mouse = mouse_camera::held();
-    const auto held = [mouse](int i) {
-        return (mouse && (mouse_camera::kHeldWithMouse >> i & 1)) ||
-               load<u8>(game_address(mouse_camera::kHoldSites[i].bn)) == 0x90;
+    const u32 flags = mouse_camera::frame_flags();
+    const auto held = [sites = mouse_camera::held_sites(flags)](int i) {
+        return (sites >> i & 1) || load<u8>(game_address(mouse_camera::kHoldSites[i].bn)) == 0x90;
     };
     Hold h;
     h.read_back = held(0);
-    h.auto_turn = held(1);  // R3's recentre: held only by the patch's own nop
+    h.auto_turn = held(1);  // the lock-on button's recentre: held only by the patch's own nop
     h.return_weight = held(2);
     h.wall_turn = held(3);
-    h.stick_pitch = load<u8>(game_address(kStickReadBack[0].bn)) == 0x90;
-    h.stick_yaw = load<u8>(game_address(kStickReadBack[1].bn)) == 0x90;
+    // Trailing a character that runs sideways, the yaw read back adds the
+    // trail's angle to the stick's turn (above): with auto-rotation held, that
+    // is the camera following it round after all, for as long as the stick is
+    // pushed.
+    h.steady = (flags & mouse_camera::kSteadyHold) != 0;
+    h.stick_pitch = h.steady || load<u8>(game_address(kStickReadBack[0].bn)) == 0x90;
+    h.stick_yaw = h.steady || load<u8>(game_address(kStickReadBack[1].bn)) == 0x90;
+    h.recentre = (flags & mouse_camera::kNoRecentre) != 0;
     return h;
 }
 
@@ -962,7 +969,9 @@ bool step_auto_turn(FollowCam& cam, const Step& step) {
 // request (+0x262) starts an auto turn to behind the character, at the pitch
 // reference or (with +0x275) taking the pitch as the reference; otherwise they
 // are read back from where the camera is - from the wanted point to the
-// focus. A running auto turn then steps them. Whether it still runs.
+// focus. A running auto turn then steps them. Whether it still runs. (The
+// lock-on button without a target is what makes a turn-behind request; held,
+// it is as if none was made.)
 bool choose_angles(FollowCam& cam, const Step& step) {
     if (cam.reset_request) {
         if (cam.reset_to_target) {
@@ -987,7 +996,7 @@ bool choose_angles(FollowCam& cam, const Step& step) {
         turn_toward_lock_target(cam, step.frames);
         return false;
     }
-    if (cam.turn_behind) {
+    if (cam.turn_behind && !step.hold.recentre) {
         cam.auto_turn = 1;
         cam.auto_pitch = 0.0f;
         cam.auto_yaw = yaw_along(cam.chr_neg_z, cam.auto_yaw);
@@ -1010,9 +1019,25 @@ bool choose_angles(FollowCam& cam, const Step& step) {
 // from +0x1e0), then its weight (+0x130) ramps from 1 down to 0 over the
 // release time (+0x1e4). Held, the ramp is not stored - but the clamp to 0
 // still tests the value it would have had, as the game's does.
-void run_return_timers(FollowCam& cam, const Step& step) {
+//
+// The weight is also how much of the chase's lag is left out (P18): 1 keeps
+// the camera right behind the character's movement, 0 eases it. Only held,
+// it stays at whatever it was: 0 - the camera swaying as the character moves -
+// until the stick first turns it, and 1 from then on, so that lock-on and the
+// recentre, which the game eases at 0, jump. A steady hold keeps it to free
+// play: up to 1 over the release time there, and down as the game has it
+// while lock-on or the recentre (`turning`) moves the camera.
+void run_return_timers(FollowCam& cam, const Step& step, bool turning) {
     const float dt = step.dt;
     cam.return_wait = max_ss(0.0f, cam.return_wait - dt);
+    if (step.hold.steady) {
+        const float change = cam.return_release_time > 0.0f ? dt / cam.return_release_time : 1.0f;
+        if (!cam.lock_on && !turning)
+            cam.return_weight = min_ss(1.0f, cam.return_weight + change);
+        else if (0.0f >= cam.return_wait)
+            cam.return_weight = max_ss(0.0f, cam.return_weight - change);
+        return;
+    }
     if (0.0f >= cam.return_wait) {
         const float weight = cam.return_weight - dt / cam.return_release_time;
         if (!step.hold.return_weight) cam.return_weight = weight;
@@ -1128,6 +1153,7 @@ void steer_by_stick(FollowCam& cam, const Step& step, bool auto_turning) {
         if (!step.hold.stick_pitch) cam.pitch = pitch_along(to_focus, cam.pitch);
         if (!step.hold.stick_yaw) cam.yaw = yaw_along(to_focus, cam.yaw);
     }
+    const float pitch_before = cam.pitch;
     const float ramp = fast_turn_ramp(cam, step.stick, step.dt);
     mouse_camera::free_camera_ran();
     bool turned = step.stick_turns;
@@ -1143,7 +1169,15 @@ void steer_by_stick(FollowCam& cam, const Step& step, bool auto_turning) {
             turned = true;
     }
     if (turned) {
-        cam.pitch_reference = cam.pitch;
+        // The reference is the pitch the player chose. The pitch itself also
+        // leans with a slope or a run toward the camera (P11 reads it back every
+        // frame) and the return eases that out; taken as the reference while
+        // the stick turns, the lean would add up for as long as it is pushed.
+        // A steady hold moves the reference by the turn alone.
+        const bool at_limit = cam.pitch <= cam.pitch_min || cam.pitch >= cam.pitch_max;
+        cam.pitch_reference = step.hold.steady && !at_limit
+                                  ? wrap_angle(cam.pitch_reference + wrap_angle(cam.pitch - pitch_before))
+                                  : cam.pitch;
         cam.return_weight = 1.0f;
         cam.return_wait = cam.return_wait_time;
     }
@@ -1623,7 +1657,7 @@ void follow_cam_step(u8* cam_bytes, u8* chr, void* world, float dt, float frames
     place_origins(cam, follow_character_frame(cam, model_chr, step), step);  // P8, P9
     chase_wanted_point(cam, step);                                           // P10
     const bool auto_turning = choose_angles(cam, step);                      // P11
-    run_return_timers(cam, step);                                            // P12
+    run_return_timers(cam, step, auto_turning);                              // P12
     steer_by_stick(cam, step, auto_turning);                                 // P13
     return_pitch(cam, step.frames);                                        // P14
     place_wanted(cam, step);                                                 // P15

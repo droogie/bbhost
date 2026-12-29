@@ -47,7 +47,7 @@
 // of kHoldSites, the community patch's four stores; its fourth, the auto
 // turn's step, only R3's recentre reaches, and the mouse leaves it be. While
 // the keyboard and mouse were used last and the mouse turns the camera, the
-// three are held (unless the setting says otherwise): ours skips them, and
+// three are held (unless a setting says otherwise): ours skips them, and
 // where the game's update runs they are swapped for nops - the patch's bytes -
 // and back when a controller is picked up.
 
@@ -124,7 +124,8 @@ std::atomic<int> g_hold_logged{-1};
 // nops are in, and whether a patch had already made them nops (then they stay).
 std::uint8_t* g_hold_code[4] = {};
 GuestMemory* g_hold_mem = nullptr;
-bool g_hold_nopped = false, g_hold_fixed = false;
+unsigned g_hold_nopped = 0;  // a bit a site
+bool g_hold_fixed = false;
 
 void write_code(std::uint8_t* at, const std::uint8_t* bytes, std::size_t n) {
     const std::uint64_t va = reinterpret_cast<std::uint64_t>(at);
@@ -134,22 +135,23 @@ void write_code(std::uint8_t* at, const std::uint8_t* bytes, std::size_t n) {
     guest_protect_rx(g_hold_mem, lo, hi - lo);
 }
 
-// The game's update holding auto-rotation when ours would: the four stores
-// as nops, or as the game's. On the camera's thread, before the update runs.
-void sync_hold(bool hold) {
-    if (!g_hold_mem || g_hold_fixed || hold == g_hold_nopped) return;
+// The game's update holding what ours would of the four stores: each a nop,
+// or the game's. On the camera's thread, before the update runs.
+void sync_hold() {
+    const unsigned held = mouse_camera::held_sites(mouse_camera::frame_flags());
+    if (!g_hold_mem || g_hold_fixed || held == g_hold_nopped) return;
     for (int i = 0; i < 4; ++i) {
-        if (g_hold_code[i] && (mouse_camera::kHeldWithMouse >> i & 1))
-            write_code(g_hold_code[i], hold ? mouse_camera::kNop9 : mouse_camera::kHoldSites[i].game, 9);
+        if (g_hold_code[i] && ((held ^ g_hold_nopped) >> i & 1))
+            write_code(g_hold_code[i], (held >> i & 1) ? mouse_camera::kNop9 : mouse_camera::kHoldSites[i].game, 9);
     }
-    g_hold_nopped = hold;
+    g_hold_nopped = held;
 }
 
 // Every camera update of the game's, first (the prologue hook): this update's
 // counts, and the game's code holding auto-rotation or not.
 GUEST_ABI std::int64_t update_hook(std::uint64_t, const std::uint64_t*) {
     mouse_camera::begin_update();
-    sync_hold(mouse_camera::held());
+    sync_hold();
     // When the free camera stops (lock-on, a scripted turn) and comes back.
     static bool was_turning = false;
     static int switches = 0;
@@ -262,20 +264,22 @@ void mouse_camera_install(ElfImage* image) {
              mouse_camera_degrees_per_count(5), placed == 2 ? " (beside ours, compared)" : "");
 }
 
-void mouse_camera_publish(float sensitivity, bool invert_x, bool invert_y, bool hold_auto_rotation) {
+void mouse_camera_publish(float sensitivity, bool invert_x, bool invert_y, const MouseCameraHold& hold) {
     const float per_count = mouse_camera_degrees_per_count(sensitivity);
     std::uint32_t bits;
     std::memcpy(&bits, &per_count, 4);
     mouse_camera::g_degrees_per_count.store(bits, std::memory_order_relaxed);
     mouse_camera::g_flags.store((invert_x ? mouse_camera::kInvertX : 0u) | (invert_y ? mouse_camera::kInvertY : 0u) |
-                                    (hold_auto_rotation ? mouse_camera::kHoldAutoRotation : 0u),
+                                    (hold.auto_rotation ? mouse_camera::kHoldAutoRotation | mouse_camera::kSteadyHold : 0u) |
+                                    (hold.wall_turn ? mouse_camera::kHoldWallTurn : 0u) |
+                                    (hold.recentre ? mouse_camera::kNoRecentre : 0u),
                                 std::memory_order_relaxed);
     // On a change: the device switches with every key or stick the player
     // reaches for, so only the first few.
     static int changes = 0;
-    if (g_hold_logged.exchange(hold_auto_rotation ? 1 : 0) != (hold_auto_rotation ? 1 : 0) && (g_log || changes < 6)) {
+    if (g_hold_logged.exchange(hold.auto_rotation ? 1 : 0) != (hold.auto_rotation ? 1 : 0) && (g_log || changes < 6)) {
         ++changes;
-        host_log("camera: auto-rotation %s", hold_auto_rotation ? "held (Camera auto-rotate, and the device used last)" : "the game's own");
+        host_log("camera: auto-rotation %s", hold.auto_rotation ? "held (Camera auto-rotate, and the device used last)" : "the game's own");
     }
 }
 
@@ -317,7 +321,8 @@ bool mouse_camera_flick(float& x, float& y) {
 
 void mouse_camera_compare_begin() {
     mouse_camera::begin_update();
-    sync_hold(mouse_camera::held());
+    mouse_camera::g_frame.flags &= mouse_camera::kInGameToo;  // ours as the game's code can be
+    sync_hold();
 }
 
 void mouse_camera_report() {
