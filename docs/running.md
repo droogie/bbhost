@@ -302,6 +302,17 @@ November and in none of 1,870 with them in system memory, which costs it about
 3% of the frame rate where the GPU sets the pace. Releases since run with them
 in video memory, as every release up to v0.2.39 did.
 
+**bbhost says that the driver lists no graphics card, or could not start it.**
+A graphics driver needs a little of the card's memory before it can show the
+card to a game. While another program holds all of it - an AI model, a video
+editor, a second game - NVIDIA's driver under Linux lists no card at all.
+bbhost asks again for ten seconds; then it says what is wrong and ends, with
+exit code 5. Close what uses the card and start again. The box also says when
+no Vulkan driver is installed, and names a card that is too old for Vulkan 1.3.
+With only a software renderer listed (llvmpipe) bbhost ends too: the game would
+draw a frame or two a second. `BBHOST_GPU_DEVICE=llvmpipe` runs on it all the
+same.
+
 **A crash just after arriving somewhere, with `fmod ring:` in the log.** FMOD,
 the game's sound library, lists every sound it has loaded, and it frees the one
 subsound object a stream of many sounds (a voice bank) shares even when that
@@ -313,6 +324,11 @@ when it did, and the one at exit how many it kept (a few hundred bytes each
 that are never freed). `BBHOST_FMOD_GUARD=0` is the game's own behaviour;
 `BBHOST_FMOD_CHECK=1` also logs FMOD's sounds as they come and go and checks
 the list as sounds are loaded.
+
+**A loading screen that never ends, and `loading: ... packed files (.dcx)
+broken` in the log.** A file of a mod, or of a damaged copy of the game, does
+not unpack. The game waits for such a file for ever. Start without the mod, or
+check the copy.
 
 **A crash on a loading screen, one that never ends, or `sf lock:` / `sf text:`
 in the log.**
@@ -715,11 +731,12 @@ grass, the camera's easing, momentum, fades - follow it, so the game runs at
 the same speed at every rate (`engine/frame_rate.cpp`, from Kyo's FPS++ lists
 and yogesh1239's high-FPS fixes). The play time adds each frame's milliseconds
 with the fractions kept (the game drops them: its clock ran 4% slow at 60 and
-120). The effects - fire, lamps', candles' and braziers' flicker, blood,
-magic, every effect the game's effect manager runs - step in whole 1/30 s
-above 30 by default, as many times a second as at 30 (every other frame at
-60, every fourth at 120), the flicker keeping the cadence the game has at 30
-(the Effect timing setting, below, chooses others). The wind
+120). The effects - fire and the flicker of its light, blood, magic, every
+effect the game's effect manager runs - step in whole 1/60 s above 30 by
+default (every frame at 60, every other at 120), so their flicker runs twice
+as fast as the game's own at 30; the Effect timing setting, below, has that
+and others (the light of the map's lamps and candles blinks as at 30 at every
+one of them). The wind
 that sways grass and trees moves every frame at 30's pace: the game steps it a
 fixed 1/60 s each 1/30 s frame, so above 30 it takes half each frame's step,
 and its bend keeps the game's weight of 1/60 (`engine/wind_pace.h`;
@@ -736,7 +753,8 @@ every frame, but - wherever there are fewer whole steps than frames - with
 what the game counts in updates held for the next whole step: a node's
 state, its emissions and the definitions its
 conditions pick, the controllers, a light's flicker phase, a wobbling
-motion's turns and its lag toward what it follows
+motion's turns and its lag toward what it follows, the random kicks some
+effects give their particles
 (`decomp/sfx/step_gate.cpp`; `BBHOST_SFX_GATE=0` lets them count, as when
 Ebrietas's attacks left sparks that never ended - 1/30 s steps at 60, 1/60 s
 steps at 120). The wind's warm-up after a load (the grass and trees settling)
@@ -748,8 +766,8 @@ when the game starts):
   30: above 30 fps they move less smoothly than the rest of the picture.
 - 60 fps, the default, steps them in whole 1/60 s at every rate above 30
   (every frame at 60, every other at 120, every third at 180), so what they
-  count - the flicker, a wobble's turns, a node's states - runs twice as fast
-  as the game's own.
+  count - the flicker, a wobble's turns, some particles' random kicks, a
+  node's states - runs twice as fast as the game's own.
 - Frame rate-dependent steps them once a frame (1/120 s at 120, 1/144 s at
   144), with no frames between: what they count runs twice as fast at 60,
   four times at 120.
@@ -786,15 +804,10 @@ on its whole steps' frames), otherwise on the whole step's frame; the rest of
 what the effects count keeps their whole steps. Most of the game's emitters (8,421 of its 15,330 CPU particle
 records) ask for an emission every 1/60 s, and an update makes at most one,
 so at 30 updates a second the game makes half of them - the PS4's look,
-which `effect_emission = 30` keeps (`decomp/sfx/node_emit.cpp`). The wakes
-characters leave in water (GX's water interaction, one wave step a frame) step
-at 30 a second of game time above 30 too, on the effects' whole steps, so they
-spread as fast as at 30; each step takes the latest frame's wakes, as at 30,
-and the water shows the last step between steps
-(`decomp/gx/water_gate.cpp`; `BBHOST_WATER_GATE=0` steps them every frame,
-twice as fast at 60). The flicker of the torches, braziers and candles (each
-GX light's blink) begins its cycles on the effects' whole steps, holding the
-light's high on the frames between, so the lights blink as fast as at 30
+which `effect_emission = 30` keeps (`decomp/sfx/node_emit.cpp`). The torches,
+braziers and candles' own light (each GX light's blink) begins its cycles on
+whole 1/30 s of game time, holding the light's high on the frames between, so
+the lights blink as fast as at 30 at every Effect timing
 (`decomp/gx/blink.cpp`; `BBHOST_BLINK_HOLD=0` begins them on any frame, 5-7%
 faster above 30). Above 60
 the game paces itself and its frames are shown as they come, so 90
@@ -803,6 +816,18 @@ runs slower than real time in the few places that count frames.
 The follow camera runs the game's own values at every frame rate, converted
 to each frame's length, so above 30 it moves as it does at 30.
 `BBHOST_CAMERA_TUNING=fps++` runs Kyo's 60 FPS++ camera retune instead.
+A move - a step, a roll, an attack - takes a character as far as it does at
+30: the game weighs a move's motion as it fades in by the fade at each frame's
+end, so the shorter the frames, the less of it they gave (a step back 1.6%
+short at 60, 2.5% at 120); the motion is weighed by 30 fps frames instead, the
+pose as before (`decomp/chr/move_blend.cpp`; `BBHOST_MOVE_BLEND_STEP=0` for the
+game's own).
+An area's lights keep the angles its file gives them: the game makes them of
+the lights' directions again every frame, so a light near the vertical crept
+on to it, the faster the more frames, and one straight up or down lost its
+direction and went out on processors that round its length below 1, Intel's
+among them (`engine/light_angles.h`; `BBHOST_LIGHT_ANGLES=0` for the game's
+own).
 
 What the frame rate would otherwise set once, for the rate chosen at start,
 follows each frame's real length instead at every converted rate - so a rate
@@ -813,6 +838,9 @@ eight times), a variable refresh rate or a dip keeps them at the game's pace:
   (`BBHOST_REPLAY_STEP=0` for the rate's frames);
 - the local player's character sync sends 6 packets a second as at 30, which
   other players see (`BBHOST_CHR_SYNC_STEP=0`);
+- the player's last safe place, where a saved game continues, is as far back
+  as at 30, 0.13 to 0.17 s: the game keeps it five frames back
+  (`BBHOST_SAFE_PLACE_STEP=0`);
 - a ragdoll's bodies follow its animation by each frame's step
   (`BBHOST_RAGDOLL_STEP=0` for the rate's step);
 - YEBIS's eye adaptation and afterimage follow each frame's length
@@ -872,22 +900,23 @@ order a session's characters are sent in goes by the same number.
 `BBHOST_DISTANT_CHARACTERS=0` or `=1` stands in for the setting for a run; the
 log's `characters:` line says which way it is.
 
-The native frame clock (experimental, off by default: Native frame clock
-(experimental) under F9's Frame rate, or the same switch on the setup
-window's Game page; it applies when the game starts) converts each frame,
-from that frame's own length, the few values the frame rate otherwise sets
-once for the rate chosen at start that the list above leaves to it:
-- YEBIS's lens simulation takes each frame's rate, above 60 too
-  (`BBHOST_LENS_BLUR_RATE=0` keeps 60's);
-- the physics worlds' two step hints keep the game's 1/30
-  (`BBHOST_PHYSICS_HINTS=0` for the rate's).
+The native frame clock (Native frame clock under F9's Frame rate, or the same
+switch on the setup window's Game page; on by default, and it applies when the
+game starts) decides two things beside that list:
+- a loading screen's frames, which run as fast as the PC makes them, count as
+  the frames they are; with it off, the values that follow the frame's seconds
+  take at least one frame of the frame rate there;
+- what the list counts by game time is in place at the game's own 30 as well,
+  where it changes nothing, so a game started at 30 follows a higher frame
+  rate in full as soon as you choose it; with it off, the ghosts, the
+  character sync, the ragdolls and the moves follow each frame from the next
+  start only.
 
-With it on, the values that follow the frame's seconds also take the game's
-step itself, a loading screen's included. `[video] frame_clock = true` in
-bbhost.toml is the switch's default (what F9 or the setup window saves wins
-over it, as with `fps_cap`), and `BBHOST_FRAME_CLOCK=1` or `=0` overrides both
-for a run; the log's `frame rate: the frame clock is on (...)` line names what
-turned it on. `BBHOST_SOUND_CENSUS=1` (a test
+`[video] frame_clock = false` in bbhost.toml makes Off the default (what F9 or
+the setup window saves wins over it, as with `fps_cap`), and
+`BBHOST_FRAME_CLOCK=1` or `=0` overrides both for a run; the log's `frame rate:
+the frame clock is on (...)` line, or `is off (...)`, names what decided.
+`BBHOST_SOUND_CENSUS=1` (a test
 switch, at any rate) counts the sound thread's passes against the frames in
 the 300-flip report: how many frames began between one pass and the next.
 
@@ -953,6 +982,55 @@ flips`). `BBHOST_FLIP_AFTER_GPU=0` completes a flip once the frame is recorded,
 as before: the game could then run several frames ahead of the GPU after a
 loading screen and overwrite what it had not read yet, which could hold the
 GPU for minutes.
+
+## Loading screens
+
+What keeps them short, all of it on unless you turn it off:
+
+- The screen ends when the area is ready. After a death or a lamp's travel the
+  game would keep it up for 12 seconds at least (`[loading] quick_reentry`).
+- Its frames run as fast as the PC makes them, whatever the frame rate you play
+  at: the game's loaders take their steps by the frame (`BBHOST_FAST_LOADING=0`:
+  at your frame rate).
+- The game's packed files are unpacked by bbhost's own code, in about half the
+  time the game's zlib takes ([decomp](decomp.md#packed-files-srcdecompfiles);
+  `BBHOST_DECOMP_OFF=sub_2a19910`: the game's).
+- All three of the game's unpacking threads work on it. The game lets two work,
+  another pair on a loading screen than in play (`BBHOST_LOADING_UNPACKERS=2`:
+  two; `[streaming] all_post_processors` is the same for play, and off).
+- It goes through all of a map's parts in one frame. The game looks at 20 of
+  them a frame, which in play spreads the work of a street coming up; on a
+  loading screen that is only waiting, 150 frames a round in Cathedral Ward
+  (`BBHOST_LOADING_PARTS=20`: 20 there too).
+- A new area's files are asked for three frames after the last of an old one is
+  gone. The game waits 0.1 s there, which is three frames at its own 30 a second
+  and 15 to 30 of a loading screen's (`BBHOST_LOADING_WAIT=100`: 100 ms).
+- On Windows the game's files are opened by threads of their own, up to sixteen
+  at a time, and read once ahead of the game. The system's virus scanner looks
+  through a file as it is opened, and it does so anew after each update of its
+  signatures, several times a day; the game opens its files one after another
+  and would wait for each. On a laptop the first visit to a place after such an
+  update took two to three times as long as the second, and takes a tenth
+  longer now (`BBHOST_OPEN_AHEAD=0`: each file opened by the game's own call).
+  On Linux, which has no such scanner, that is how it is done, and the system is
+  asked to read each file ahead (`BBHOST_OPEN_AHEAD=1`: the threads there too).
+
+A load whose shaders are not built yet waits for them, up to 10 seconds
+([rendering](rendering.md)): the world's first frames would stutter otherwise.
+
+The log has a line for each load:
+
+```
+loading: 1.36 s (flips 6058-6327, 194 of them not shown); 655 files opened in 0.02 s (behind it, 0.06 ms each), 585 MiB read in 0.16; 2414 packed files, 575 MiB to 1191 in 2.13 s of their threads
+```
+
+The files' times are what the game's threads spent in its calls, and "behind it"
+is what an open took the threads that make it: some 5 ms each, and the virus
+scanner is looking through the files. The last number is the time the unpacking
+threads were at work, added up. Close to three times the load's length means
+they were busy all the time; much less, that they waited: for the drive the game
+lies on, most often on an area's first visit, or for the game's main thread to
+take in what they had made.
 
 ## Upscaling
 
@@ -1034,7 +1112,7 @@ window show it then:
 | Choice | What it does |
 |---|---|
 | Precise (the default) | Draws each character a second time into the motion, with its own position this frame and the last: clean edges and no trail behind a running character, for about 1% of the frame rate at 4K, on any GPU |
-| Off | Takes the game's motion blur map alone (640x360, or HD motion blur's size): a little faster, with softer edges and a faint trail behind running characters |
+| Off | Takes the game's motion blur map alone (half the render resolution, or HD motion blur's size): a little faster, with softer edges and a faint trail behind running characters |
 
 Turn it off if your GPU or driver has trouble with Precise, or for the last
 bit of speed on a weak GPU. On the Steam Deck with FSR 3 Quality, Off saves
@@ -1059,6 +1137,17 @@ it; bbhost loads it from its own folder at start, and the log's `upscaler:`
 lines say whether it runs (`FSR available: 3.1.6`) or why not. It needs a
 Vulkan 1.1 GPU with subgroup quad operations in compute shaders, which every
 current driver has.
+
+AMD's library chooses the memory of the pictures it works on by itself: the
+last type in the driver's list that lies on the GPU and that the processor does
+not see. Mesa's driver for AMD's GPUs, the Steam Deck's, ends that list with
+the types the GPU does not cache, and in those FSR ran slower than it needs
+to. Since v0.3.2 bbhost leaves these types out of what the library is told
+(`host/ffx_memory.h`). On a Steam Deck, at 1280x800, FSR 3 takes 3.5 ms of the
+GPU's frame at Native AA where it took 6.6, 2.9 at Quality where it took 4.0
+and 2.5 at Performance where it took 3.1. The log says
+`upscaler: AMD's library is kept out of the memory this GPU does not cache`,
+and `BBHOST_FFX_UNCACHED=1` leaves the choice to the library again.
 
 On Linux, DLSS needs an NVIDIA RTX card with NVIDIA's own driver, a recent
 one (the driver brings NVIDIA's NGX, which runs DLSS; Nouveau and NVK cannot).

@@ -764,15 +764,18 @@ them - that the light of any texel can reach, and each blur, and the addition,
 is drawn in those alone: the game's own pixel shader over the game's own
 full-screen quad, cut to the regions by scissors, to the same result
 (`host/glow_regions.h` has the rule and why it holds; `BBHOST_GLOW_REGIONS=0`
-draws each whole). The halving is known by its shader's code and not by a name:
-the game has that one, a plain copy, under thirteen names, and a pipeline goes by
-the name of whichever drew first (`host/copy_pass.h`). How far light
-reaches is taken from the glow before, so the first one through a set of images
-is drawn whole, as all are while a plugin hooks draws and wherever a pass is not
-what the rule was proved for. The addition also sets the picture's alpha to 1.
-The game's own anti-aliasing has done that already; behind TAA, FSR or DLSS the
-regions left out are given their alpha by a second draw that writes nothing
-else. The exit report counts the passes drawn whole by reason.
+draws each whole). Black is what the image holds where nothing shines: the alpha
+there is 0, as the game clears what shines in the scene, or 1 where a patch file
+has put that in a format without an alpha. The halving is known by its shader's
+code and not by a name: the game has that one, a plain copy, under thirteen
+names, and a pipeline goes by the name of whichever drew first
+(`host/copy_pass.h`). How far light reaches is taken from the glow before, so
+the first one through a set of images is drawn whole, as all are while a plugin
+hooks draws and wherever a pass is not what the rule was proved for. The
+addition also sets the picture's alpha to 1. The game's own anti-aliasing has
+done that already; behind TAA, FSR or DLSS the regions left out are given their
+alpha by a second draw that writes nothing else. The exit report counts the
+passes drawn whole by reason.
 **Two draws of the depth of field in one.** The picture the depth of field
 blurs is the scene's colours with how far out of focus each pixel is beside
 them, in the alpha. The game makes it in two draws over the whole screen: one
@@ -871,29 +874,44 @@ pixels around it, which a presenter that scales the picture may read
 (`host/screen_pass.h`). On a Steam Deck it takes 0.13 to 0.16 ms instead of 0.23
 to 0.26 in four places, for the same picture. `BBHOST_SCREEN_PASS=0` draws it
 over the whole buffer, as before.
+**The last pass, left undrawn.** All that pass does is to look each pixel's
+colour up in the table of the game's Brightness setting, and with the setting as
+the game comes the table leaves every value as it is: the pass is a copy of the
+picture. So it is not drawn then. The picture's image and the display buffer's
+change places instead, and the next frame begins by clearing the one it draws
+into (`host/screen_copy.h`). The table is judged each time the game makes one,
+the way the GPU reads it: all 256 steps of each channel must come out as they
+went in. With another brightness the pass is drawn as before, and so it is while
+anything wants the picture without the interface - frame generation, an
+upscaler, a plugin that hides the interface - or draws it with a program of its
+own; the exit report says how often and why. Left out it saves 0.14 ms of the
+16.5 a frame takes a Steam Deck, and 0.08 of 8.4 on an RTX 4070 at 2560x1440.
+`BBHOST_SCREEN_COPY=0` draws it always, `=compare` draws it always and compares
+the two images.
 **Scenery outside the view.** The game leaves out the objects its camera cannot
 see and draws every other one whole: of a street that is one mesh, the part
-behind the player and beside the screen goes through the vertex shader too. On a
-smaller integrated GPU under Linux whose driver has `VK_EXT_multi_draw` (a Steam
-Deck) the draws into the G-buffer leave such parts out; `BBHOST_MESH_RUNS=1` has
-any GPU do it and `=0` none. A mesh's index list is cut once into runs of 128
-triangles, each with the box its vertices lie in (`host/mesh_runs.h`), and a
-draw is given the runs whose box is not wholly past one side of the screen, in
-one call where the device has `VK_EXT_multi_draw`. Where a vertex ends up is
-read out of the vertex shader: its translation is followed back from the
-position it puts out to the constants and the vertex that position is made of
-(`host/vertex_affine.h`). A shader that does anything but multiply the vertex by
-matrices - it bends a mesh over bones, or waves it in the wind, or writes to
+behind the player and beside the screen goes through the vertex shader too. On
+an integrated GPU (a Steam Deck, a laptop's Radeon) the draws into the G-buffer
+leave such parts out, and on a graphics card while it is the limit (below);
+`BBHOST_MESH_RUNS=1` has any GPU do it and `=0` none. A mesh's index list is cut
+once into runs of 128 triangles, each with the box its vertices lie in
+(`host/mesh_runs.h`), and a draw is given the runs whose box is not wholly past
+one side of the screen, in one call where the device has `VK_EXT_multi_draw` and
+in one for each run where it has not (AMD's driver for Windows). Where a vertex
+ends up is read out of the vertex shader: its translation is followed back from
+the position it puts out to the constants and the vertex that position is made
+of (`host/vertex_affine.h`). A shader that does anything but multiply the vertex
+by matrices - it bends a mesh over bones, or waves it in the wind, or writes to
 memory - has its meshes drawn whole. The matrices are worked out of the
 constants the draw itself is given, so it holds for a plugin's camera as for the
 game's. Of an object the game draws in several copies at once, each copy is
 looked at by itself: the shader finds a copy's matrix by the copy's number, and
-so does this. A triangle wholly past one side of the screen covers no pixel, so the
-picture stays the same and the GPU is spared vertices it would have thrown away.
-A draw recorded ahead of its place notes which constant buffers its choice rests
-on, and is drawn whole after all if one of them has been written since. Draws
-with an edited shader or a plugin's look are never cut. The exit report says how
-much was left out, and why the other draws were drawn whole.
+so does this. A triangle wholly past one side of the screen covers no pixel, so
+the picture stays the same and the GPU is spared vertices it would have thrown
+away. A draw recorded ahead of its place notes which constant buffers its choice
+rests on, and is drawn whole after all if one of them has been written since.
+Draws with an edited shader or a plugin's look are never cut. The exit report
+says how much was left out, and why the other draws were drawn whole.
 Of the triangles of the meshes asked about, 22 to 47% were left out where a
 Steam Deck stood in five places of the game. Uncapped, two runs with and two
 without in turn, it made 1.8% more frames in Central Yharnam, 2.0% in Old
@@ -903,9 +921,71 @@ in the Cathedral Ward at 1280x800, and 1.6 to 2.4% more in the first three at
 by its 15 W there, so part of the work saved is saved as power: its GPU ran at a
 lower clock with it on. Objects drawn in several copies at once were still drawn
 whole then; cutting them too brought another 0.06 to 0.08 ms a frame in four
-places. In a run through twelve places with the camera turning,
-`BBHOST_MESH_RUNS=2` found none of 2.7 million cut draws to have lost anything
-that would have been seen. Other GPUs have not been measured yet.
+places. A Radeon 680M under Windows made 3.1, 3.5, 2.4 and 5.1% more frames at
+1280x800 in four places. In runs through twelve places with the camera turning,
+`BBHOST_MESH_RUNS=2` found none of the cut draws to have lost anything that
+would have been seen: 2.7 million on the Deck, 1.3 million on the Radeon and 4.4
+million on the RTX 3070 Ti.
+
+**The walls first.** The game sends what its camera sees in an order of its own,
+and much of what is drawn is covered again by something nearer: in Old Yharnam
+the main geometry pass shades every pixel three times over. A pixel that is
+hidden from the start costs next to nothing, because the GPU tests its depth
+before it shades it. So on AMD's integrated GPUs (a Steam Deck, a laptop's
+Radeon) the depth of the walls and floors is drawn ahead of the pass, without
+shading anything, and on AMD's and NVIDIA's graphics cards while they are the
+limit (below); `BBHOST_DEPTH_FIRST=1` has any GPU do it and `=0` none. What
+counts as a wall is told on the CPU, from the runs of 128 triangles the meshes
+are cut into (above) and the matrices of the draw: a run whose triangles fill at
+least six pixels each. Nothing is asked of the GPU for it, and nothing is taken
+over from the frame before.
+The pass itself is drawn as it was, in the game's order and with the walls in
+their places, and leaves the same picture to the last bit. For that a wall may
+go first only as long as each draw up to its own lets its fragments through by
+being nearer, or whatever their depth is, and one that writes its depth writes
+over all that was drawn before it: `host/depth_first.h` has the reason why
+this is enough, and the test beside it draws both orders pixel by pixel. The
+first draw that is not so, such as a decal laid over a wall, ends it for the
+pass. The wall's own depth has to come out the same both times, so it is drawn
+with the very vertex shader of its draw, and only where the pixel shader has no
+say in what is covered (leaves and fences, which are cut out of their triangles,
+never go first).
+A wall is known when its draw is recorded, and by then the pass has begun. So the
+recording is cut there: the pass begins in one command buffer, the walls', and
+goes on in the next (Vulkan's suspended and resumed render passes), with nothing
+flushed and nothing waited for between the two. The thread that records the
+draws puts their walls into the first as it comes to them.
+In frames, without a cap: on a Steam Deck 3 to 11% more at 960x600 (the 60 fps
+profile's settings, four places) and 1 to 3% at 1280x800, on an RTX 3070 Ti
+about 2% at 3840x2160, on a Radeon 680M under Windows about 1% at 1280x800. It
+costs the recording of some 60 more draws a frame. Compared with the pass as it
+comes over twelve places, 0 differing: 17,503 passes on a Steam Deck, 10,504 on
+a Radeon 680M and 32,958 on an RTX 3070 Ti, these two under Windows, and 41,710
+on an RTX 4070 under Linux.
+
+**While the card is the limit.** Both cost the processor something: it looks at
+every mesh, and it records the walls' draws. Where the GPU holds the frame rate,
+that is time the processor has to spare. Where the processor holds it, it is
+lost: with an RTX 4070 at 2560x1440 Old Yharnam ran 157 frames a second with the
+two and 175 without. An integrated GPU was the limit wherever it was measured,
+and has them on all the time. A graphics card has them on only while it is what
+the frame rate waits for and the thread that walks the game's command lists has
+room. Three signs tell (`host/card_limit.h`): whether the card ran out of work,
+which shows in a submission that finds everything before it done; whether the
+frame limiter held the game; and how much of the last second or two that thread
+worked. The two go on after 32 frames in which the card ran dry in a quarter or
+fewer and the thread worked 80% of the time at the most. They go off after 32 in
+which the card ran dry in three quarters or more, or in more than a quarter with
+the thread at work 96% of the time. A change back within some half a minute
+takes twice as many such windows in a row, and the next twice as many again.
+Frames the limiter held are not counted, and where they are half of the 32 or
+more nothing changes, so a machine that just holds its cap stays as it is. While
+frames are generated between the game's, the card counts as the limit. The log
+says when it changes, the first eight times, and the exit report how long it was
+so. It may change in the middle of a pass, whose other draws then go on the
+other way. With a change every third frame (`BBHOST_TEST_CARD_LIMIT=3`) 9,142
+passes were compared on a Steam Deck, 3,677 of them with a change in the middle:
+0 differing.
 
 **Triangles the driver leaves out.** Mesa's driver for AMD cards goes on from
 there: from the RX 5000 series on, and on the Steam Deck, it has the vertex
@@ -1111,10 +1191,7 @@ path at all:
   and screen space reflections' smaller depths, the decals, the forward
   passes and depth of field read. The world's view makes them with
   CopyResource; the renderer's two other modes make them with three calls of
-  their own (`0x26a10c0`, `0x26a2829`, `0x26a283f`), which the built-in
-  Performance patch turned into NOPs until v0.2.35 - calls the world's view
-  never makes, so leaving them out changed nothing there; only a view drawn in
-  those modes read targets nothing had written that frame.
+  their own (`0x26a10c0`, `0x26a2829`, `0x26a283f`).
 
 ## Native or emulated
 
@@ -1981,14 +2058,14 @@ first three, and no sooner than 10 s after a loading screen, as the first
 probe: the pool working at Central Yharnam at 2560x1600 ran up to 5% under its
 later rate in those seconds while resting did not, so a trial there compared
 the arrival, not the place. 8% slower resting after the switch's 1.5 s and
-1.5 s counted is a clear answer at once - the pool works, and no trial and no
-probe come for 40 s, then 160, then 240; else, after 4 s counted, the pool
-works again as long, and the rest goes on as the GPU's where it ran within 2%
-of the work on either side of it (the laptop below, 96-98% busy resting and
-0.2-1.0% slower; Central Yharnam at 2560x1600 on an RTX 4070, 0.1-0.9% slower),
-else the pool works and the next trial waits for the next experiment. A rest
-so kept ends as any GPU-bound rest, and also where its frame falls 5% under
-what its trial found with the game held
+1.5 s counted, or 20% slower in two windows in a row before that, is a clear
+answer at once - the pool works, and no trial and no probe come for 40 s, then
+160, then 240; else, after 4 s counted, the pool works again as long, and the
+rest goes on as the GPU's where it ran within 2% of the work on either side of
+it (the laptop below, 96-98% busy resting and 0.2-1.0% slower; Central Yharnam
+at 2560x1600 on an RTX 4070, 0.1-0.9% slower), else the pool works and the next
+trial waits for the next experiment. A rest so kept ends as any GPU-bound rest,
+and also where its frame falls 5% under what its trial found with the game held
 back 20% (a heavier place) or, the GPU under 90% resting, when the next
 experiment comes due - an answer 2% from the line can be the windows' noise -
 and a trial asks anew; resting GPU-bound it is never asked. At a cap nothing
@@ -1998,90 +2075,92 @@ v0.2.39 it ran only with tooling (off by default there), the performance overlay
 or the GPU busy graph, so a player's pool decided by the cap's rule and the
 experiments alone and the same player's with the overlay on - or our tests,
 tooling on - by the GPU-bound rest too; since v0.2.40 the meter runs whenever a
-duty decides by it, whatever Tooling says (the log's `gpu: busy meter on`
-line says why): the pool's, the run commit's, or the recorder's rest - its
-GPU-bound rest and its rest at a cap, which begins only with the GPU busy under
-85% of the frame (`host/recorder_rest.h`), so on every setup that records on
-the recorder's thread (the default). `BBHOST_GPU_BUSY=0` still turns it off: no window is then
+duty decides by it, whatever Tooling says (the log's `gpu: busy meter on` line
+says why): the pool's, the run commit's, or the recorder's rest - its GPU-bound
+rest and its rest at a cap, which begins only with the GPU busy under 85% of the
+frame (`host/recorder_rest.h`), so on every setup that records on the recorder's
+thread (the default). `BBHOST_GPU_BUSY=0` still turns it off: no window is then
 GPU-bound, no GPU-bound rest or trial begins, and the cap's rule and the
-experiments decide alone, under either rule (the trial's measure and verdict
-are frame rates; its start and a kept rest's end read the meter).
-The steady pace's held rate (V-Sync off or Variable, a cap the frames do not
-reach: [docs/performance.md](performance.md)) is no cap under rule 1 either:
-a frame it holds is judged as uncapped. Taken for a cap, a rest begun in a menu
-that met the real one went on through the world - the pace followed the resting
-frames down, so the frame was never far under its rate - and on an RTX 3070 Ti
-Laptop GPU with V-Sync off two runs of three rested the pool for every second
-in the world.
-Where the GPU is the limit and no cap holds the frame the pool works: no GPU
-trial, no probe while the frame is the GPU's, and a rest the GPU takes over
+experiments decide alone, under either rule (the trial's measure and verdict are
+frame rates; its start and a kept rest's end read the meter). The steady pace's
+held rate (V-Sync off or Variable, a cap the frames do not reach:
+[docs/performance.md](performance.md)) is no cap under rule 1 either: a frame it
+holds is judged as uncapped. Taken for a cap, a rest begun in a menu that met
+the real one went on through the world - the pace followed the resting frames
+down, so the frame was never far under its rate - and on an RTX 3070 Ti Laptop
+GPU with V-Sync off two runs of three rested the pool for every second in the
+world. Where the GPU is the limit and no cap holds the frame the pool works: no
+GPU trial, no probe while the frame is the GPU's, and a rest the GPU takes over
 ends - one at a cap too, once the limiter no longer waits: a rest the title's
-menus began at an uncapped game's 960 cap went on through GPU-bound places
-for good in v0.2.40 (`BBHOST_GXVK_REST_GPU=1`: the trial decides, as above).
-Resting, the command processor draws every draw in order, and its long draws land on the
-frame where the pool's do not: on an RTX 3070 Ti Laptop GPU uncapped at 1080p
-the trial's GPU-bound rests held the frame rate (within 1%) with the
+menus began at an uncapped game's 960 cap went on through GPU-bound places for
+good in v0.2.40 (`BBHOST_GXVK_REST_GPU=1`: the trial decides, as above).
+Resting, the command processor draws every draw in order, and its long draws
+land on the frame where the pool's do not: on an RTX 3070 Ti Laptop GPU uncapped
+at 1080p the trial's GPU-bound rests held the frame rate (within 1%) with the
 99th-percentile frame at 13.2 / 11.6 / 13.9 ms against 11.6 / 10.7 / 11.5 with
-the pool always working (Old Yharnam, Central Yharnam, the Nightmare of
-Mensis), and its 4-s phases could not tell - the work after a trial's rest
-came as unevenly as the rest (their 99th percentiles within 3% at Old Yharnam,
-where the runs' differed 14%). Elsewhere a rest an experiment's frame rate
-allows goes on only where its frames come as evenly as working's: a probe and
-an ask compare their resting phase with their working one, and a rest at a cap
-is judged 5.5 s into it and again 4 s later against the 4 s of working windows
-at the cap before it (with the frames measured, a rest at a cap waits for
-them). A frame is the interval between two of the game's flips - those the
-frame statistics take their percentiles of: the main loop's own interval is
-the limiter's at a cap (at Central Yharnam at a 120 cap on an RTX 4070 it read
-8.3 ms resting while the flips' 99th percentile was 11.5 against 9.2 working
-at the same 119.9 fps). The phases' late frames are counted - longer than 1.3
-times their half-second window's mean interval: there 1.4-1.5% of the resting
-frames against 0.0-0.1% working. Where more of the rest's frames are late than
-working's share of them would bring by chance one time in twenty, and at
-least half a percent of its frames more, the pool works, and at a cap the next
-rest there waits the cap's backoff, doubled. Not the 99th percentile: with
-about 1% of the frames long anyway, a 4-s phase's 99th percentile jumps
-between the bulk and the long ones - on an RTX 3070 Ti Laptop GPU at a 60 cap
-two 4-s phases of one working run differed by up to 37%, and a rule of 6%
-longer would have woken 44% of such rests at that cap and a third of its real
-ones, whose frames came as evenly as working's; the count, replayed on both
-machines' recorded flips, wakes none of either and every one of the RTX
-4070's uneven rests at Central Yharnam. A rest at a cap carried across a
-loading screen (from the title's menus) works at the next place's first window
-with flips, and that place's frames judge its next rest there. Rule 0 judges
-no evenness and rests GPU-bound as v0.2.38 did. `BBHOST_GXVK_REST_EVEN=0`: the
-frame rate alone; `=L,C,S`: a frame late at L times its window's mean, the
-chance C and the share S. The duty's windows in the log
-(`BBHOST_GXVK_LISTS_REST_LOG=1`) carry their flips' 99th percentile and late
-ones, and the verdicts both phases'.
-`BBHOST_GXVK_REST_RULE=0` keeps v0.2.38's rule; `=2` runs the trial with
-v0.2.38's rule stepped beside it on the same windows, the places where the two
-would part logged and counted in the duty's report. Whether resting costs the
-frame nothing is measured at each place, both ways: 10 s after the pool began
-to work there, an experiment rests it for 5.5 s and lets it work for 5.5 s
-more, and compares the
-frame rate resting with the windows on either side of it; under 0.5% slower
-resting, the pool rests, and an ask now and then (work, then rest again,
-compared the same way) looks again, twice as far apart each time (to 4
-minutes). An 8% difference decides in 3 s and puts the next experiment four
-times as far away. Where resting holds the game back by the command processor's
-backlog under 10% of the time, the pool has nothing to shorten: it rests unless
-resting is 8% slower, and no ask is made while that lasts (the frame rate
-alone, a few seconds each way, can be 2-3% off at such a place). Each switch
-takes 1-2 s to settle either way, and the first 1.5 s of each phase are not
-counted. On an RTX 4070 with two Xeon Gold 6230 (1080p, uncapped) the pool is
-worth 9-13% at Old Yharnam and 7-11% at Cainhurst's courtyard, and costs 1-3.5%
-in the sewers under Central Yharnam, where its two threads beside the game's
-slow the game's own code; under Windows on an RTX 3070 Ti Laptop GPU (16
-hardware threads) it is worth 24-32% at Old Yharnam, 2-4% at the Nightmare of
-Mensis and Cainhurst's courtyard, about 4% in the sewer pit, and 0-4% at
-Central Yharnam from one sitting to the next. Each place after a loading screen
-starts working, and a rest at a cap ends once the frame is under 85% of the cap
-for 3 s (the title's menus meet an uncapped game's 960 cap).
-`BBHOST_GXVK_LISTS_REST=0`: the pool never rests; `=always`: it always does
-(what resting costs against the pool off); `=cycle:N` rests and works N frames
-each in turn (a check); `BBHOST_GXVK_LISTS_REST_LOG=1`: every window of the
-rule in the log.
+the pool always working (Old Yharnam, Central Yharnam, the Nightmare of Mensis),
+and its 4-s phases could not tell - the work after a trial's rest came as
+unevenly as the rest (their 99th percentiles within 3% at Old Yharnam, where the
+runs' differed 14%). Elsewhere a rest an experiment's frame rate allows goes on
+only where its frames come as evenly as working's: a probe and an ask compare
+their resting phase with their working one, and a rest at a cap is judged 5.5 s
+into it and again 4 s later against the 4 s of working windows at the cap before
+it (with the frames measured, a rest at a cap waits for them). A frame is the
+interval between two of the game's flips - those the frame statistics take their
+percentiles of: the main loop's own interval is the limiter's at a cap (at
+Central Yharnam at a 120 cap on an RTX 4070 it read 8.3 ms resting while the
+flips' 99th percentile was 11.5 against 9.2 working at the same 119.9 fps). The
+phases' late frames are counted - longer than 1.3 times their half-second
+window's mean interval: there 1.4-1.5% of the resting frames against 0.0-0.1%
+working. Where more of the rest's frames are late than working's share of them
+would bring by chance one time in twenty, and at least half a percent of its
+frames more, the pool works, and at a cap the next rest there waits the cap's
+backoff, doubled. Not the 99th percentile: with about 1% of the frames long
+anyway, a 4-s phase's 99th percentile jumps between the bulk and the long ones -
+on an RTX 3070 Ti Laptop GPU at a 60 cap two 4-s phases of one working run
+differed by up to 37%, and a rule of 6% longer would have woken 44% of such
+rests at that cap and a third of its real ones, whose frames came as evenly as
+working's; the count, replayed on both machines' recorded flips, wakes none of
+either and every one of the RTX 4070's uneven rests at Central Yharnam. A rest
+at a cap carried across a loading screen (from the title's menus) works at the
+next place's first window with flips, and that place's frames judge its next
+rest there. Rule 0 judges no evenness and rests GPU-bound as v0.2.38 did.
+`BBHOST_GXVK_REST_EVEN=0`: the frame rate alone; `=L,C,S`: a frame late at L
+times its window's mean, the chance C and the share S. The duty's windows in the
+log (`BBHOST_GXVK_LISTS_REST_LOG=1`) carry their flips' 99th percentile and late
+ones, and the verdicts both phases'. `BBHOST_GXVK_REST_RULE=0` keeps v0.2.38's
+rule; `=2` runs the trial with v0.2.38's rule stepped beside it on the same
+windows, the places where the two would part logged and counted in the duty's
+report. Whether resting costs the frame nothing is measured at each place, both
+ways: 10 s after the pool began to work there, an experiment rests it for 5.5 s
+and lets it work for 5.5 s more, and compares the frame rate resting with the
+windows on either side of it; under 0.5% slower resting, the pool rests, and an
+ask now and then (work, then rest again, compared the same way) looks again,
+twice as far apart each time (to 4 minutes). An 8% difference decides in 3 s, a
+rest 20% slower in two half-second windows in a row (the switch's own among
+them) in 1 s, and either puts the next experiment four times as far away - the
+next place's first too, 40 s after its loading screen: on an RTX 4070 at
+2560x1440 the places run 28-47% slower resting, which was three seconds at 95
+frames a second in the middle of 166, 10 s after every arrival. Of 384 such
+experiments on record at that machine and the laptop below, none that found
+resting to cost under 8% had a second window under 86% of the frame rate before
+it. Where resting holds the game back by the command processor's backlog under
+10% of the time, the pool has nothing to shorten: it rests unless resting is 8%
+slower, and no ask is made while that lasts (the frame rate alone, a few seconds
+each way, can be 2-3% off at such a place). Each switch takes 1-2 s to settle
+either way, and the first 1.5 s of each phase are not counted. On an RTX 4070
+with two Xeon Gold 6230 (1080p, uncapped) the pool is worth 9-13% at Old Yharnam
+and 7-11% at Cainhurst's courtyard, and costs 1-3.5% in the sewers under Central
+Yharnam, where its two threads beside the game's slow the game's own code; under
+Windows on an RTX 3070 Ti Laptop GPU (16 hardware threads) it is worth 24-32% at
+Old Yharnam, 2-4% at the Nightmare of Mensis and Cainhurst's courtyard, about 4%
+in the sewer pit, and 0-4% at Central Yharnam from one sitting to the next. Each
+place after a loading screen starts working, and a rest at a cap ends once the
+frame is under 85% of the cap for 3 s (the title's menus meet an uncapped game's
+960 cap). `BBHOST_GXVK_LISTS_REST=0`: the pool never rests; `=always`: it always
+does (what resting costs against the pool off); `=cycle:N` rests and works N
+frames each in turn (a check); `BBHOST_GXVK_LISTS_REST_LOG=1`: every window of
+the rule in the log.
 
 **The upload heap's vertex records (`BBHOST_GXVK_LISTS_VERTEX`, on since
 v0.2.41 where vertex data is copied as recorded, below).** The pool refuses every tessellated draw -
@@ -2526,7 +2605,7 @@ another thread before the capture read it.
 | `BBHOST_VA_TRACE=1` | logs every guest-memory import made, put in place, retired and freed, every window whose page-table entries move, every device buffer made through `create_dev_buffer` with its owner and every staging or scratch chunk freed (`va:` lines, the wall clock in seconds and microseconds, to match `journalctl -k -o short-unix`); a device fault report then looks its addresses up in them. `=2` adds the driver's own binds and unbinds where it reports them (VK_EXT_device_address_binding_report) |
 | `BBHOST_VA_KEEP` | without the trace, the same events of ours (imports and buffers let go and freed) kept in a ring of 65,536, not logged, where the device reports its faults and is not NVIDIA's; a device fault's report then lists what last lived at its address and how long ago it went. `=2` keeps the driver's unbinds too (images and buffers freed, by type and handle; the newest names the kind of read that faulted), at 4% of the frame rate uncapped on a Radeon 8060S, so only when asked; `=0` keeps nothing. Added after a page fault after long play (2026-12-18) that the report could only place outside every import |
 | `BBHOST_GPU_PROFILE=1` | per-pass GPU timings |
-| `BBHOST_GPU_CHECKPOINTS=markers` | the GPU's progress markers (VK_AMD_buffer_marker, which NVIDIA's drivers have too) everywhere (`amd`, the value's first name, does the same), not only while a loading screen is up, as they are by default: two words before each draw and dispatch, and the front end's word before the ops between them where it stops or the pass changes - barriers, pass ends and begins - with every op noted. A lost device then names the draw or dispatch the GPU had started, the op its front end had reached, the ops between the two, and whether a barrier among them says the draw had finished (barriers hold the front end on NVIDIA's and AMD's GPUs; the specification does not promise it); the ops after the reached one up to the next that would have written a word of its own, which the GPU was in or had not started; and for every buffer those ops name, the memory it is in - an import of the game's memory (host memory, with its guest address), a home, a twin, GX's buffer copies, a ring, upload staging (the memory types the imports and the rings take are logged as they are made); a loss after a loading screen's markers ended says so, and that they were off there. The default's window opens at the first submission recorded once a loading screen is up and closes at the first one 200 ms after it has gone, and nothing of them is written or done in between - in the world they cost frames. `=0` keeps them off in loading screens too; `=after-loss` also marks everything for the three starts after a loss; `=amd-dry` and `=loading-dry` record them, everywhere or in loading screens, on a device without the extension (lavapipe) |
+| `BBHOST_GPU_CHECKPOINTS=markers` | the GPU's progress markers (VK_AMD_buffer_marker, which NVIDIA's drivers have too) everywhere (`amd`, the value's first name, does the same), not only while a loading screen is up, as they are by default: two words before each draw and dispatch, and the front end's word before the ops between them where it stops or the pass changes - barriers, pass ends and begins - with every op noted. A lost device then names the draw or dispatch the GPU had started, the op its front end had reached, the ops between the two, how far it had come with the presenter's copies, and whether a barrier among them says the draw had finished (barriers hold the front end on NVIDIA's and AMD's GPUs; the specification does not promise it); the ops after the reached one up to the next that would have written a word of its own, which the GPU was in or had not started; and for every buffer those ops name, the memory it is in - an import of the game's memory (host memory, with its guest address), a home, a twin, GX's buffer copies, a ring, upload staging (the memory types the imports and the rings take are logged as they are made); a loss after a loading screen's markers ended says so, and that they were off there. The default's window opens at the first submission recorded once a loading screen is up and closes at the first one 200 ms after it has gone, and nothing of them is written or done in between - in the world they cost frames. `=0` keeps them off in loading screens too; `=after-loss` also marks everything for the three starts after a loss; `=amd-dry` and `=loading-dry` record them, everywhere or in loading screens, on a device without the extension (lavapipe) |
 | `BBHOST_GPU_MARKER_OPS=all` | with the markers on, the front end's word before every op between draws: where the front end was held between two barriers shows too, at a cost on NVIDIA's GPUs, where a word between two copies holds them apart |
 | `BBHOST_MARKER_TRACE=<prefix or *>[:n]` | with the markers on, the ops noted after the first n (4) draws of the pipelines whose name starts with the prefix, and every 300 flips what a lost device would say from the words as they stand |
 | `BBHOST_TEST_LOSS_REPORT=<flip>` | with the markers on (`BBHOST_GPU_CHECKPOINTS=markers-dry` on lavapipe), once, at the first 300-flip report when that many flips have been shown: the report a lost device would make from the ops recorded and words made to fit them - the GPU stopped at the newest transfer barrier out of a batch of copies and fills after a draw, then at a submission's start - with nothing lost or hung |
@@ -2542,16 +2621,96 @@ another thread before the capture read it.
 | `BBHOST_MERGE_DRAWS=0`, `=compare` | the depth of field's two pairs of draws over the whole screen drawn apart, as the game asks for them (by default each pair is made one draw: **Two draws of the depth of field in one**, above). `compare` makes each one, draws both as well, into another image, and compares the two on the GPU: 0 differing belongs in the exit report's line (with `BBHOST_TOOLING=1` as well). `copy` or `mix` makes one of the two pairs alone. `BBHOST_MERGE_DRAWS_MUTANT=1` reads the added texel one to the right, which `compare` must catch |
 | `BBHOST_MOTION_TILES=0`, `=compare` | the motion blur's two draws over the whole screen (by default over the tiles something moves in, and those the second draw reads there, alone: **The motion blur, where something moves**, above). `compare` draws by tiles, and each pass whole as well, into images of its own, and compares the two on the GPU: 0 differing belongs in the exit report's line, which has the share of the screen drawn too (with `BBHOST_TOOLING=1` as well). `BBHOST_MOTION_TILES_MUTANT=1` leaves the tiles out that the second draw only reads from, which `compare` must catch; `=2` takes every second draw for one that is not as expected, so that the first is completed each time, and 0 may differ then. `BBHOST_TEST_FILTER_STEPS=1` takes the device's filter for one that goes in steps of 1/256 of a texel: only to run this, and the depth of field's first pair at a smaller 3D resolution, on a software device under the validation layer |
 | `BBHOST_GRADING_TABLE=0`, `=compare` | the colour grading's table read as the game makes it, in 32-bit floats (by default a copy of it in 16-bit fractions: **The colour grading's table**, above). `compare` draws the pass both ways and compares the two on the GPU: some pixels one step of 255 apart (a few in a billion on a Steam Deck, one in some two hundred on an NVIDIA card), and 0 by more, belong in the exit report's line (with `BBHOST_TOOLING=1` as well) |
-| `BBHOST_MESH_RUNS=0`, `=1`, `=2` | the world's meshes drawn whole, or without what of them is off the screen (**Scenery outside the view**, above: the default on a smaller integrated GPU under Linux with `VK_EXT_multi_draw`; the others draw them whole). With `2` each draw is followed by what it left out, in an occlusion query of its own and in front of everything drawn so far: 0 draws with samples on the screen belong in the exit report's line, which names the pipelines of others. `BBHOST_MESH_RUNS_MUTANT=1` takes the screen for a fifth narrower and lower than it is and `=3` for a hundredth, which `2` must catch; `=2` does not ask at a draw's place whether the constants it was cut by are still the same |
+| `BBHOST_MESH_RUNS=0`, `=1`, `=2` | the world's meshes drawn whole, or without what of them is off the screen (**Scenery outside the view**, above: the default on an integrated GPU, and on a graphics card while it is the limit). With `2` each draw is followed by what it left out, in an occlusion query of its own and in front of everything drawn so far: 0 draws with samples on the screen belong in the exit report's line, which names the pipelines of others. `BBHOST_MESH_RUNS_MUTANT=1` takes the screen for a fifth narrower and lower than it is and `=3` for a hundredth, which `2` must catch; `=2` does not ask at a draw's place whether the constants it was cut by are still the same |
+| `BBHOST_DEPTH_FIRST=0`, `=1`, `=compare` | the main geometry pass drawn as the game has it, or with the depth of its walls ahead of it (**The walls first**, above: the default on AMD's integrated GPUs, and on AMD's and NVIDIA's graphics cards while they are the limit). `compare` draws the pass a second time as the game has it, into images of its own, and compares all of the two bit by bit on the GPU, colours, depth and stencil: 0 differing belongs in the exit report's line, which has how many draws had walls, and which draws ended it. Not with `BBHOST_GPU_PROFILE=1` or `=2`, which record every draw at once |
+| `BBHOST_TEST_CARD_LIMIT=0`, `=1`, `=<n>` | what the two above go by on a graphics card (**While the card is the limit**), told for a test: never the limit, always, or changing every n-th frame. With the last their checks go by it too, so passes in the middle of which it changes are compared as well |
 | `BBHOST_RANGE_GUARDS=0`, `=2` | the local lights' programs worked out in full for every pixel, or with each light's own branch and none round several (**Lights, where they reach**, above). A change of it makes the 84 programs' modules anew, once |
-| `BBHOST_MULTI_DRAW=0` | the runs a cut mesh is drawn as in a draw call each, as on a device without `VK_EXT_multi_draw` (with `BBHOST_MESH_RUNS=1`: such a device draws the meshes whole by default) |
+| `BBHOST_MULTI_DRAW=0` | the runs a cut mesh is drawn as in a draw call each, as on a device without `VK_EXT_multi_draw` |
 | `BBHOST_SCREEN_PASS=0` | the game's last pass over the whole display buffer instead of the picture and 16 pixels around it (**The last pass, where the picture is**, above) |
+| `BBHOST_SCREEN_COPY=0`, `=compare` | that pass drawn also where it only copies the picture (by default the two images change places: **The last pass, left undrawn**, above). `compare` draws it there over the whole buffer and compares the display buffer with the picture on the GPU: 0 differing belongs in the exit report's line, which has the share of the frames it is left out of and, by reason, those it was drawn in |
 | `BBHOST_TEX_FORGET=compare` | with copies left unmade: at each exchange of two targets' images the tables of views are walked whole, each entry of either target looked up in the lists the exchange goes by, and each view given the other image's is resolved again at its next binding; both counts of differences belong at 0 |
 | `BBHOST_FP_CONTRACT=1` (`ps`, `cs`) | the game's pixel and compute shaders (or one of them) reach the driver without their `NoContraction` decorations, so it may fuse a multiply and the add after it (`src/host/fp_contract.h`): what the lifts' exact arithmetic costs a GPU whose only fast multiply-add is a fused one. A pixel shader that writes its depth and the stages that make positions keep theirs |
 | `BBHOST_CB_RANGE_CHECK=1` | a lifted shader checks each dword it reads from a uniform buffer against the buffer's range (0 at or past it), and a buffer shorter than what the shader reads is bound as a uniform buffer too. By default there is no check and such a buffer is copied with zeros after its bytes; one that cannot be copied is left a storage buffer, and its pipeline named once in the log. The exit report counts both. Translations and lifts made with it are kept apart in the cache |
 | `BBHOST_RINGS_STAGED_TIME=1` | the staged rings' copies timed on the GPU where they run in a command buffer of their own on the graphics queue (`BBHOST_RINGS_STAGED=graphics`: a timestamp before and one after them); the average, the longest and the time a flip in the `gpu: staged rings:` line |
 | `BBHOST_UPSCALE_CHECK=4` + `tools/upscale_check.py` | the upscalers' reprojection check, with an upscaler on and `BBHOST_UPSCALE_JITTER=0`: in place of the upscaler's picture, green where the motion explains how the scene changed since the last frame, red where it does not, blue where a surface came from off the screen; every 30 frames the log has red's share of what changed, over the picture and in sixteen bands of its width, and the tool sums it over the windows where the picture moved |
 | `bbhost --stream-selftest[=N]` | checks the command stream headless against a CPU model, N rounds (16 by default), and exits with 0 when it matched; run it with `BBHOST_VK_VALIDATE=1` too |
+
+## Light shafts and skin lighting
+
+Two effects of the game's own, each a setting under Graphics > EFFECTS and
+on as the game has them. From v0.2.27 to v0.3.1 bbhost drew neither: the
+Performance patch built into it ([modding.md](modding.md#patch-manifests))
+wrote over the places that turn them on. It had taken out the swell of the sea
+in one chalice dungeon too (`GXOceanWave`), which is drawn as the game has it
+again, with no setting.
+
+| Setting | What the game draws | Where |
+|---|---|---|
+| Light shafts | YEBIS's shafts of a bright light, drawn small and laid over the picture; what stands in front of the light cuts them, by the scene's depth in the picture's alpha | the Research Hall with the Astral Clocktower, and the cutscenes whose area file asks for them |
+| Skin lighting | the light on skin in a target of its own, blurred across and down (`GXSssBlurX`, `GXSssBlurY`) but not over an edge of the depth, and added to the picture: light seems to spread under the skin | wherever there is a face or a hand |
+
+The light shafts' switch is a field of the block of post-process parameters,
+which the game fills in for each view and bbhost clears with the setting off.
+Skin lighting's is a switch of the scene renderer, a byte, as are screen space
+reflections' and the dynamic lights' shadows'. `engine/renderer_switches.h`
+has them and the rules: off, a switch is cleared before every view; on again,
+each renderer gets it back once, as the game's set-up gives it, and the debug
+menu's rows over the same bytes work as before. The targets are made either
+way, so a change shows in the next frame. `BBHOST_LIGHT_SHAFTS` and
+`BBHOST_SKIN_LIGHTING`, `0` or `1`, go over the settings for one run. On a
+Steam Deck the two blurs of skin lighting cost 0.07 ms a frame.
+
+## The water interaction
+
+The game can simulate waves on its water: a grid of the water's height that
+goes along with the camera, stepped 30 times a second
+(`GXWaterInteractionHeightMap`), and a map of its slopes
+(`GXWaterInteractionNormalMap`), both read by the water around the camera. The
+steps of Rom and of the spiders around it push it: of the game's 10,540 effect
+files, three hold the particle that does. The rings around a character's feet
+are an effect of another kind.
+
+No wave ever shows, in the original game either. A push goes to the water
+surfaces whose box it touches, and each surface is registered while its model
+is being made, with a box the model works out only later: an empty one. The
+function that would put the right box in its place is in the program, and
+nothing calls it. So the height is 0 everywhere, and the water's shaders weigh
+the slopes by ten times the height: not at all.
+
+bbhost holds the simulation off (`engine/renderer_switches.h`). The water then
+reads a 2x2 grid in its place, the game's own, which holds the same 0, so the
+picture is the same to the bit; the three height maps and the map of slopes,
+64 MiB, are not made, and their passes not drawn, which were 0.58 ms a frame in
+the Forbidden Woods and 0.33 ms at Rom's lake on a Steam Deck. With
+`BBHOST_WATER_INTERACTION=1` it runs as the game has it (its steps held to 30 a
+second at any frame rate: `decomp/gx/water_gate.cpp`), and the exit report
+counts them.
+
+## Colour precision
+
+The game keeps the lit scene in RGBA16F, 16 bits a channel, until the tone
+map: the target every light and every blended surface is added to, the copy of
+it that glass, water and distorted air read, and the two of the reflections.
+**Colour precision** (Graphics > DETAIL) can make them R11G11B10F, which holds
+the same range in 4 bytes a pixel for 8 (`scene-colour`,
+`engine/patch_manifest.cpp`: one byte of the game's code):
+
+| Setting | The lit scene |
+|---|---|
+| Auto (the default) | `Reduced` on an integrated GPU, `Full` on a graphics card |
+| Full | RGBA16F, as the game makes it |
+| Reduced | R11G11B10F: steps of 1.6% of a value, 3.1% in blue, so a slow gradient in fog or a dark sky can show them |
+
+An integrated GPU reads and writes the computer's own memory, and there
+`Reduced` tells at any size: 1.8% more frames on a Steam Deck over five places
+(0.16 ms a frame), 3% on a Radeon 680M under Windows at 1280x800. A graphics
+card has something of it at 3840x2160: 1.6% on an RTX 3070 Ti, 3% on an RTX
+4070. From v0.2.27 to v0.3.1 everybody had it. A change makes the scene's
+targets again while the game runs; a plugin's 8-bit colour
+(`scene_colour_bits`) goes over it, and `BBHOST_COLOUR_PRECISION=auto`, `full`
+or `reduced` over the setting for one run. The pipeline list a release carries
+has the pipelines for both formats, and a start builds those of its own
+([full-tour.md](full-tour.md)).
 
 ## Screen space reflections
 

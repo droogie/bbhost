@@ -4,6 +4,7 @@
 #include "core/config.h"
 #include "hle/fs.h"
 #include "host/gpu.h"
+#include "host/gpu_search.h"
 #include "host/options.h"
 #include "host/shader_cache_files.h"
 #include "host/translation_cache.h"
@@ -147,7 +148,8 @@ int shader_compile_session() {
         host_gpu_set_compile_session(true);
         say("phase starting the GPU");
         if (!host_gpu_init(nullptr, 0, false)) {
-            say("error no Vulkan device could be started (see " + log_path + ")");
+            const std::string why = gpu_search::brief(host_gpu_failure());
+            say("error " + (why.empty() ? std::string("no Vulkan device could be started") : why) + " (see " + log_path + ")");
             std::fflush(stderr);
             std::_Exit(3);
         }

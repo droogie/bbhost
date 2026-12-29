@@ -32,9 +32,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 LIST_REPO=droogie/bbhost
-LIST_TAG=pipeline-list-v4
+LIST_TAG=pipeline-list-v5
 LIST_ASSET=pipeline-list.bin
-LIST_SHA256=46462bf9b9c65096064b3582f1cc63b7da090f56c1c00fbe5a1fa2857296c2ea
+LIST_SHA256=6e37c2d4a949d595d6f880b9b5fafdcca56f8ebce79b5a0f3c609e34bbeeb9b7
 LIST_FORMAT=6
 
 fail() { echo "fetch_pipeline_list: $*" >&2; exit 1; }

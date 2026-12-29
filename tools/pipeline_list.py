@@ -32,9 +32,16 @@ shader beside the GS, which is the record's vertex program); a list names the
 ES like the others, and the copy shader by its GS's container, which holds it
 after its first footer.
 
+The lit scene has one of two formats, by the setting Colour precision, and a
+pipeline is made for its targets' formats. `scene` makes one list for both from
+a list recorded at Full and one at Reduced: a pipeline that follows the scene's
+format is in it twice, each marked for its own setting, and a start builds
+those of the setting it has.
+
   pipeline_list.py stats <file>...
   pipeline_list.py merge --out <manifest> <manifest>...
-  pipeline_list.py list --app0 <game folder> [--eboot <eboot>] [--no-fetch-words] --out <list> <manifest>...
+  pipeline_list.py list --app0 <game folder> [--eboot <eboot>] [--no-fetch-words] [--last-starts N] --out <list> <manifest>...
+  pipeline_list.py scene --out <list> <list at Full> <list at Reduced>
   pipeline_list.py check --app0 <game folder> [--eboot <eboot>] <list>
 
 Whether a list is shipped with releases is the owner's decision; this tool
@@ -44,7 +51,7 @@ import argparse
 import os
 import struct
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -60,6 +67,11 @@ READS = (2, 3, 4, 5, 6)
 COMPUTE_RECORD = 1 << 30
 VS_REF, PS_REF, LS_REF, HS_REF = 256, 512, 1024, 2048
 STORAGE_LEAN = 1 << 12
+# A list's marks: a record for one of the lit scene's formats alone (Colour precision), and that format (VkFormat:
+# R16G16B16A16_SFLOAT, B10G11R11_UFLOAT_PACK32).
+SCENE_FULL, SCENE_REDUCED = 1 << 13, 1 << 14
+SCENE_MARKS = SCENE_FULL | SCENE_REDUCED
+SCENE_FORMAT = {SCENE_FULL: 97, SCENE_REDUCED: 122}
 TESS_HAS_LS, TESS_HAS_HS, TESS_HAS_FETCH, TESS_LS_PASSES, TESS_GS, TESS_LOOK = 64, 128, 256, 1024, 4096, 8192
 TESS_HULL, TESS_NATIVE = 4, 32  # the game's hull as the control stage, and that on its native hull pipeline
 
@@ -72,6 +84,9 @@ LOOK_CELLS, LOOK_PIXEL_CUT = 6 * 4, 16 * 4  # render.cpp DrawState::snap_cells, 
 GS_ES_REF, GS_COPY_REF = 1, 2  # a geometry-shader section's own flags
 HAS_VERTEX_INPUT, RELINK = 4, 8
 GX_BLEND, GX_DEPTH, GX_RASTER = 66, 16, 20  # sizeof GxBlendDesc, GxDepthStencilDesc, GxRasterDesc
+USE_BYTES = 24  # a record's flags, key, uses, last run and order: its state comes behind them
+GX_IDS_AT = 16 * 4  # in a record's state: the game's own numbers of its blend, depth and rasterizer state, a run's
+FIRST_FORMAT_AT = 19 * 4 + 8 + (8 + 8 + 32) * 4  # and its first colour target's format
 BUNDLES = ("gxshader.shaderbnd.dcx", "gxrenderershader.shaderbnd.dcx", "gxposteffect.shaderbnd.dcx", "gxgui.shaderbnd.dcx",
            "gxffxshader.shaderbnd.dcx", "gxdecal.shaderbnd.dcx", "gxflvershader.shaderbnd.dcx", "gxflvershader.shaderbnddebug.dcx")
 
@@ -413,6 +428,10 @@ def describe(path, run, origin, records):
               origin["vendor"], origin["device"], origin["driver"], ", with pipeline libraries" if origin["libraries"] else ", whole pipelines"))
     used = Counter(rc.uses for rc in records)
     print("  starts that used each: %s" % ", ".join("%d: %d" % (k, used[k]) for k in sorted(used)))
+    marks = Counter(rc.flags & SCENE_MARKS for rc in recipes)
+    if marks[SCENE_FULL] or marks[SCENE_REDUCED]:
+        print("  the lit scene's format: %d for both, %d at Full precision alone, %d at Reduced alone" % (
+            marks[0], marks[SCENE_FULL], marks[SCENE_REDUCED]))
 
 
 def make_list(recipes, progs, eboot_given=True, fetch_words=True, copies=None):
@@ -487,6 +506,90 @@ def make_list(recipes, progs, eboot_given=True, fetch_words=True, copies=None):
     return out, left, plain, patched
 
 
+def first_format(rc):
+    return 0 if rc.compute else struct.unpack_from("<I", rc.state, FIRST_FORMAT_AT)[0]
+
+
+def inputs(rc):
+    """What a listed record's pipeline is made from: all of it but its key and use, a list's marks and the numbers the game
+    gave its state in that run. Two devices' records of one pipeline are alike in it."""
+    b = rc.body()[USE_BYTES:]
+    if not rc.compute:
+        b = b[:GX_IDS_AT] + bytes(12) + b[GX_IDS_AT + 12:]
+    return rc.flags & ~SCENE_MARKS, b
+
+
+def scene_twin(rc, mark):
+    """The pipeline `rc` is with the lit scene in the format of `mark`, for that setting alone. Its key only has to be its
+    own: a start that builds a record under another key than it holds keeps it under that (render.cpp replay_recipe)."""
+    t = parse_record(rc.body())
+    t.state = rc.state[:FIRST_FORMAT_AT] + w32(SCENE_FORMAT[mark]) + rc.state[FIRST_FORMAT_AT + 4:]
+    t.flags = rc.flags & ~SCENE_MARKS | mark
+    t.key = fnv1a(struct.pack("<QI", rc.key, SCENE_FORMAT[mark]))
+    t.made = True
+    return t
+
+
+def scene_list(full, reduced):
+    """One list's records from those recorded at Full and at Reduced. A
+    pipeline whose first target had the lit scene's format of its recording
+    may draw into the scene, and then the other setting wants another
+    pipeline of the same draw; or its target always has that format (the
+    velocity map at Full's, the lights at Reduced's). Its pixel program tells,
+    by the formats it was met with at the other setting:
+      - the other one: it follows the scene. Listed for its own setting, and
+        its twin for the other;
+      - the same one: it does not. Listed for both;
+      - none, met at one setting alone: listed for both, and its twin for the
+        other setting. One of the two may be a pipeline no draw wants.
+    In the order of the first list, each twin behind its record, and what only
+    the second one has at the end. (records, Counter)"""
+    kinds = ((SCENE_FULL, full), (SCENE_REDUCED, reduced))
+    met = {SCENE_FULL: defaultdict(set), SCENE_REDUCED: defaultdict(set)}
+    for mark, records in kinds:
+        for rc in records:
+            met[mark][rc.name if rc.compute else rc.ps_name].add(first_format(rc))
+    out, have, keys, count = [], {}, {}, Counter()
+
+    def put(rc, mark):
+        # Listed already: from the same inputs, or under the same key - one
+        # pipeline still, its records unlike only in what each draw sets
+        # (its culling, say), and a start takes one record of a key.
+        k = inputs(rc)
+        was = have.get(k) or keys.get((rc.compute, rc.key))
+        if was is not None:
+            if not mark:
+                was.flags &= ~SCENE_MARKS  # wanted with either
+            if getattr(was, "made", False) and not getattr(rc, "made", False):
+                was.key, was.made = rc.key, False  # the key a draw will ask with
+                keys[(rc.compute, rc.key)] = was
+            return
+        rc.flags = rc.flags & ~SCENE_MARKS | mark
+        have[k] = keys[(rc.compute, rc.key)] = rc
+        out.append(rc)
+
+    for mark, records in kinds:
+        other = SCENE_MARKS ^ mark
+        for rc in records:
+            if rc.compute or first_format(rc) != SCENE_FORMAT[mark]:
+                put(rc, 0)
+                continue
+            there = met[other].get(rc.ps_name, ())
+            if SCENE_FORMAT[mark] in there:
+                put(rc, 0)
+            elif SCENE_FORMAT[other] in there:
+                put(rc, mark)
+                put(scene_twin(rc, other), other)
+            else:
+                count["met at one setting alone"] += 1
+                put(rc, 0)
+                put(scene_twin(rc, other), other)
+    for k, rc in enumerate(out):
+        rc.order = k
+        count[{0: "for both", SCENE_FULL: "at Full", SCENE_REDUCED: "at Reduced"}[rc.flags & SCENE_MARKS]] += 1
+    return out, count
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -499,8 +602,14 @@ def main():
     p.add_argument("--app0", required=True)
     p.add_argument("--eboot", help="the 1.09 eboot: its own programs are named too (else left out)")
     p.add_argument("--no-fetch-words", action="store_true", help="leave out the records that need a fetch shader's words")
+    p.add_argument("--last-starts", type=int, default=0, metavar="N",
+                   help="only what each manifest's last N starts drew: it holds a pipeline for 16 starts, whatever setting it was drawn at")
     p.add_argument("--out", required=True)
     p.add_argument("files", nargs="+")
+    p = sub.add_parser("scene")
+    p.add_argument("--out", required=True)
+    p.add_argument("full", help="a list recorded with Colour precision at Full")
+    p.add_argument("reduced", help="a list recorded with it at Reduced")
     p = sub.add_parser("check")
     p.add_argument("--app0", required=True)
     p.add_argument("--eboot")
@@ -518,7 +627,10 @@ def main():
             r, o, recipes = read_file(f)
             origin = origin or o
             run = max(run, r)
+            since = r - args.last_starts if args.cmd == "list" and args.last_starts > 0 else -1
             for rc in recipes:
+                if rc.last_run <= since:
+                    continue
                 if ls_pass_hull(rc):
                     stale += 1
                     continue
@@ -549,6 +661,20 @@ def main():
             args.out, len(out), len(recipes), size / 1024.0, plain, patched))
         for why, n in left.most_common():
             print("  left out: %d with %s" % (n, why))
+        return 0
+
+    if args.cmd == "scene":
+        _, origin, full = read_file(args.full)
+        _, _, reduced = read_file(args.reduced)
+        for f, records in ((args.full, full), (args.reduced, reduced)):
+            if any((rc.prog if rc.compute else rc.vs) is not None for rc in records):
+                print("pipeline_list: %s holds its programs' words: make a list of it first (list)" % f, file=sys.stderr)
+                return 2
+        out, count = scene_list(full, reduced)
+        write_file(args.out, 0, origin, out)
+        print("%s: %d records: %d for both of the lit scene's formats, %d at Full alone, %d at Reduced alone (%d pipelines with the scene's "
+              "format were met at one setting alone: for both, and a twin made for the other)" % (
+            args.out, len(out), count["for both"], count["at Full"], count["at Reduced"], count["met at one setting alone"]))
         return 0
 
     run, origin, recipes = read_file(args.file)

@@ -227,8 +227,8 @@ long run(int cases) {
 // frame clock published as the frame-rate code publishes it: +0x6ac holds the
 // value handed times the frame in 30 fps frames - one float multiply, the
 // clock's frames30 - and every other byte of the effect is what the game's
-// entry leaves; at the game's 1/30, and with the clock off or
-// BBHOST_YEBIS_STEP=0 at any frame, the game's bytes throughout.
+// entry leaves; at the game's 1/30, and with BBHOST_YEBIS_STEP=0 at any
+// frame, the game's bytes throughout.
 long elapsed_time(int cases) {
     const float kSteps[] = {frame_clock::kThirtieth, 1.0f / 60.0f, 1.0f / 90.0f, 1.0f / 120.0f, 1.0f / 144.0f,
                             1.0f / 165.0f, 1.0f / 240.0f, 1.0f / 360.0f, 1.0f / 1000.0f};

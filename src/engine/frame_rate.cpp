@@ -16,6 +16,7 @@
 #include "decomp/sfx/step_gate.h"
 #include "decomp/sfx/node_emit.h"
 #include "decomp/tasks/runner.h"
+#include "decomp/gx/blink.h"
 #include "decomp/gx/water_gate.h"
 #include "engine/np_test.h"
 #include "engine/event_flags.h"
@@ -27,7 +28,9 @@
 #include "engine/paramdef.h"
 #include "engine/sprj_flipper.h"
 #include "engine/loading.h"
+#include "engine/nav_faces.h"
 #include "engine/patch_manifest.h"
+#include "engine/safe_place.h"
 #include "engine/change_appearance.h"
 #include "engine/rebirth.h"
 
@@ -100,10 +103,10 @@ constexpr std::uint32_t kModeSixty = 2;
 // worlds, the ragdoll/clip drive, grass). What is not a step is converted:
 //
 // The game's fixed steps as values: every site the "60 FPS++" list gives a
-// float constant, as the value it had and the value it gets at 60. 83 are
-// 1/30 s steps made 1/60, 30 are 30 a second made 60; the rest are per-frame
-// weights and decays retuned to the shorter frame (0.1 -> 0.05, 0.95 ->
-// 0.9747...). Some are immediates in instructions, some constants in .rodata;
+// float constant, as the value it had and the value it gets at 60. 74 are
+// 1/30 s steps made 1/60, 4 are 30 a second made 60; the rest are per-frame
+// weights and decays retuned to the shorter frame (0.1 -> 0.05, 0.4 -> 0.2).
+// Some are immediates in instructions, some constants in .rodata;
 // each is checked for its old value before anything is written, and one
 // mismatch leaves the game at 30. The list's code rewrites are kSixtySites
 // below. Above 60 the ones in kRated follow the rate - the .rodata ones written
@@ -131,10 +134,23 @@ constexpr std::uint32_t kModeSixty = 2;
 // instead: the debug camera's step (0x1972a80), the target bank's refresh
 // accumulator (0x4d2577c, read through the frame's time below anyway), and
 // the follow camera's chase-rate ease (0x4d25e94: 1 - (1 - 1/30)^(30 dt)).
-// The physics world's expected minimum step (hkpWorldCinfo, 0x0f383ca) is a
-// tolerance hint at 1/fps; 0x4d29170's step is read by one load, the
-// effects' (kSfxStepLoad), which reads a step of ours instead.
-// Not here: the effects' rate. The effect manager's constructor (sub_26fb190)
+// 0x4d29170's step is read by one load, the effects' (kSfxStepLoad), which
+// reads a step of ours instead.
+// Not here: seven values of the lists that nothing in the game goes by, which
+// stay the game's. The expected shortest step of a physics world of Havok's
+// older kind (0x0a3fc3f, sub_a3fad0's cinfo, +0x70) makes two contact
+// thresholds in that world's constructor (0x9fa050), and nothing in the game
+// makes such a world. The newer kind's first solver step (0x0f383ca,
+// sub_f38300's cinfo, +0xd4) is set again by every step from its own input
+// (sub_f597d0 at 0xf59cc0). The frame rate of YEBIS's lens simulation
+// (0x4c9f358, read at 0x125d6e1) is for a blur by a velocity texture, and the
+// one function that asks for the pass (sub_125d1d0) hands it none (0x125d244).
+// The tone map's step (0x12b5458, sub_12b5340) is written over a few lines on
+// with the time measured since the last frame (0x12b5500), or with 0
+// (0x12b5513); its second entry (0x12b55b6, sub_12b5590) has no caller. Nor
+// has the ragdoll set-up that gives each body a speed limit (0x13ef6ec in
+// sub_13ef5d0, and 0x13ef51c in sub_13ef430, which only that one calls).
+// Nor the effects' rate. The effect manager's constructor (sub_26fb190)
 // stores 30.0 at its +0 (the immediate at 0x26fb39f) and the GPU particle
 // update multiplies elapsed seconds by 0x4cad7fc (30.0): both turn effect
 // data, written in 30 fps frames, into seconds - an emitter's interval is its
@@ -148,13 +164,7 @@ struct Constant {
     std::uint32_t was, now;  // the eboot's value, and the one at 60
 };
 constexpr Constant kConstants[] = {
-    {0x0a3fc3f, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
-    {0x0f383ca, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
-    {0x12b5458, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
-    {0x12b55b6, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
     {0x13734f3, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
-    {0x13ef51c, 0x41f00000, 0x42700000},  // 30 -> 60
-    {0x13ef6ec, 0x41f00000, 0x42700000},  // 30 -> 60
     {0x16efe5c, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
     {0x183a4c3, 0x3dcccccd, 0x3d4ccccd},  // 0.1 -> 0.05
     {0x183a4cd, 0x3dcccccd, 0x3d4ccccd},  // 0.1 -> 0.05
@@ -251,7 +261,6 @@ constexpr Constant kConstants[] = {
     {0x4b349fc, 0x3cf5c28f, 0x3c75c28f},  // 0.03 -> 0.015
     {0x4b34a00, 0x3cf5c28f, 0x3c75c28f},  // 0.03 -> 0.015
     {0x4befdcc, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
-    {0x4c9f358, 0x41f00000, 0x42700000},  // 30 -> 60
     {0x4cad65c, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
     {0x4cad660, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
     {0x4cad664, 0x3d088889, 0x3c888889},  // 0.0333333 -> 0.0166667
@@ -295,9 +304,6 @@ struct Rated {
     bool each_frame;
 };
 constexpr Rated kRated[] = {
-    // The physics world's expected minimum step (hkpWorldCinfo, sub_f38300):
-    // a tolerance hint, 1/fps (Kyo's 90 and 120: 1/90, 1/120).
-    {0x0f383ca, Kind::Step, false},
     // The debug camera's step: a code immediate.
     {0x1972a80, Kind::Step, false},
     // The ragdoll keyframe controller's drive step (sub_1c0c2b0, an
@@ -354,69 +360,41 @@ constexpr bool rated_in_constants() {
 }
 static_assert(rated_in_constants(), "every rated value is one of kConstants (its old value is checked there)");
 
-// With the frame clock on (BBHOST_FRAME_CLOCK=1, engine/frame_clock.h): the
-// values above that the tables write once, for the rate chosen at start, that
-// keep the game's value instead - the game's is right at every frame length,
-// or what reads it converts it every frame from the clock. kConstants leaves
+// The values above that keep the game's value instead of the one for the rate
+// chosen at start, because what reads them - a decomp of ours - converts it
+// every frame from the frame clock (engine/frame_clock.h). kConstants leaves
 // them as the game has them. Each has a switch of its own (=0) that writes the
-// start-time value, as with the clock off, and so does a decomp that is not in
-// place (frame_rate_install_late).
-enum class Handover : std::uint8_t {
-    Game,    // the game's value is right at every rate
-    Decomp,  // its reader is a decomp of ours that converts it every frame
-    Load,    // its one load reads a slot of ours instead (kClockLoads)
-    Wake,    // its thread is woken by the frame instead (engine/sound_wake.h)
-};
+// start-time value, and so does a decomp that is not in place
+// (frame_rate_install_late).
 struct HandedOver {
     std::uint32_t at;
-    Handover how;
-    const char* env;               // =0: the start-time value, as with the clock off
-    const char* decomp = nullptr;  // Decomp: the decomp, by its name on the list
-    bool by_default = false;       // handed back with the clock off too (its decomp is on by default)
+    const char* env;     // =0: the rate's value at start
+    const char* decomp;  // what reads it, by its name on the decomp list
 };
 constexpr HandedOver kHandedOver[] = {
-    // A physics world's expected shortest step (sub_a3fad0's cinfo, +0x70,
-    // beside an expected top speed of 200 at +0x68): the two size how far a
-    // body's bounds grow for a step, so the longest step the clock takes - the
-    // game's 1/30 - is the safe one at every rate (the lists' 1/60 grew them
-    // half as far).
-    {0x0a3fc3f, Handover::Game, "BBHOST_PHYSICS_HINTS"},
-    // hknp's default solver step (sub_f38300's cinfo, +0xd4): a seed. The
-    // world's constructor hands it to the solver's step setup once
-    // (sub_f51670 at 0xf51a28, to 0xf6fa20), and every step sets the solver's
-    // step again from its own input's dt (sub_f597d0 at 0xf59cc0), which the
-    // physics world's frame-time site makes the frame's.
-    {0x0f383ca, Handover::Game, "BBHOST_PHYSICS_HINTS"},
     // The ragdoll keyframe controller's step (the constructor's 1/30 at
     // 0x1c0ca97): its drive's decomp hands the keyframe step the frame clock's
-    // step for it, every frame (decomp/physics/ragdoll_drive.cpp). On by
-    // default, the clock on or off, since 2026-12-17: at a cap the PC does not
-    // reach (960 set, 110 made) the rate's step had the drive's gains act nine
-    // times a frame - a body on its animation, a corpse, jumping.
-    {0x1c0ca9a, Handover::Decomp, "BBHOST_RAGDOLL_STEP", "sub_ae4600", true},
+    // step for it, every frame (decomp/physics/ragdoll_drive.cpp). Since
+    // 2026-12-17: at a cap the PC does not reach (960 set, 110 made) the rate's
+    // step had the drive's gains act nine times a frame - a body on its
+    // animation, a corpse, jumping.
+    {0x1c0ca9a, "BBHOST_RAGDOLL_STEP", "sub_ae4600"},
     // YEBIS's elapsed time (the post-process context's +4, set once at
     // 0x25df516): its setter's decomp stores the game's 1/60 times the frame in
     // 30 fps frames, every frame (decomp/yebis/ppfx_setters.cpp).
-    // On by default since 2026-12-17 (as the ragdolls' drive): at a 960 cap with 115 frames made, the eye adaptation
+    // Since 2026-12-17 (as the ragdolls' drive): at a 960 cap with 115 frames made, the eye adaptation
     // and the afterimage ran at an eighth of their speed.
-    {0x25df519, Handover::Decomp, "BBHOST_YEBIS_STEP", "ppfx_sub_fb2800", true},
-    // YEBIS's lens simulation (LensSimu, sub_125d370) takes a frame rate - the
-    // 30 here, in s = 30 / p[0x1c] x p[0x18] - which the 60 FPS++ list holds at
-    // 60 at every rate above 30: its one load reads the frame's 1/dt through a
-    // slot instead (kClockLoads, Rate). What reads s is not known yet: a camera
-    // turn at 144 blurs the same with 144 or 60 there (2026-10-31).
-    {0x4c9f358, Handover::Load, "BBHOST_LENS_BLUR_RATE"},
+    {0x25df519, "BBHOST_YEBIS_STEP", "ppfx_sub_fb2800"},
     // The replay ghosts' move and turn a frame, a tenth of a sample's change
     // (0x192c57d's vmovaps, ReplayManipulator's update): its decomp moves a
     // ghost by that tenth times the frame in 30 fps frames, every frame, and
     // counts the samples in 30 fps frames of game time (kCountsHandedOver),
     // so it plays at the 3 samples a game second it was recorded at
-    // (decomp/chr/replay_manipulator.cpp). On by default, the clock on or
-    // off.
-    {0x4cf6420, Handover::Decomp, "BBHOST_REPLAY_STEP", "sub_192c390", true},
-    {0x4cf6424, Handover::Decomp, "BBHOST_REPLAY_STEP", "sub_192c390", true},
-    {0x4cf6428, Handover::Decomp, "BBHOST_REPLAY_STEP", "sub_192c390", true},
-    {0x4cf642c, Handover::Decomp, "BBHOST_REPLAY_STEP", "sub_192c390", true},
+    // (decomp/chr/replay_manipulator.cpp).
+    {0x4cf6420, "BBHOST_REPLAY_STEP", "sub_192c390"},
+    {0x4cf6424, "BBHOST_REPLAY_STEP", "sub_192c390"},
+    {0x4cf6428, "BBHOST_REPLAY_STEP", "sub_192c390"},
+    {0x4cf642c, "BBHOST_REPLAY_STEP", "sub_192c390"},
 };
 constexpr bool handed_over_in_constants() {
     for (const HandedOver& h : kHandedOver) {
@@ -462,42 +440,43 @@ constexpr Counted kCounts[] = {
     {0x4b33c51, 5, 33333, Count::Digits},
 };
 
-// With the frame clock on, as kHandedOver for the values: the counts above
-// that keep the game's, because what counts them counts game time instead,
-// or because they never followed the frame. Each has a switch of its own
-// (=0) that writes the rate's count at start, as with the clock off, and so
-// does a decomp or a hook that is not in place.
+// As kHandedOver for the values: the counts above that keep the game's,
+// because what counts them counts game time instead, or because they never
+// followed the frame. Each has a switch of its own (=0) that writes the rate's
+// count at start, and so does a decomp or a hook that is not in place.
+enum class Handover : std::uint8_t {
+    Game,    // the game's count is right at every rate
+    Decomp,  // a decomp of ours counts it in game time
+    Wake,    // its thread is woken by the frame instead (engine/sound_wake.h)
+};
 struct CountHandedOver {
     std::uint32_t at;
     Handover how;
-    const char* env;
+    const char* env;               // =0: the rate's count at start
     const char* decomp = nullptr;  // Decomp: the decomp, by its name on the list
-    bool by_default = false;       // handed back with the clock off too (its decomp is on by default)
 };
 constexpr CountHandedOver kCountsHandedOver[] = {
     // The replay ghosts' 10 frames a sample: its decomp counts them in the
     // 30 fps frames of game time its frames begin (frame_clock's ticks30), 3
     // samples a game second, as the recorder took them (sub_1d09b40 takes one
     // each 1/3 s of the steps it is handed).
-    {0x192c405, Handover::Decomp, "BBHOST_REPLAY_STEP", "sub_192c390", true},
+    {0x192c405, Handover::Decomp, "BBHOST_REPLAY_STEP", "sub_192c390"},
     // ChrSync's 5 frames between the local player's sync packets (the default
     // ChrSync.FrameSkipCount is read with): its decomp counts them in 30 fps
-    // frames of game time the same way, 6 packets a game second as at 30. These
-    // two on by default, the clock on or off.
-    {0x1929676, Handover::Decomp, "BBHOST_CHR_SYNC_STEP", "sub_1929470", true},
+    // frames of game time the same way, 6 packets a game second as at 30.
+    {0x1929676, Handover::Decomp, "BBHOST_CHR_SYNC_STEP", "sub_1929470"},
     // The user-service event thread's usleep(33000) while no event waits: the
     // game's own poll, a sign-in or a sign-out seen within 33 ms at any rate.
-    {0x25629f1, Handover::Game, "BBHOST_USER_POLL", nullptr, true},
+    {0x25629f1, Handover::Game, "BBHOST_USER_POLL"},
     // The sound thread's update time: its sleep waits for the next frame
     // instead, at most this long (engine/sound_wake.h).
-    // On by default since 2026-12-17, with the hook taking the Performance patch's call too (engine/sound_wake.cpp).
-    {0x4b33c51, Handover::Wake, "BBHOST_SOUND_WAKE", nullptr, true},
+    {0x4b33c51, Handover::Wake, "BBHOST_SOUND_WAKE"},
 };
 constexpr bool counts_handed_over_in_counts() {
     for (const CountHandedOver& h : kCountsHandedOver) {
         bool found = false;
         for (const Counted& c : kCounts) found = found || c.at == h.at;
-        if (!found || h.how == Handover::Load) return false;
+        if (!found) return false;
     }
     return true;
 }
@@ -888,46 +867,6 @@ static_assert(dt_loads_clear_of(kSixtySites) && dt_loads_clear_of(kFrameTimeSite
                   dt_loads_clear_of(kClothSitesSquared),
               "a redirected load is not rewritten by another table");
 
-// With the frame clock on: the loads of the values handed back to a slot
-// (kHandedOver, Load), redirected as kDtLoads' are, and only then - beside
-// the generated table, which stays as it is.
-constexpr DtLoad kClockLoads[] = {
-    // sub_125d370, YEBIS's lens simulation (LensSimu): vmovss xmm0, [30.0];
-    // vdivss xmm0, [p+0x1c]; vmulss xmm3, xmm0, [p+0x18] - s = fps / p[0x1c] x
-    // p[0x18], uploaded with 1/s at +0x100 - so the 30 is a frame rate (a Rate:
-    // 1/dt). Not the camera's motion blur, whose streak is the same with 144 or
-    // 60 there; what reads s is still to be found.
-    {0x0125d6e1, 8, 4, 0x04c9f358, Kind::Rate, 1, "c5fa10056f1ca403"},
-};
-constexpr bool clock_loads_handed_over() {
-    for (const DtLoad& d : kClockLoads) {
-        const HandedOver* h = handed_over(d.constant);
-        if (!h || h->how != Handover::Load) return false;
-    }
-    return true;
-}
-static_assert(clock_loads_handed_over(), "a clock load reads a value handed back to it (kHandedOver, Load)");
-template <std::size_t N>
-constexpr bool clock_loads_clear_of(const Site (&sites)[N]) {
-    for (const DtLoad& d : kClockLoads) {
-        for (const Site& site : sites) {
-            if (d.insn < site.at + hex_len(site.was) && site.at < d.insn + d.len) return false;
-        }
-    }
-    return true;
-}
-constexpr bool clock_loads_apart() {
-    for (const DtLoad& c : kClockLoads) {
-        for (const DtLoad& d : kDtLoads) {
-            if (c.insn < d.insn + d.len && d.insn < c.insn + c.len) return false;
-            if (c.constant == d.constant) return false;
-        }
-    }
-    return true;
-}
-static_assert(clock_loads_clear_of(kSixtySites) && clock_loads_clear_of(kFrameTimeSites) && clock_loads_clear_of(kClothSites) && clock_loads_clear_of(kClothSitesSquared) &&
-                  clock_loads_apart(),
-              "a clock load is not rewritten by another table, nor one of the redirected loads");
 constexpr std::uint32_t kClothScalars = 0x4d3bd00;  // 4 x the stiffness scale
 constexpr std::uint8_t kClothScalarsWas[16] = {'D', 'L', 'L', 'i', 'g', 'h', 't', 'M', 'u', 't', 'e', 'x', '.', 'c', 'p', 'p'};
 
@@ -2080,8 +2019,8 @@ void each_frame(const SprjFlipper* f) {
     const float measured = fixed > 0.0f ? fixed : f->measured_frame_seconds;
     const float step = scaled(std::min(std::max(measured, fixed > 0.0f ? fixed : f->target_frame_seconds), longest));
     if (step > 0.0f) {  // also NaN: the cave keeps the last step
-        // The frame clock (engine/frame_clock.h): with BBHOST_FRAME_CLOCK=1, or
-        // for what counts game time by default (frame_clock::publishing).
+        // The frame clock (engine/frame_clock.h), with its setting off too for
+        // what counts game time (frame_clock::publishing).
         if (frame_clock::on() || frame_clock::publishing()) frame_clock::publish(step);
         frame_tick_frame(step);  // the fixed ticks' count for this frame (engine/frame_tick.h)
         if (g_step_va) put<float>(g_step_va, step);
@@ -2094,7 +2033,7 @@ void each_frame(const SprjFlipper* f) {
             g_play_ms_carry -= ms;
             put<std::int32_t>(g_play_ms_va, ms);
         }
-        bool water_between = false;
+        bool between_30 = false;  // this frame falls between whole 1/30 s of game time
         if (g_sfx_step_va) {
             // The step in whole 1/30 s or 1/60 s (at most one 1/30, or two
             // 1/60), the rest carried (engine/sfx_schedule.h).
@@ -2104,27 +2043,26 @@ void each_frame(const SprjFlipper* f) {
             decomp_sfx_gate_frame(g_sfx_gate && sf.whole == 0);
             decomp_sfx_step_frame(sf.whole == 0);
             decomp_sfx_frame_time(sf.frame, sf.from, sf.into);
-            water_between = sf.whole == 0;
+            between_30 = sf.whole == 0;
         }
-        // The water interaction's steps (decomp/gx/water_gate.cpp): the
-        // effects' whole steps when they step in whole 1/30 s - one clock, the
-        // same frames - else the same schedule of whole 1/30 s on the same
-        // frame time.
+        // The water interaction's steps (decomp/gx/water_gate.cpp) and the GX
+        // lights' blink (decomp/gx/blink.cpp): the effects' whole steps when
+        // they step in whole 1/30 s - one clock, the same frames - else the
+        // same schedule of whole 1/30 s on the same frame time.
         if (!g_sfx_step_va || g_sfx_steps_a_second != 30) {
-            water_between =
+            between_30 =
                 sfx_schedule::next(g_water_carry, g_sfx_sim_frame > 0.0 ? g_sfx_sim_frame : static_cast<double>(step), 30).whole == 0;
         }
-        decomp_water_step_frame(water_between);
+        decomp_water_step_frame(between_30);
+        decomp_gx_blink_frame(between_30);
     }
-    // With the frame clock on (BBHOST_FRAME_CLOCK=1) these take the task step
-    // itself, the clock's one dt, guarded only against a zero measurement
-    // (Rate's 1/dt), so they and the step agree on every frame: on a loading
-    // screen too, where the step is the measured frame and the rate's floor
-    // would hold them at 1/N.
+    // With the frame clock on these take the task step itself, the clock's one
+    // dt, guarded only against a zero measurement (Rate's 1/dt), so they and
+    // the step agree on every frame: on a loading screen too, where the step
+    // is the measured frame and the rate's floor would hold them at 1/N.
     const float floor_s = std::max(f->target_frame_seconds, 1.0f / static_cast<float>(g_game_fps));
-    const float dt = frame_clock::on()  ? std::max(step, kShortestFrame)
-                     : fixed > 0.0f       ? scaled(fixed)
-                                          : scaled(std::min(std::max(f->measured_frame_seconds, floor_s), longest));
+    const float floored = fixed > 0.0f ? scaled(fixed) : scaled(std::min(std::max(f->measured_frame_seconds, floor_s), longest));
+    const float dt = frame_clock::on() ? std::max(step, kShortestFrame) : floored;
     if (!(dt > 0.0f)) return;  // also NaN
     frame_rate_step::g_frame_seconds.store(dt, std::memory_order_relaxed);
     const double fps = 1.0 / static_cast<double>(dt);
@@ -2133,9 +2071,12 @@ void each_frame(const SprjFlipper* f) {
         for (std::uint8_t k = 0; k < d.lanes; ++k) put<float>(d.va + 4u * k, rated_value(d.kind, get<float>(d.src + 4u * k), fps));
     }
     // The stiffness scale follows the substeps' length, not a long frame's.
+    // The cloth keeps the rate's floor: its usual frame and its smoothed one
+    // are a world's, and with a loading screen's short frames in them the first
+    // half second behind it ran on soft links, its first frames in six substeps.
     int substeps = 1;
     if (g_cloth_steps_va) {
-        substeps = cloth_substeps(dt);
+        substeps = cloth_substeps(floored);
         put<std::int32_t>(g_cloth_steps_va, substeps);
         if (substeps > 1) {
             ++g_cloth_split_frames;
@@ -2143,11 +2084,11 @@ void each_frame(const SprjFlipper* f) {
             // The first few, and then one in 64.
             if (g_cloth_split_frames <= 6 || (g_cloth_split_frames & 63) == 0)
                 host_log("frame rate: a frame of %.1f ms among frames of %.1f: the cloth takes %d substeps (%llu such frames so far)",
-                         static_cast<double>(dt) * 1e3, static_cast<double>(g_cloth_usual) * 1e3, substeps,
+                         static_cast<double>(floored) * 1e3, static_cast<double>(g_cloth_usual) * 1e3, substeps,
                          static_cast<unsigned long long>(g_cloth_split_frames));
         }
     }
-    g_cloth_dt += (dt / static_cast<float>(substeps) - g_cloth_dt) * 0.1f;
+    g_cloth_dt += (floored / static_cast<float>(substeps) - g_cloth_dt) * 0.1f;
     const float cloth = std::min(1.0f, 60.0f * g_cloth_dt);
     if (g_cloth_va) {
         float scalars[4];
@@ -2310,6 +2251,7 @@ void convert_live(int want);
 // rdi: the frame-time manager.
 GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* saved) {
     sound_wake_frame();  // the frame's work is done: its sound requests go to a pass now (engine/sound_wake.h)
+    nav_faces_frame();   // and no character reads the blocks its navigation faces outgrew (engine/nav_faces.h)
     np_test_tick();  // the online test hook wants the main thread, once a frame
     params_tick();   // the param repository walk (engine/params.h)
     lua_events_tick();  // named Lua events queued from any thread (engine/lua_events.h)
@@ -2359,6 +2301,7 @@ GUEST_ABI std::int64_t frame_manager_hook(std::uint64_t, const std::uint64_t* sa
             return !(e && e[0] == '0');
         }();
         host_gpu_recorder_paced(steady_recorder_rest ? waited_ns : rest_ns, cap_fps, loading_screen_up());
+        host_gpu_frame_paced(waited_ns, loading_screen_up(), fg_generating());
         g_fast_target = false;
         host_fps_frame_start();  // the FPS counter: the frame starts as the limiter lets it go (host/window.h)
         hle_gnm_tl_main_frame();  // BBHOST_FLIP_TIMELINE=2: when each frame began (hle/gnm.cpp)
@@ -2454,6 +2397,12 @@ bool sites_hold(ElfImage* image, const Site (&sites)[N], const char* group) {
     return true;
 }
 
+// A switch the environment sets to 0.
+bool switched_off(const char* name) {
+    const char* e = std::getenv(name);
+    return e && e[0] == '0';
+}
+
 // Checks every value and site, picks the mode they allow, then writes. 30
 // (nothing written) if a value table does not hold the eboot's values; 60
 // without the code rewrites if those do not hold theirs; 60 if another rate's
@@ -2541,16 +2490,10 @@ int apply_rate(ElfImage* image, int want) {
     // The code immediates and frame counts at the rate's own values - the
     // sound thread's update time too (one a frame).
     const int fps = mode;
-    // With the frame clock on, the values handed back (kHandedOver) keep the
-    // game's, each unless its own switch is 0; with the start-time value each
-    // would have had beside it, for the log and for a mechanism not in place.
-    // A decomp's needs our SprjFlipper::Update, which publishes the clock.
-    const auto handed_back = [&](const HandedOver& h) {
-        if (!frame_clock::on() && !h.by_default) return false;
-        const char* e = std::getenv(h.env);
-        if (e && e[0] == '0') return false;
-        return h.how != Handover::Decomp || g_source == Source::Ours;
-    };
+    // The values handed back (kHandedOver) keep the game's, each unless its own
+    // switch is 0; with the start-time value each would have had beside it, for
+    // the log and for a decomp not in place. A decomp needs our
+    // SprjFlipper::Update, which publishes the clock.
     std::vector<std::pair<const HandedOver*, std::uint32_t>> kept;
     // A rated constant's rule gives the table's own value at 60.
     std::size_t rated_fixed = 0, camera_kept = 0;
@@ -2563,7 +2506,7 @@ int apply_rate(ElfImage* image, int want) {
         std::uint32_t now = c.now;
         const Rated* r = rated(c.at);
         if (r && mode != 60) now = float_bits(rated_value(r->kind, bits_float(c.was), fps));
-        if (const HandedOver* h = handed_over(c.at); h && handed_back(*h)) {
+        if (const HandedOver* h = handed_over(c.at); h && g_source == Source::Ours && !switched_off(h->env)) {
             kept.push_back({h, now});
             continue;
         }
@@ -2573,10 +2516,7 @@ int apply_rate(ElfImage* image, int want) {
     }
     // The counts handed back (kCountsHandedOver) keep the game's the same way.
     const auto count_handed_back = [&](const CountHandedOver& h) {
-        if (!frame_clock::on() && !h.by_default) return false;
-        const char* e = std::getenv(h.env);
-        if (e && e[0] == '0') return false;
-        return h.how != Handover::Decomp || g_source == Source::Ours;
+        return !switched_off(h.env) && (h.how != Handover::Decomp || g_source == Source::Ours);
     };
     std::vector<std::pair<const CountHandedOver*, const Counted*>> kept_counts;
     for (const Counted& c : kCounts) {
@@ -2593,8 +2533,6 @@ int apply_rate(ElfImage* image, int want) {
     for (const Bytes& b : kBytes) {
         if (!skipped(b.at)) write(b.at, b.now, b.n);
     }
-    // The constants whose loads the frame clock redirected (kClockLoads).
-    std::vector<std::uint32_t> redirected;
     // After the constants: two frame-time sites rewrite instructions whose
     // immediates kConstants converts (0x1bf9b74, 0x222bcd7, for a run
     // without the code rewrites).
@@ -2848,64 +2786,16 @@ int apply_rate(ElfImage* image, int want) {
                 }
             }
         }
-        // The frame clock's own loads (kClockLoads), for the values handed back
-        // to a slot: each checked as kDtLoads' are, its slot placed beside
-        // theirs and rewritten with them every frame.
-        for (const DtLoad& d : kClockLoads) {
-            if (std::none_of(kept.begin(), kept.end(), [&](const auto& k) { return k.first->at == d.constant; })) continue;
-            const std::vector<std::uint8_t> was = hex_bytes(d.bytes);
-            const auto* p = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(va(d.insn)));
-            std::int32_t disp;
-            std::memcpy(&disp, p + d.disp, 4);
-            if (was.size() != d.len || std::memcmp(p, was.data(), was.size()) != 0 ||
-                static_cast<std::int64_t>(d.insn) + d.len + disp != static_cast<std::int64_t>(d.constant)) {
-                host_log("frame rate: 0x%x is not the load of 0x%x the frame clock expects; left as it is", d.insn, d.constant);
-                continue;
-            }
-            const std::uint64_t start = (image->tail_used + 15) & ~std::uint64_t(15);
-            const std::uint64_t slot_bn = image->tail_va + start + kPreferredGuestSlide;  // as a BN address
-            const std::int64_t nd = static_cast<std::int64_t>(slot_bn) - (static_cast<std::int64_t>(d.insn) + d.len);
-            if (start + 16 > image->tail_size || nd < INT32_MIN || nd > INT32_MAX) {
-                host_log("frame rate: no room in the image's tail for the frame clock's load of 0x%x; left as it is", d.constant);
-                continue;
-            }
-            image->tail_used = start + 16;
-            DtSlot slot{};
-            slot.va = va(static_cast<std::uint32_t>(slot_bn));
-            slot.src = va(d.constant);
-            slot.kind = d.kind;
-            slot.lanes = d.lanes;
-            for (std::uint8_t k = 0; k < slot.lanes; ++k)
-                put<float>(slot.va + 4u * k, rated_value(slot.kind, get<float>(slot.src + 4u * k), fps));
-            g_dt_slots.push_back(slot);
-            const auto d32 = static_cast<std::int32_t>(nd);
-            write(d.insn + d.disp, &d32, 4);
-            ++g_dt_loads_applied;
-            redirected.push_back(d.constant);
-        }
     }
-    // The values handed back (kHandedOver), and what keeps each. A decomp's
-    // takes its start-time value after all if the decomp is not placed
-    // (frame_rate_install_late, once the decomp list is).
+    // The values handed back (kHandedOver): each takes its start-time value
+    // after all if its decomp is not placed (frame_rate_install_late, once the
+    // decomp list is).
     for (const auto& [h, now] : kept) {
-        const char* how = "right at every rate";
-        if (h->how == Handover::Decomp) {
-            Late late{h->at, 4, {}, h->decomp, static_cast<double>(bits_float(now))};
-            std::memcpy(late.now, &now, 4);
-            g_late.push_back(late);
-            how = "converted every frame by its decomp";
-        } else if (h->how == Handover::Load) {
-            how = "read every frame through a slot of the frame clock's";
-            if (std::find(redirected.begin(), redirected.end(), h->at) == redirected.end()) {
-                write(h->at, &now, 4);
-                host_log("frame rate: 0x%x's load is not redirected; it takes the rate's value at start (%g), as with the frame clock "
-                         "off",
-                         h->at, static_cast<double>(bits_float(now)));
-                continue;
-            }
-        }
-        host_log("frame rate: 0x%x keeps the game's value (%g), %s (%s=0: the rate's, %g)", h->at,
-                 static_cast<double>(bits_float(get<std::uint32_t>(va(h->at)))), how, h->env, static_cast<double>(bits_float(now)));
+        Late late{h->at, 4, {}, h->decomp, static_cast<double>(bits_float(now))};
+        std::memcpy(late.now, &now, 4);
+        g_late.push_back(late);
+        host_log("frame rate: 0x%x keeps the game's value (%g), converted every frame by its decomp (%s=0: the rate's, %g)", h->at,
+                 static_cast<double>(bits_float(get<std::uint32_t>(va(h->at)))), h->env, static_cast<double>(bits_float(now)));
     }
     // The counts handed back (kCountsHandedOver), the same way. The sound
     // thread's wake is placed here; where it cannot be, the rate's count is
@@ -2925,8 +2815,7 @@ int apply_rate(ElfImage* image, int want) {
             how = "its thread woken once a frame, at most this long apart";
             if (!sound_wake_install(image)) {
                 write(h->at, now, c->n);
-                host_log("frame rate: the sound thread's wake could not be placed; 0x%x takes the rate's count at start (%.0f), as "
-                         "with the frame clock off",
+                host_log("frame rate: the sound thread's wake could not be placed; 0x%x takes the rate's count at start (%.0f)",
                          h->at, std::floor(then));
                 continue;
             }
@@ -2990,25 +2879,20 @@ void converted_start(int got) {
     g_game_fps = got;
     g_converted = true;
     hle_video_set_game_pace(got);  // above 60: flips complete at once (hle/video.cpp)
-    // The replay ghosts and the local player's character sync count game time by
-    // default, the frame clock on or off (kHandedOver and kCountsHandedOver's
-    // by_default rows, decomp/chr/): they read the clock's 30 fps frames, which
-    // our frame-time manager then publishes every frame although nothing else
-    // of the clock is on. Each has its own switch.
+    // The decomps of kHandedOver and kCountsHandedOver count game time, the
+    // frame clock's setting on or off: they read the clock's 30 fps frames,
+    // which our frame-time manager publishes every frame for them although the
+    // setting is off. Each has its own switch.
     {
-        const auto off = [](const char* k) {
-            const char* e = std::getenv(k);
-            return e && e[0] == '0';
-        };
-        const bool replay = !off("BBHOST_REPLAY_STEP"), sync = !off("BBHOST_CHR_SYNC_STEP"), ragdoll = !off("BBHOST_RAGDOLL_STEP"),
-                   yebis = !off("BBHOST_YEBIS_STEP");
+        const bool replay = !switched_off("BBHOST_REPLAY_STEP"), sync = !switched_off("BBHOST_CHR_SYNC_STEP"),
+                   ragdoll = !switched_off("BBHOST_RAGDOLL_STEP"), yebis = !switched_off("BBHOST_YEBIS_STEP");
         frame_clock::set_publishing(g_source == Source::Ours && (replay || sync || ragdoll || yebis));
-        if (frame_clock::publishing() && !frame_clock::on())
-            host_log("frame rate: %s%s%s%s%s count game time, not the rate's frames (BBHOST_REPLAY_STEP=0, BBHOST_CHR_SYNC_STEP=0, "
-                     "BBHOST_RAGDOLL_STEP=0, BBHOST_YEBIS_STEP=0): the frame clock's step is published for them, nothing else of "
-                     "the clock is on (engine/frame_clock.h)",
+        if (frame_clock::publishing())
+            host_log("frame rate: %s%s%s%scount game time, not the rate's frames (BBHOST_REPLAY_STEP=0, BBHOST_CHR_SYNC_STEP=0, "
+                     "BBHOST_RAGDOLL_STEP=0, BBHOST_YEBIS_STEP=0)",
                      replay ? "the replay ghosts, " : "", sync ? "the character sync, " : "", ragdoll ? "the ragdolls' drive, " : "",
-                     yebis ? "YEBIS's elapsed time" : "", replay || sync || ragdoll || yebis ? "" : "nothing");
+                     yebis ? "YEBIS's elapsed time " : "");
+        if (frame_clock::on() || frame_clock::publishing()) safe_place_install(g_image);
     }
     // Above 30 the effects' whole steps set the clock's sub-steps: two in a whole 1/30 s step, one in any other (a
     // whole 1/60 s step's one event an update is 60 a second already; a shorter step's events wait for their
@@ -3118,22 +3002,19 @@ void frame_rate_install(ElfImage* image) {
     if (const char* e = std::getenv("BBHOST_FRAME_SOURCE"); e && e[0]) {
         g_source = e[0] == '0' ? Source::Guest : e[0] == '2' ? Source::Compare : Source::Ours;
     }
-    // The frame clock (engine/frame_clock.h), read here, before the decomps are
-    // added (they ask it): BBHOST_FRAME_CLOCK=1 or 0, else the Native frame
-    // clock setting (F10, the setup window; bbhost.toml's [video] frame_clock
-    // its default), off by default (config_frame_clock). Off, nothing here
-    // changes; the line says what turned it on, or the switch that kept it off.
+    // The frame clock (engine/frame_clock.h says what it decides), read here,
+    // before the decomps are added (they ask it): BBHOST_FRAME_CLOCK=1 or 0,
+    // else the Native frame clock setting (F9, the setup window; bbhost.toml's
+    // [video] frame_clock its default), on by default (config_frame_clock).
     {
         const char* from = "";
-        const bool setting = host_settings().frame_clock;
-        if (config_frame_clock(setting, host_opt_saved("frame_clock"), &from)) {
-            frame_clock::set_on(true);
-            host_log("frame rate: the frame clock is on (%s): every frame's step, published before the frame runs, converts "
-                     "what follows the frame at any frame length (engine/frame_clock.h)",
-                     from);
-        } else if (setting) {
-            host_log("frame rate: the frame clock is off (%s, over the Native frame clock setting's On)", from);
-        }
+        const bool on = config_frame_clock(host_settings().frame_clock, host_opt_saved("frame_clock"), &from);
+        frame_clock::set_on(on);
+        host_log(on ? "frame rate: the frame clock is on (%s): loading screens go by each frame's own length too, and what counts "
+                      "game time is in place at the game's own 30 as well (engine/frame_clock.h)"
+                    : "frame rate: the frame clock is off (%s): a loading screen's frames count as the rate's own, and what counts "
+                      "game time is in place at a converted rate only (engine/frame_clock.h)",
+                 from);
     }
     // BBHOST_SOUND_CENSUS=1 (a test switch): the sound thread's passes counted
     // against the frames at any rate, its sleep left as it is unless the frame
@@ -3240,7 +3121,7 @@ void frame_rate_install_late(ElfImage* image) {
         std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(at)), l.now, l.n);
         if (l.at < kCodeEnd) guest_protect_rx(&image->mem, lo, hi - lo);
         else guest_protect_rw(&image->mem, lo, hi - lo);
-        host_log("frame rate: %s is not in place; 0x%x takes the rate's value at start (%g), as with the frame clock off",
+        host_log("frame rate: %s is not in place; 0x%x takes the rate's value at start (%g)",
                  l.decomp, l.at, l.shown);
     }
     g_late.clear();

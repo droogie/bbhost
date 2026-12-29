@@ -3,9 +3,10 @@
 // hold for, how a chain of passes is followed - and the claim itself: frames of
 // the glow's passes, drawn by the regions the sort picks wherever the chain lets
 // them, leave every image as the same passes drawn whole do, whatever is drawn
-// in between. Then the same with sorts that look less far, with a chain that is
-// not told of other draws, and with the picture's alpha left as it was, which
-// must be caught.
+// in between, on a ground of alpha 0 as on one of alpha 1. Then the same with
+// sorts that look less far, with a chain that is not told of other draws, with
+// one that takes an alpha of 0 for 1, and with the picture's alpha left as it
+// was, which must be caught.
 #include "glow_regions_reference.h"
 
 #include <cstdio>
@@ -53,7 +54,8 @@ void tiles() {
             for (const std::uint32_t part : {1u, 2u, 4u}) {
                 const std::uint32_t tw = std::max(1u, w / part), th = std::max(1u, h / part);
                 const Reach region{reach + 0.5f * static_cast<float>(w) / static_cast<float>(tw), reach + 0.5f * static_cast<float>(h) / static_cast<float>(th)};
-                const Sort sort = sort_of(w, h, region);
+                const Sort sort = sort_of(w, h, region, n % 2);
+                CHECK(sort.ground == (n % 2 ? 1.0f : 0.0f));
                 const std::uint32_t tx = r() % groups(w), ty = r() % groups(h);
                 const std::uint64_t mask = regions_of_tile(sort, tx, ty);
                 // By columns and rows: the mask is one's columns times the other's rows.
@@ -80,10 +82,10 @@ void tiles() {
             }
         }
     }
-    const Sort all = sort_of(1920, 1080, {5000.0f, 5000.0f});
+    const Sort all = sort_of(1920, 1080, {5000.0f, 5000.0f}, 0);
     CHECK(regions_of_tile(all, 0, 0) == ~std::uint64_t{0});
     CHECK(regions_of_tile(all, 119, 67) == ~std::uint64_t{0});
-    CHECK(regions_of_tile(sort_of(1920, 1080, {0, 0}), 0, 0) == 1);
+    CHECK(regions_of_tile(sort_of(1920, 1080, {0, 0}, 1), 0, 0) == 1);
 }
 
 void numbers() {
@@ -92,12 +94,15 @@ void numbers() {
     CHECK(t.known);
     CHECK(std::fabs(t.x - 15.0f / 640) < 1e-6f && t.y == 0.0f);
     CHECK(std::fabs(t.weight - 1.0f) < 1e-5f);
-    CHECK(alpha_stays(t, 3.0f));
-    CHECK(alpha_stays(t, 1.0f));
-    CHECK(!alpha_stays(t, 0.99f));
-    CHECK(!alpha_stays(t, -3.0f));
-    CHECK(!alpha_stays(t, std::numeric_limits<float>::infinity()));
-    CHECK(!alpha_stays(t, std::numeric_limits<float>::quiet_NaN()));
+    CHECK(alpha_stays(t, 3.0f, 1));
+    CHECK(alpha_stays(t, 1.0f, 1));
+    CHECK(!alpha_stays(t, 0.99f, 1));
+    CHECK(!alpha_stays(t, -3.0f, 1));
+    for (const float any : {3.0f, 1.0f, 0.99f, 0.0f, -3.0f}) CHECK(alpha_stays(t, any, 0));
+    for (const int ground : {0, 1}) {
+        CHECK(!alpha_stays(t, std::numeric_limits<float>::infinity(), ground));
+        CHECK(!alpha_stays(t, std::numeric_limits<float>::quiet_NaN(), ground));
+    }
     CHECK(adds_nothing(5.0f) && adds_nothing(0.0f) && adds_nothing(-1.0f));
     CHECK(!adds_nothing(std::numeric_limits<float>::infinity()) && !adds_nothing(std::numeric_limits<float>::quiet_NaN()));
     const auto with = [](std::uint32_t at, float v, bool filter) {
@@ -206,12 +211,16 @@ bool same_outside(const Image& before, const Image& after, std::uint64_t mask) {
 
 struct Counts {
     std::uint64_t passes = 0, by_regions = 0, regions = 0, differing = 0, frames_all = 0, alphas = 0;
+    std::uint64_t on[2]{}, on_regions[2]{};  // by regions, on a ground of alpha 0 and of 1
+    std::uint64_t sorts = 0, known = 0;      // the sorts, and those told the ground's alpha as it is
     std::map<int, std::uint64_t> whole;
 };
 struct Trouble {
     float reach = 1.0f;    // the sort's reach times this
     bool unseen = false;   // draws in between are not told of
     bool unalpha = false;  // the regions left out do not get their alpha
+    bool one = false;      // the chain takes the ground's alpha for 1
+    std::uint32_t skipped = 60;  // one in so many of the copies between the two images is not drawn (no trouble: it is seen)
 };
 
 // Frames of the glow over images of their own: what each pass drawn by regions leaves, against the pass drawn whole.
@@ -224,26 +233,28 @@ void frames(std::uint32_t seed, const Trouble& trouble, Counts& counts) {
     const int hw = std::max(1, w / part), hh = std::max(1, h / part);
     constexpr int kFirst = 0, kHalf = 1, kOther = 2, kPicture = 3;
     const int size[4][2] = {{w, h}, {hw, hh}, {hw, hh}, {w, h}};
-    Image images[4];
+    int ground = static_cast<int>(r() % 2);  // the alpha where nothing shines: what the scene's glow gives the first image
+    std::vector<Image> images;
     for (int k = 0; k < 4; ++k) {
-        images[k] = shining(size[k][0], size[k][1], 40, next_seed());
-        for (Texel& t : images[k].t) t[3] = static_cast<std::uint8_t>(r());
+        images.push_back(shining(size[k][0], size[k][1], 40, next_seed(), ground));
+        for (Texel& t : images.back().t) t[3] = static_cast<std::uint8_t>(r());
     }
     Chain chain;
     float spread = 1.0f + static_cast<float>(r() % 30) / 10.0f, scale = chance(6) ? 0.8f : chance(3) ? 1.0f : 3.0f;
     std::uint64_t mask = 0;
     for (int frame = 0; frame < 8; ++frame) {
         if (chance(4)) spread *= 0.9f + static_cast<float>(r() % 40) / 100.0f;  // the area's glow growing or shrinking
+        if (chance(8)) ground = 1 - ground;
         std::uint32_t by_regions = 0;
         bool intact = true;
         const auto step = [&](Pass::Kind kind, int from, int to, int n) {
             if (chance(60)) {  // now and then something else is drawn into one of the images ...
-                const int at = static_cast<int>(r() % 4);
-                images[at] = shining(size[at][0], size[at][1], 3, next_seed());
+                const auto at = static_cast<std::size_t>(r() % 4);
+                images[at] = shining(size[at][0], size[at][1], 3, next_seed(), static_cast<int>(r() % 2));
                 images[at].t[0][3] = 77;
                 intact = trouble.unseen;
             }
-            if (kind == Pass::kCopy && from != kFirst && chance(60)) return;  // ... or a copy is not
+            if (kind == Pass::kCopy && from != kFirst && chance(trouble.skipped)) return;  // ... or a copy is not
             Draw d;
             d.kind = kind;
             d.from = from;
@@ -264,16 +275,23 @@ void frames(std::uint32_t seed, const Trouble& trouble, Counts& counts) {
                 const Taps t = taps_of(d.c.taps.data(), d.c.filter.data());
                 p.x = t.x;
                 p.y = t.y;
-                p.plain = t.known && (kind == Pass::kAdd || alpha_stays(t, d.scale));
+                for (const int g : {0, 1}) p.keeps[g] = kind == Pass::kAdd || alpha_stays(t, d.scale, g);
+                p.plain = t.known && (p.keeps[0] || p.keeps[1]);
             }
             const Chain::Answer a = chain.next(p, intact);
             intact = true;
-            if (a.sort) mask = regions(images[from], {a.reach.x * trouble.reach, a.reach.y * trouble.reach});
-            Image before = images[to];
+            const auto source = static_cast<std::size_t>(from), target = static_cast<std::size_t>(to);
+            if (a.sort) {
+                CHECK(a.ground >= ground || trouble.unseen);  // (1 when the scene's glow was not seen going into the image)
+                ++counts.sorts;
+                counts.known += a.ground == ground;
+                mask = regions(images[source], {a.reach.x * trouble.reach, a.reach.y * trouble.reach}, trouble.one ? ground : a.ground);
+            }
+            Image before = images[target];
             if (a.alpha && !trouble.unalpha) {  // (the second draw: of an addition by regions, in those it leaves out)
                 for (Texel& t : before.t) t[3] = 255;
             }
-            draw(d, images[from], images[to]);
+            draw(d, images[source], images[target]);
             if (n < 0) return;
             ++counts.passes;
             if (a.why != kByRegions) {
@@ -284,7 +302,9 @@ void frames(std::uint32_t seed, const Trouble& trouble, Counts& counts) {
             ++counts.by_regions;
             counts.alphas += a.alpha;
             counts.regions += static_cast<std::uint64_t>(__builtin_popcountll(mask));
-            if (!same_outside(before, images[to], mask)) ++counts.differing;
+            ++counts.on[ground];
+            counts.on_regions[ground] += static_cast<std::uint64_t>(__builtin_popcountll(mask));
+            if (!same_outside(before, images[target], mask)) ++counts.differing;
         };
         // The picture, by the game's anti-aliasing or by something else, and what shines in the scene, taken into the first image.
         const auto other = [&](Pass::Kind kind, int to, int lights) {
@@ -296,12 +316,13 @@ void frames(std::uint32_t seed, const Trouble& trouble, Counts& counts) {
             p.from_h = p.to_h = static_cast<std::uint32_t>(h);
             p.plain = true;
             p.eight = false;
+            p.with_alpha = !ground && !trouble.one;
             chain.next(p, intact);
             intact = true;
-            images[to] = shining(w, h, lights, next_seed());
+            images[static_cast<std::size_t>(to)] = shining(w, h, lights, next_seed(), kind == Pass::kCopy ? ground : 1);
         };
         if (chance(4)) {  // by something that leaves an alpha of its own
-            images[kPicture] = shining(w, h, 60, next_seed());
+            images[kPicture] = shining(w, h, 60, next_seed(), 1);
             for (Texel& t : images[kPicture].t) t[3] = static_cast<std::uint8_t>(200 + r() % 56);
             intact = trouble.unseen;
         } else {
@@ -338,23 +359,37 @@ int main() {
     CHECK(good.by_regions * 2 > good.passes);
     CHECK(good.frames_all > 100);
     CHECK(good.alphas > 20);
+    for (const int ground : {0, 1}) {
+        std::printf("a ground of alpha %d: %llu passes by regions (%.1f of 64 drawn)\n", ground, static_cast<unsigned long long>(good.on[ground]),
+                    static_cast<double>(good.on_regions[ground]) / static_cast<double>(good.on[ground]));
+        CHECK(good.on[ground] * 3 > good.by_regions);
+        CHECK(good.on_regions[ground] < good.on[ground] * 48);
+    }
+    CHECK(good.known < good.sorts && good.known * 20 > good.sorts * 19);
     for (const int why : {kUnknown, kSource, kTarget, kFirst, kFurther}) CHECK(good.whole[why] > 0);
     // What must be caught.
     for (const float reach : {0.0f, 0.2f}) {
         Counts less;
-        for (std::uint32_t seed = 1; seed <= 20; ++seed) frames(seed, {reach, false, false}, less);
+        for (std::uint32_t seed = 1; seed <= 20; ++seed) frames(seed, {reach, false, false, false}, less);
         std::printf("a sort that looks %.1f times as far: %llu passes differing\n", static_cast<double>(reach), static_cast<unsigned long long>(less.differing));
         CHECK(less.differing > 0);
     }
-    Counts unseen, unalpha;
+    Counts unseen, unalpha, one, skipped;
     for (std::uint32_t seed = 1; seed <= 20; ++seed) {
-        frames(seed, {1.0f, true, false}, unseen);
-        frames(seed, {1.0f, false, true}, unalpha);
+        frames(seed, {1.0f, true, false, false}, unseen);
+        frames(seed, {1.0f, false, true, false}, unalpha);
     }
-    std::printf("a chain not told of other draws: %llu passes differing; the alpha of the regions left out as it was: %llu\n",
-                static_cast<unsigned long long>(unseen.differing), static_cast<unsigned long long>(unalpha.differing));
+    for (std::uint32_t seed = 1; seed <= 20; ++seed) {
+        frames(seed, {1.0f, false, false, false, 4}, skipped);
+        frames(seed, {1.0f, false, false, true, 4}, one);
+    }
+    std::printf("a chain not told of other draws: %llu passes differing; the alpha of the regions left out as it was: %llu; an alpha of 0 taken for 1: %llu, for what it is: %llu\n",
+                static_cast<unsigned long long>(unseen.differing), static_cast<unsigned long long>(unalpha.differing), static_cast<unsigned long long>(one.differing),
+                static_cast<unsigned long long>(skipped.differing));
     CHECK(unseen.differing > 0);
     CHECK(unalpha.differing > 0);
+    CHECK(one.differing > 0);
+    CHECK(skipped.differing == 0);
     if (g_failures) {
         std::fprintf(stderr, "%d checks failed\n", g_failures);
         return 1;

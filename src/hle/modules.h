@@ -182,6 +182,14 @@ bool hle_video_picture(unsigned* w, unsigned* h);  // false while the whole buff
 // A pad press the game reads as the player's: `button` (the pad's bits) from
 // `delay_ms` on, held `hold_ms`. Any thread.
 void hle_pad_tap(std::uint32_t button, int delay_ms, int hold_ms);
+// Presses counted in the game's reads of the pad, one a frame, all from the
+// same read on: `wait` reads let go, then `reads` held - a move's input the
+// same at every frame rate (the test request "press"). Any thread.
+struct PadPress {
+    std::uint32_t button;
+    int wait, reads;
+};
+void hle_pad_press(const PadPress* presses, std::size_t n);
 // A pad button by the name BBHOST_AUTOPRESS gives it (cross, circle, l1, ...),
 // 0 for none. The stick names (lup, rright, ...) are bits above the pad's,
 // which only the autopress script turns into a deflection.

@@ -1,4 +1,4 @@
-// The frame clock (engine/frame_clock.h): off until switched on; before
+// The frame clock (engine/frame_clock.h): off until the start sets it; before
 // anything publishes - the game's own 30 - it holds the game's 1/30 and
 // exactly one 30 fps frame; each publish holds that frame's step and the step
 // in 30 fps frames, rounded once from double, and counts the frame; and the
@@ -27,8 +27,9 @@ int g_fail = 0;
 
 int main() {
     using namespace frame_clock;
-    // Off until BBHOST_FRAME_CLOCK=1 turns it on; not published without it
-    // until the frame-rate code says something counts game time by default.
+    // Off until the start sets it (the Native frame clock setting); not
+    // published without it until the frame-rate code says that something
+    // counts game time.
     CHECK(!on());
     set_on(true);
     CHECK(on());

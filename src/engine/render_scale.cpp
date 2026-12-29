@@ -70,11 +70,10 @@
 //     set (the render size) but whose target is the back buffer: the output
 //     size.
 //
-// The rest of Kyo's list - the asserts and DL_PANIC let through, Performance
-// Patch v3's 80x45 secondary output entries (0x2594aa6), the glow buffer at
-// 80x45 (0x26c45ba: never smaller than its pass here, or the lit world went
-// black; it stays the context's size) - is either Performance Patch v3's,
-// which bbhost carries, or not the decoupling's.
+// The rest of Kyo's list - the asserts and DL_PANIC let through, the output
+// entries past the first at 80x45 (0x2594aa6), the glow buffer at 80x45
+// (0x26c45ba: never smaller than its pass here, or the lit world went black;
+// it stays the context's size) - is not the decoupling's.
 
 namespace {
 

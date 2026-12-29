@@ -1,6 +1,6 @@
 #pragma once
 
-// The sound thread, woken once a frame (with the frame clock on: engine/frame_clock.h).
+// The sound thread, woken once a frame above the game's own 30.
 //
 // MagicOrchestra, the game's sound system over FMOD, runs a thread of its own
 // (its loop, sub_2c00e30). A pass updates FMOD's event system and takes the
@@ -26,9 +26,9 @@
 // period stays the game's 33333. A pass that ends after the next frame has
 // begun is followed by the next at once.
 //
-// BBHOST_FRAME_CLOCK=1 places it at a converted rate (frame_rate.cpp's
-// kCountsHandedOver); BBHOST_SOUND_WAKE=0 leaves it out, with the rate's
-// period at start as with the clock off. BBHOST_SOUND_CENSUS=1 (a test
+// It is placed at every converted rate (frame_rate.cpp's kCountsHandedOver);
+// BBHOST_SOUND_WAKE=0 leaves it out, with the rate's period at start.
+// BBHOST_SOUND_CENSUS=1 (a test
 // switch) counts the passes the same way without the wake - the game's own
 // sleep, or the rate's - at any rate, 30 included.
 

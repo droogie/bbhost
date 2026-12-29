@@ -19,15 +19,16 @@ struct BufferEntry;
 
 namespace draw_runs {
 
-// How a run draws the world's meshes: 0 whole, as the game does; 1 cut; 2 cut and checked (draw_runs_check.cpp).
+// How a run draws the world's meshes: 0 whole, as the game does; 1 cut; 2 cut and checked (draw_runs_check.cpp); 3 cut while
+// the graphics card is what the frame rate waits for (host/card_limit.h).
 //
-// BBHOST_MESH_RUNS (`env`) says it for any device. Unset, a smaller integrated GPU under Linux cuts them, if its driver takes
-// what is left of a mesh in one call (`one_call`: VK_EXT_multi_draw): on a Steam Deck, uncapped, that made 1.8 to 5.1% more
-// frames at 1280x800 and 1.6 to 2.4% at 960x600 with Model detail Low, more at each of the places measured. The other devices
-// draw them whole until they have been measured.
-constexpr int mode_for(const char* env, bool small_integrated, bool windows_host, bool one_call) {
+// BBHOST_MESH_RUNS (`env`) says it for any device. Unset, an integrated GPU cuts them. Uncapped that made 1.8 to 5.1% more
+// frames on a Steam Deck at 1280x800, and 2.4 to 5.1% on a Radeon 680M under Windows, whose driver wants a call for each run
+// (no VK_EXT_multi_draw). A graphics card (`card`) cuts them while it is the limit; anything else draws them whole.
+constexpr int kByLimit = 3;
+constexpr int mode_for(const char* env, bool integrated, bool card) {
     if (env && *env) return *env == '1' ? 1 : *env == '2' ? 2 : 0;
-    return small_integrated && !windows_host && one_call ? 1 : 0;
+    return integrated ? 1 : card ? kByLimit : 0;
 }
 
 // Where the bytes of a constant buffer are for the CPU.
@@ -65,12 +66,19 @@ struct Draw {
     bool wide = false;                // of 32 bits, else 16
     std::int32_t base = 0;            // added to each
     std::uint32_t instances = 1;      // numbered from 0
+    // Which of its runs are walls is asked as well (Cut::front): those of at least this many pixels a triangle on this screen.
+    // 0: it isn't.
+    float wall = 0;
+    mesh_runs::Screen screen = {};
 };
 
 constexpr std::uint32_t kMostHomes = 4;
 constexpr std::size_t kMostRanges = 1024;  // what every device with VK_EXT_multi_draw takes in one call
 struct Cut {
     std::vector<mesh_runs::Range> ranges;  // to be drawn, in this order, instance by instance; none: nothing of the mesh is on the screen
+    // Its walls (Draw::wall), whether the draw is cut or drawn whole: some of the draw's own triangles, which hide what is drawn
+    // behind them. They are a choice and rest on nothing: any others of the draw would do.
+    std::vector<mesh_runs::Range> front;
     // The homes whose bytes it rests on, and their numbers. A draw worked out ahead of the command processor's walk is drawn
     // whole after all when one has another number at the draw's place (gpu::homes_bytes_hold).
     std::uint32_t homes = 0;
@@ -95,6 +103,7 @@ struct Counts {
     std::uint64_t recipe = 0, elsewhere = 0, elements = 0;  // drawn whole: no recipe (yet), constants the CPU cannot have, vertices
     std::uint64_t mesh = 0, home = 0, numbers = 0;         // ... no mesh (yet), a home's bytes not known (yet), no matrix
     std::uint64_t unread = 0, untold = 0;                  // the triangles of those without a recipe, and of the others
+    std::uint64_t walls = 0, wall_ranges = 0, wall_triangles = 0;  // draws with walls, and what those have
 };
 Counts counts();
 // The report's line, empty before the first draw that asked; and the frame statistics' (BBHOST_FRAME_DETAIL), on the draws since

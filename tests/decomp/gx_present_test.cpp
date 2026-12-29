@@ -9,8 +9,10 @@
 // sync intervals 0-6 with garbage above them - ours must make the game's
 // calls with the game's arguments in the game's order, leave the swap chain
 // and the context as the game's leaves them and return what the game's
-// returns. Three deliberate mistakes must be caught, and the entries hold the
-// instructions written against. Skips without the 1.09 eboot.
+// returns. While the copy to the display buffer runs, and only then, ours
+// says where the brightness table lies (present.h). Five deliberate mistakes
+// must be caught, and the entries hold the instructions written against.
+// Skips without the 1.09 eboot.
 #define DECOMP_GX_PRESENT_MUTANTS
 int g_present_mutant = 0;
 #include "decomp/gx/present.cpp"
@@ -36,6 +38,7 @@ std::vector<Call> g_rec;
 
 // The script: what each call of the imports and the flip answers.
 struct Script {
+    u64 table;  // what g_gx_present_table is to be during the copy
     u64 self[2];
     int status_rc[8];
     s64 flip_arg[8];
@@ -43,6 +46,7 @@ struct Script {
     u64 flip_ret;
 } g_script;
 int g_status_calls = 0, g_wait_calls = 0, g_self_calls = 0;
+bool g_table_wrong = false;  // it was something else during the copy, or not 0 in another call
 
 enum Who { kSelfId, kStatusId, kWaitId, kEndOfFrameId, kCopyId, kFlipId, kReleaseId, kResetId, kFlushId };
 
@@ -76,6 +80,7 @@ GUEST_ABI u64 recorder(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4) {
         else if ((Narrow >> k) & 1) c.a[k] &= 0xffffffffull;
     }
     if (W == kReleaseId) c.a[1] = load<u64>(a1);  // the command buffer, by pointer
+    if (g_gx_present_table != (W == kCopyId ? g_script.table : 0)) g_table_wrong = true;
     g_rec.push_back(c);
     return W == kFlipId ? g_script.flip_ret : 0x5eed0000u + W;
 }
@@ -144,12 +149,15 @@ long run(int cases) {
             save(g_saved);
             g_rec.clear();
             reset_script();
+            g_script.table = 0;  // the game's own says nothing
             const u32 game_ret = static_cast<u32>(w ? eboot_kit::fn<F2>(0x2ad5dd0)(sc, sync) : eboot_kit::fn<F3>(kPresentFrame)(sc, frame, sync));
             const std::vector<Call> game = g_rec;
             save(g_game);
             put(g_saved);
             g_rec.clear();
             reset_script();
+            g_script.table = w ? 0 : sc + 0x3b8;  // (gx_swap_chain_present goes through the game's frame function here)
+            g_table_wrong = false;
             const u32 our_ret = static_cast<u32>(w ? reinterpret_cast<F2>(&gx_swap_chain_present)(sc, sync)
                                                    : reinterpret_cast<F3>(&gx_swap_chain_present_frame)(sc, frame, sync));
             u8 ours[sizeof g_saved];
@@ -157,6 +165,8 @@ long run(int cases) {
             if (our_ret != game_ret) fail(name, t, "the return value");
             if (g_rec != game) fail(name, t, "the calls");
             if (std::memcmp(ours, g_game, sizeof ours) != 0) fail(name, t, "the memory");
+            if (g_table_wrong || g_gx_present_table) fail(name, t, "where the brightness table is said to be");
+            g_gx_present_table = 0;
             ++n;
         }
     }
@@ -198,7 +208,7 @@ int main(int argc, char** argv) {
     at = eboot_kit::file_at("gx_present_test", kPresentFrame);
     if (!at || std::memcmp(at, kEntryPresentFrame, sizeof kEntryPresentFrame) != 0) fail("gx_swap_chain_present_frame", -1, "the entry's instructions");
     const long total = run(cases);
-    for (const int mutant : {1, 2, 3}) {
+    for (const int mutant : {1, 2, 3, 4, 5}) {
         if (!caught(mutant)) {
             ++g_failed;
             std::printf("FAIL: mutant %d not caught\n", mutant);
@@ -208,6 +218,6 @@ int main(int argc, char** argv) {
         std::printf("gx_present_test: %d failures (%ld cases)\n", g_failed, total);
         return 1;
     }
-    std::printf("gx_present_test: ok - %ld cases, 3 mutants caught\n", total);
+    std::printf("gx_present_test: ok - %ld cases, 5 mutants caught\n", total);
     return 0;
 }

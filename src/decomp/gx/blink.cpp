@@ -22,25 +22,27 @@
 // 30 the cycles are shorter and the lights blink faster (4.95 cycles a game
 // second at 30 in the Grand Cathedral's boss room, 5.24 at 60, 5.31 at 120).
 //
-// Ours begins a cycle only on a frame that takes a whole effect step - the
-// effects' schedule (engine/sfx_schedule.h, decomp_sfx_between_steps): every
-// frame at 30, one in four at 120. On a frame between whole steps, a light past
-// its cycle's length holds the factor its next cycle begins with (its cycle's
-// end value, the high), its time moving on, and draws nothing: the factor comes
-// from the game's own update run on a copy, and the light's generator is left
-// as it is, so the next whole step begins the cycle with the length the copy
-// drew. The cycles then last what they last at 30 - a whole number of 1/30 s,
-// the time past the length up to the next whole step held at the high - and
-// each light draws one length a cycle as at 30. Within a cycle, and on every
-// frame that takes a whole step, the update is the game's. At 30 every frame
-// takes a whole step: the game's, as wherever bbhost does not schedule the
-// effects' steps (effect steps frame); with effect steps 60 the cycles begin on
-// whole 1/60 s, 60's pace.
+// Ours begins a cycle only on a frame that takes a whole 1/30 s step of game
+// time (engine/sfx_schedule.h at 30 a second; the frame-rate code tells each
+// frame, decomp_gx_blink_frame): every frame at 30, one in four at 120. On a
+// frame between whole steps, a light past its cycle's length holds the factor
+// its next cycle begins with (its cycle's end value, the high), its time moving
+// on, and draws nothing: the factor comes from the game's own update run on a
+// copy, and the light's generator is left as it is, so the next whole step
+// begins the cycle with the length the copy drew. The cycles then last what they
+// last at 30 - a whole number of 1/30 s, the time past the length up to the next
+// whole step held at the high - and each light draws one length a cycle as at
+// 30. Within a cycle, and on every frame that takes a whole step, the update is
+// the game's; at 30 that is every frame.
+// The steps are the lights' own, not the effects': until v0.3.2 the cycles
+// began on whole effect steps, which are 1/60 s by default (Effect timing), so
+// the lights kept 60's pace.
 //
 // BBHOST_BLINK_HOLD=0: the game's update on every frame.
+#include "decomp/gx/blink.h"
+
 #include "decomp/decomp.h"
 #include "decomp/guest.h"
-#include "decomp/sfx/step_gate.h"
 
 #include <atomic>
 #include <cstdint>
@@ -67,6 +69,7 @@ using BlinkUpdate = GUEST_ABI void (*)(u64 blink, float step);
 
 void* g_game_blink = nullptr;
 bool g_hold_on = true;
+std::atomic<bool> g_blink_between{false};  // this frame falls between whole 1/30 s of game time (decomp_gx_blink_frame)
 std::atomic<u64> g_begun{0}, g_held{0};
 
 }  // namespace
@@ -79,7 +82,7 @@ DECOMP_LEAF void blink_update(u64 blink, float step) {
     const float length = load<float>(blink + kLength), time = load<float>(blink + kTime);
     // the game's test (a NaN time or length is not past)
     if (!(MUTANT(3) ? !(time <= length) : time > length)) return game(blink, step);
-    if (!decomp_sfx_between_steps() && !MUTANT(4)) {
+    if (!g_blink_between.load(std::memory_order_relaxed) && !MUTANT(4)) {
         g_begun.fetch_add(1, std::memory_order_relaxed);
         return game(blink, step);  // a whole step: the game's new cycle
     }
@@ -98,11 +101,13 @@ DECOMP_LEAF void blink_update(u64 blink, float step) {
     g_held.fetch_add(1, std::memory_order_relaxed);
 }
 
+void decomp_gx_blink_frame(bool between) { g_blink_between.store(between, std::memory_order_relaxed); }
+
 void decomp_gx_blink_report() {
     if (decomp_placed("sub_12a25f0") != 1) return;
     const u64 begun = g_begun.load(), held = g_held.load();
-    host_log("decomp: the GX lights' blink: %llu cycles begun on whole effect steps, %llu updates past a cycle's end held between "
-             "them (%.2f a cycle)%s",
+    host_log("decomp: the GX lights' blink: %llu cycles begun on whole 1/30 s, %llu updates past a cycle's end held between them "
+             "(%.2f a cycle)%s",
              static_cast<ull>(begun), static_cast<ull>(held), begun ? static_cast<double>(held) / static_cast<double>(begun) : 0.0,
              g_hold_on ? "" : " (BBHOST_BLINK_HOLD=0: every update the game's)");
 }

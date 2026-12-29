@@ -1112,7 +1112,7 @@ write it:
 
 | Image | What it is | Size | Layout | Written |
 |---|---|---|---|---|
-| `scene` | the lit 3D in linear light: RGBA16F, or B10G11R11 with the Performance patch | render | `GENERAL` | before the upscale |
+| `scene` | the lit 3D in linear light: RGBA16F, or B10G11R11 with Colour precision at Reduced (the default on integrated graphics) and up to v0.3.1 | render | `GENERAL` | before the upscale |
 | `depth` | the G-buffer's depth, through a view of its depth aspect; jittered as the scene | render | read-only optimal, or `GENERAL` | never |
 | `motion` | with `BB_RENDER_MOTION`: R16G16_SFLOAT, render pixels from each pixel to where its surface was in the last frame, x right, y down, without the jitter | render | `GENERAL` | never |
 | `glow` | the scene's second target, the effects' glow the bloom reads, when the frame has one | render | `GENERAL` | never |

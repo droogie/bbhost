@@ -5,6 +5,8 @@
 
 bool host_gpu_init(const char* const*, std::uint32_t, bool) { return false; }
 bool host_gpu_available() { return false; }
+std::string host_gpu_failure() { return {}; }
+bool host_gpu_off() { return true; }
 bool host_gpu_memory_tight() { return false; }
 bool host_gpu_memory_short() { return false; }
 bool host_gpu_small_vram() { return false; }

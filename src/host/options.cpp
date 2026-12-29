@@ -144,6 +144,8 @@ enum SettingId {
     kChromaticAberration,
     kBloom,
     kVignette,
+    kLightShafts,
+    kSkinLighting,
     kShadowDistance,
     kDynamicShadows,
     kShadowResolution,
@@ -159,6 +161,7 @@ enum SettingId {
     kSsrQuality,
     kHdMotionBlur,
     kHdMotionBlurRes,
+    kColourPrecision,
     kUpscaler,
     kTaaStrength,
     kUpscaleQuality,
@@ -310,13 +313,13 @@ Setting g_set[kSettingCount] = {
      "At 60 or below the game also keeps to your display's refresh rate, so keep Frame rate at or under it. "
      "Uncapped (Display-Limited) runs Delta time. With other players in your world the game keeps real time. Changes at once.",
      false},
-    // The frame clock (engine/frame_clock.h), experimental and off by default:
-    // what the frame rate otherwise sets once for the rate chosen at start
-    // follows each frame's own length. Read once as the game starts
-    // (engine/frame_rate.cpp, config_frame_clock): bbhost.toml's [video]
+    // The frame clock (engine/frame_clock.h says what the setting decides), on
+    // by default since 2026-12-27; Off is the way back. Read once as the game
+    // starts (engine/frame_rate.cpp, config_frame_clock): bbhost.toml's [video]
     // frame_clock is its default, BBHOST_FRAME_CLOCK=0|1 wins over both.
-    {"frame_clock", "Native frame clock (experimental)", {"Off", "On"}, 0,
-     "Requires a restart. Timing follows each frame's real length, for PCs that do not hold their chosen frame rate.",
+    {"frame_clock", "Native frame clock", {"Off", "On"}, 1,
+     "Requires a restart. On (the default): loading screens go by each frame's real length too, and a game started at 30 fps "
+     "follows a higher Frame rate in full as soon as you choose it. Off is the older way, kept in case something looks wrong.",
      true},
     // How the effects keep time above 30 fps (engine/frame_rate.cpp), read
     // as the game starts and set again when it changes (frame_rate_retime):
@@ -501,6 +504,19 @@ Setting g_set[kSettingCount] = {
      "The glow around bright light. 100 is the game's own; lower dims it.", false},
     {"vignette", "Vignette", {"Off", "On"}, 1,
      "The darkened frame edges some areas use.", false},
+    // Two effects of the game's that the Performance patch, always on from
+    // v0.2.27 to v0.3.1, had taken out: YEBIS's light shafts by the
+    // post-process block's switch, skin lighting by the renderer's
+    // (engine/graphics_patch.cpp, engine/renderer_switches.h).
+    {"light_shafts", "Light shafts", {"Off", "On"}, 1,
+     "Beams of light spreading from something bright, as around the great clock of the Astral Clocktower. The game uses them in "
+     "the Research Hall and its clocktower and in some cutscenes; elsewhere this changes nothing. Off is a little faster "
+     "there. Changes at once.",
+     false},
+    {"skin_lighting", "Skin lighting", {"Off", "On"}, 1,
+     "Light spreads softly under the skin of faces and hands, as it does in life, instead of stopping hard where a shadow "
+     "begins (subsurface scattering). Off is a little faster everywhere. Changes at once.",
+     false},
     // The area's shadow cascades, stretched past the first split: 1 + 0.2 a
     // step, so the game's slider row (0..10) is the same setting.
     {"shadow_distance", "Shadow distance",
@@ -582,10 +598,10 @@ Setting g_set[kSettingCount] = {
     // The game's screen space reflections, off as it shipped
     // (engine/patch_manifest.cpp ssr_manifest): its reflection pass at the
     // game's own half size. On while the game runs puts the patch in and
-    // makes the scene's targets again; off clears the pass's switch each view
-    // (engine/graphics_patch.cpp). The first time, a bbhost.toml that turned
-    // the old patch file on ([patches] screen-space-reflections) seeds it
-    // (host_options_load).
+    // makes the scene's targets again; the pass itself is a switch of the
+    // renderer's (engine/renderer_switches.h). The first time, a bbhost.toml
+    // that turned the old patch file on ([patches] screen-space-reflections)
+    // seeds it (host_options_load).
     // bbhost's own pass (host/ssr_pass.cpp, 2026-12-17) was the setting for a
     // day: it did not reflect properly (Kyo, 2026-12-18), so the game's pass is
     // the setting again; BBHOST_SSR_OWN=1 runs bbhost's in its place.
@@ -613,7 +629,7 @@ Setting g_set[kSettingCount] = {
     // (host_options_load).
     {"hd_motion_blur", "HD motion blur", {"Off", "On"}, 0,
      "Motion blur's velocity map and the depth it blurs with at the HD motion blur quality "
-     "below instead of a fixed 640x360, with the camera's own blur on: cleaner, steadier blur. Costs GPU time and "
+     "below instead of half the render resolution, with the camera's own blur on: cleaner, steadier blur. Costs GPU time and "
      "video memory, more the larger. Shows only with Motion blur on. Changes at once.",
      false},
     // Its entries were Quarter, Half and Full until 2026-11-05 (an options
@@ -623,6 +639,12 @@ Setting g_set[kSettingCount] = {
      "HD motion blur's velocity map against the render resolution: Low a quarter of it each way, Medium half (the game's "
      "own size), High all of it. It follows the render resolution, Resolution and upscaling both. Needs HD motion blur on. "
      "Changes at once.",
+     false},
+    // The lit scene's format (engine/patch_manifest.cpp scene_colour_manifest).
+    {"colour_precision", "Colour precision", {"Auto", "Full", "Reduced"}, 0,
+     "How finely the lit scene's colours are kept until they are brought to the screen's range. Reduced halves their size, "
+     "which is a little faster where the graphics chip shares the computer's memory, and at 4K; slow gradients, in fog or a "
+     "dark sky, can show faint steps. Changes at once.",
      false},
     // The temporal upscaler (host/upscaler.h, Numity1504's bridge): its
     // picture in place of the game's after the 3D, before the post effects.
@@ -786,12 +808,13 @@ Setting g_set[kSettingCount] = {
      "The three logos before the title screen, and the warning that the last session did not end with Exit Game.", true},
     // Kyo's Giga Performance Patch's post-effects (engine/patch_manifest.cpp's
     // performance-mode): its YEBIS sites put in or taken out while the game
-    // runs (apply), SSAO, anti-aliasing, motion blur, chromatic aberration and
-    // the dynamic lights' shadows through their settings' own switches
-    // (engine/graphics_patch.cpp). Its shadow map sizes (Shadow resolution
-    // Default's place) are made again with it (live_shadows_request).
+    // runs (apply), SSAO, anti-aliasing, motion blur, chromatic aberration,
+    // light shafts, skin lighting and the dynamic lights' shadows through
+    // their settings' own switches (engine/graphics_patch.cpp). Its shadow map
+    // sizes (Shadow resolution Default's place) are made again with it
+    // (live_shadows_request).
     {"performance_mode", "Performance mode", {"Off", "On"}, 0,
-     "Every post-effect and YEBIS pass off for frame rate: SSAO, motion blur, anti-aliasing, depth of field, chromatic aberration, bloom, and the dynamic lights' shadows (lamps, torches, the lantern; the sun's and the moon's stay). The map's fog stays. Changes at once, with Shadow resolution at Default its smaller shadow maps too.", false},
+     "Every post-effect and YEBIS pass off for frame rate: SSAO, motion blur, anti-aliasing, depth of field, chromatic aberration, bloom, light shafts, skin lighting, and the dynamic lights' shadows (lamps, torches, the lantern; the sun's and the moon's stay). The map's fog stays. Changes at once, with Shadow resolution at Default its smaller shadow maps too.", false},
     // The old switch for the developers' debug menu, which the Debug Menu
     // plugin replaced (engine/debug_menu.h): no row shows it, and an "On" an
     // older bbhost saved turns the plugin on once (main.cpp).
@@ -938,6 +961,7 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kDynamicShadows},
     {Row::Option, nullptr, kShadowResolution},
     {Row::Option, nullptr, kShadowDistance},
+    {Row::Option, nullptr, kColourPrecision},
     {Row::Option, nullptr, kTextScale},
     {Row::Option, nullptr, kShaders},  // (F10's alone: the setup window's Shaders page has it)
     {Row::Option, nullptr, kBindless},
@@ -945,6 +969,7 @@ const Row g_rows[] = {
     {Row::Section, "EFFECTS"},
     {Row::Option, nullptr, kSsr},
     {Row::Option, nullptr, kSsrQuality},  // (shown while Screen space reflections is on: row_hidden)
+    {Row::Option, nullptr, kSkinLighting},
     {Row::Option, nullptr, kSsao},
     {Row::Option, nullptr, kAoStrength},
     {Row::Option, nullptr, kMotionBlur},
@@ -954,6 +979,7 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kDepthOfField},
     {Row::Option, nullptr, kChromaticAberration},
     {Row::Option, nullptr, kVignette},
+    {Row::Option, nullptr, kLightShafts},
     {Row::Option, nullptr, kBloom},
     {Row::Option, nullptr, kSaturation},
     {Row::Option, nullptr, kFog},
@@ -1305,27 +1331,25 @@ bool output_of(unsigned* w, unsigned* h) {
 }
 
 // The scene's targets as the settings now want them, while the game runs:
-// Screen space reflections' patch in once it is on, at the Reflection
-// quality's size (off clears its pass's switch each view,
-// engine/graphics_patch.cpp, and the patch stays until the next start; a
-// quality changed while it is in makes it again), HD motion blur's sizes and the velocity map's format and size
-// made again from the settings (engine/patch_manifest.cpp) - and the targets
-// made again at the same size when the game's code changed for them, or when
-// reflections were turned on (`ssr_on`: the patched setup sets their switch).
-void targets_follow_settings(const char* what, bool ssr_on) {
+// Screen space reflections' patch in once they are on, at the Reflection
+// quality's size (it stays until the next start: the pass itself is a switch
+// of the renderer's, engine/renderer_switches.h; a quality changed while it is
+// in makes it again), HD motion blur's sizes, the velocity map's format and
+// size and the lit scene's format made again from the settings
+// (engine/patch_manifest.cpp) - and the targets made again at the same size
+// when the game's code changed for them.
+void targets_follow_settings(const char* what) {
     const HostSettings hs = host_settings();
     bool rebuild = false, changed = false;
     std::string why;
     const bool ssr_in = patch_manifest_live_state("ssr").applied;
-    if (ssr_on && hs.ssr) {
-        // Made from the settings now, so at the quality chosen since the start.
-        if (!ssr_in && patch_manifest_refresh_live("ssr", true, &changed, &why)) graphics_ssr_live_in();
-        rebuild = true;
-    } else if (ssr_in && patch_manifest_refresh_live("ssr", true, &changed, &why)) {
+    if ((ssr_in || hs.ssr) && patch_manifest_refresh_live("ssr", true, &changed, &why)) {
         rebuild |= changed;
+        if (!ssr_in) graphics_ssr_live_in();
     }
     if (patch_manifest_refresh_live("hd-motion-blur", hs.hd_motion_blur, &changed, &why)) rebuild |= changed;
     if (patch_manifest_refresh_live("velomap-16f", true, &changed, &why)) rebuild |= changed;
+    if (patch_manifest_refresh_live("scene-colour", patch_scene_colour_reduced(), &changed, &why)) rebuild |= changed;
     if (rebuild && live_resolution_available()) live_resolution_rebuild();
     host_log("graphics: %s changed: %s", what, rebuild ? "the scene's targets made again" : "no target changes");
 }
@@ -1417,7 +1441,7 @@ void apply(int id) {
             static int was = -1;
             if (was >= 0 && was != s.index && live_resolution_available()) {
                 host_window_recreate_swapchain();
-                targets_follow_settings(s.label, false);
+                targets_follow_settings(s.label);
             }
             const bool turned_on = was >= 0 && was != s.index && reads_on(s, s.index);
             const bool turned_off = was >= 0 && was != s.index && !reads_on(s, s.index);
@@ -1463,20 +1487,21 @@ void apply(int id) {
         case kSsrQuality:
         case kHdMotionBlur:
         case kHdMotionBlurRes:
+        case kColourPrecision:
         case kMotionVectors: {
             // The patches that make the scene's targets - Screen space
             // reflections, HD motion blur's sizes, the velocity map's format
-            // and size - made again from the settings and the targets with
-            // them (targets_follow_settings). Only once the game runs: the
-            // start's own applies come before the manifests go in, which take
-            // the settings themselves.
+            // and size, the lit scene's format - made again from the settings
+            // and the targets with them (targets_follow_settings). Only once
+            // the game runs: the start's own applies come before the
+            // manifests go in, which take the settings themselves.
             static int was[kSettingCount];
             static bool seeded = false;
             if (!seeded) {
                 std::fill(std::begin(was), std::end(was), -1);
                 seeded = true;
             }
-            if (was[id] >= 0 && was[id] != s.index && live_resolution_available()) targets_follow_settings(s.label, id == kSsr && s.index == 1);
+            if (was[id] >= 0 && was[id] != s.index && live_resolution_available()) targets_follow_settings(s.label);
             was[id] = s.index;
             // An upscaler chosen or not moves the game's size (the window's
             // with one and a smaller Resolution): Fullscreen's display mode
@@ -1524,12 +1549,14 @@ void apply(int id) {
         case kTextureQuality:  // the textures follow them at the next submission (host/textures.cpp)
         case kSfxTextureQuality:
         case kAnisotropicFiltering:
-            break;  // the settings object carries them (host/settings.h)
-        case kSsao:
+        case kSsao:  // the renderers and the post-process block follow them (engine/graphics_patch.cpp)
         case kMotionBlur:
         case kAntiAlias:
         case kDepthOfField:
         case kChromaticAberration:
+        case kLightShafts:
+        case kSkinLighting:
+            break;  // the settings object carries them (host/settings.h)
         case kResolution: {
             unsigned w = 0, h = 0;
             // A change the player made asks to be kept (g_res_prev set by
@@ -1544,7 +1571,7 @@ void apply(int id) {
                     // to confirm, and the entry is kept as it is (a change
                     // waiting on the dialog that never comes went on saving
                     // the old one).
-                    if (id == kResolution && live_resolution_available()) {
+                    if (live_resolution_available()) {
                         live_resolution_rebuild();
                         res_keep();
                     }
@@ -1631,8 +1658,10 @@ void apply(int id) {
 // default None (2026-12-18); an older file's Auto, the default it was saved
 // under, reads as None. 10: the patch Disable Camera Auto Rotation via
 // Movement left the list (2026-12-21); a bbhost.toml that had it on reads as
-// Camera auto-rotate Off under an older file.
-constexpr int kOptionsVersion = 10;
+// Camera auto-rotate Off under an older file. 11: the Native frame clock's
+// default On (2026-12-27); an older file's Off, the default it was saved
+// under, reads as On.
+constexpr int kOptionsVersion = 11;
 
 void save() {
     if (!g_dirty) {
@@ -1752,6 +1781,8 @@ void rebuild_settings() {
     h.depth_of_field = on_of(kDepthOfField);
     h.chromatic_aberration = on_of(kChromaticAberration);
     h.vignette = on_of(kVignette);
+    h.light_shafts = on_of(kLightShafts);
+    h.skin_lighting = on_of(kSkinLighting);
     h.bloom = static_cast<float>(index_of(kBloom)) / 100.0f;
     h.saturation = static_cast<float>(index_of(kSaturation)) / 50.0f;  // 50 the area's own
     h.fog = static_cast<float>(index_of(kFog)) / 100.0f;
@@ -1781,6 +1812,7 @@ void rebuild_settings() {
     h.ssr_half = index_of(kSsrQuality) == 1;
     h.hd_motion_blur = on_of(kHdMotionBlur);
     h.hd_motion_blur_res = std::clamp(index_of(kHdMotionBlurRes), 0, 2);
+    h.colour_precision = std::clamp(index_of(kColourPrecision), 0, 2);
     {
         const int u = index_of(kUpscaler);
         h.upscaler = u == 1 ? 4 : u == 2 ? 3 : u == 3 ? 2 : u == 4 ? 1 : 0;  // the menu's TAA, FSR 3, FSR 4, DLSS
@@ -1884,6 +1916,17 @@ void retired_patches_read(int file_version, bool text_scale_saved) {
     g_dirty = true;
     save();
 }
+
+// Before version 11 the Native frame clock was off by default, and every save
+// wrote it: an older file's Off reads as today's default - which a bbhost.toml
+// that says frame_clock = false keeps at Off.
+void older_frame_clock_read(int file_version) {
+    const auto id = static_cast<std::size_t>(kFrameClock);
+    if (file_version >= 11 || !g_saved[id] || g_set[id].index != 0 || g_default_index[id] != 1) return;
+    g_set[id].index = 1;
+    g_dirty = true;
+    host_log("options: Native frame clock Off from an older file reads as On, the default since 2026-12-27");
+}
 }  // namespace
 
 void host_options_load() {
@@ -1935,7 +1978,7 @@ void host_options_load() {
         if (mode != cap) host_log("options: video.fps_cap = %d is not a frame rate; %d", cap, mode);
         g_set[kFrameCap].index = std::max(0, fps_index(mode));
     }
-    // video.frame_clock is the Native frame clock's default (off).
+    // video.frame_clock is the Native frame clock's default (on).
     g_set[kFrameClock].index = config().frame_clock ? 1 : 0;
     // video.effect_steps is Effect timing's when it is one of its choices ("60"
     // reads as 60 a second, auto's 60 above 30); another value (a number of
@@ -2130,6 +2173,7 @@ void host_options_load() {
             g_dirty = true;
             host_log("options: Overlays Auto from an older file reads as None, the default since 2026-12-18");
         }
+        older_frame_clock_read(file_version);
         // Before version 7 Window mode's Fullscreen was borderless: it is
         // Borderless now, and Fullscreen the exclusive mode.
         if (file_version < 7 && window_mode_val == "Fullscreen") {
@@ -2187,11 +2231,15 @@ void host_options_load() {
                                   {"BBHOST_MOTION_BLUR", kMotionBlur},
                                   {"BBHOST_ANTI_ALIAS", kAntiAlias},
                                   {"BBHOST_DEPTH_OF_FIELD", kDepthOfField},
-                                  {"BBHOST_CHROMATIC_ABERRATION", kChromaticAberration}}) {
+                                  {"BBHOST_CHROMATIC_ABERRATION", kChromaticAberration},
+                                  {"BBHOST_LIGHT_SHAFTS", kLightShafts},
+                                  {"BBHOST_SKIN_LIGHTING", kSkinLighting}}) {
         if (const char* e = std::getenv(env); e && e[0]) {
             g_set[id].index = e[0] == '0' ? 0 : 1;  // these are {"Off","On"}
         }
     }
+    // BBHOST_COLOUR_PRECISION=auto, full or reduced over the file.
+    if (const char* e = std::getenv("BBHOST_COLOUR_PRECISION"); e && e[0]) g_set[kColourPrecision].index = e[0] == 'f' ? 1 : e[0] == 'r' ? 2 : 0;
     // BBHOST_FRAMEGEN=1 or 0: Frame generation on or off over the file.
     if (const char* e = std::getenv("BBHOST_FRAMEGEN"); e && e[0]) g_set[kFrameGeneration].index = e[0] == '0' ? 0 : 1;
 #if !defined(_WIN32)
@@ -2407,6 +2455,11 @@ const char* const* value_tips(int id, bool dlss) {
         "Medium: half the render size each way, the game's own size.",
         "High: the render size itself. The cleanest blur, the dearest.",
     };
+    static const char* const kColourTips[] = {
+        "Auto: Reduced on integrated graphics, such as the Steam Deck's, and Full on a graphics card.",
+        "Full: 16 bits a colour, as the game keeps them.",
+        "Reduced: 11 bits a colour, 10 for blue. About 2% more frames on a Steam Deck, 3% on a laptop's Radeon.",
+    };
     static const char* const kTextureTips[] = {
         "Lowest: textures at an eighth of their width and height (0.125x), a sixty-fourth of the video memory - a 1024x2048 texture is 128x256.",
         "Low: textures at a quarter of their width and height (0.25x), a sixteenth of the video memory - a 1024x2048 texture is 256x512.",
@@ -2440,6 +2493,7 @@ const char* const* value_tips(int id, bool dlss) {
         case kUpscaleQuality: return dlss ? kDlssTips : kFsrTips;
         case kDlssPreset: return kPresetTips;
         case kHdMotionBlurRes: return kHdBlurTips;
+        case kColourPrecision: return kColourTips;
         case kTextureQuality:
         case kSfxTextureQuality: return kTextureTips;
         case kCharMotion: return kCharMotionTips;
@@ -3243,7 +3297,7 @@ const char* const kHostFrameRateCustomNote =
     "Unticked, Frame rate's list is used. Changes at once between rates above 30; to or from 30 needs a restart.";
 const char* const kHostEffectTimingLabels[3] = {"30 fps", "60 fps", "Frame rate-dependent"};
 const char* const kHostEffectTimingNote =
-    "How fire, blood, magic and the flicker of lamps and candles keep time above 30 fps. Changes at once.";
+    "How fire and the flicker of its light, blood and magic keep time above 30 fps. Changes at once.";
 const char* const kHostEffectTimingTips[3] = {
     "Effects step 30 times a second, as the game at 30 fps, whatever your frame rate: above 30 fps their motion is less "
     "smooth.",
@@ -3572,15 +3626,16 @@ void host_options_save_now() {
 
 int host_options_selftest(const std::string& dir) {
     // An options file as v0.2.31 wrote it, Character motion at Off (then
-    // called Velocity map) and one other setting away from its default - and
-    // the Debug camera on, a setting that is gone.
+    // called Velocity map) and one other setting away from its default, the
+    // Native frame clock at the Off that was its default - and the Debug camera
+    // on, a setting that is gone.
     const std::string path = dir + "/bbhost-options.toml";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     {
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         f << "# bbhost PC port options. Written by the options screen (F10).\n[options]\nversion = \"8\"\n"
-             "char_motion = \"Velocity map\"\ndebug_camera = \"On\"\nssr_quality = \"Half\"\n";
+             "char_motion = \"Velocity map\"\ndebug_camera = \"On\"\nssr_quality = \"Half\"\nframe_clock = \"Off\"\n";
         if (!f) {
             std::printf("options selftest: cannot write %s\n", path.c_str());
             return 1;
@@ -3604,6 +3659,8 @@ int host_options_selftest(const std::string& dir) {
     check(host_opt_saved("char_motion"), "as the player's own choice");
     check(!host_settings_ref().char_motion, "with the characters' capture off");
     check(host_opt_index("ssr_quality") == 1, "the file's other setting reads as saved (ssr_quality Half)");
+    check(host_opt_default_index("frame_clock") == 1 && host_opt_index("frame_clock") == 1 && host_settings_ref().frame_clock,
+          "the Native frame clock's Off, its default when the file was written, reads as On");
     host_options_save_now();
     std::ifstream in(path);  // text: the file is written as text (CRLF on Windows)
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -3611,6 +3668,17 @@ int host_options_selftest(const std::string& dir) {
     check(text.find("Velocity map") == std::string::npos, "with no Velocity map left in the file");
     check(text.find("\nssr_quality = \"Half\"\n") != std::string::npos, "and ssr_quality = \"Half\" kept");
     check(text.find("debug_camera") == std::string::npos, "and the Debug camera's line, a setting that is gone, left out");
+    check(text.find("\nframe_clock = \"On\"\n") != std::string::npos, "and frame_clock = \"On\"");
+    // Off in a file written since is the player's own, and an older file's where bbhost.toml turns it off.
+    g_set[kFrameClock].index = 0;
+    older_frame_clock_read(11);
+    check(g_set[kFrameClock].index == 0, "a Native frame clock set to Off since stays Off");
+    g_default_index[static_cast<std::size_t>(kFrameClock)] = 0;
+    older_frame_clock_read(10);
+    check(g_set[kFrameClock].index == 0, "and an older file's where bbhost.toml says frame_clock = false");
+    g_default_index[static_cast<std::size_t>(kFrameClock)] = 1;
+    older_frame_clock_read(10);
+    check(g_set[kFrameClock].index == 1, "an older file's reads as On else");
     // A patch that became a setting: read once, by a file (or none) from before the version that made it one.
     config_value_set("patches.disable-camera-auto-rotation", "true");
     g_set[kCamAutoRotate].index = 1;

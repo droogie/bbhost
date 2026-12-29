@@ -48,9 +48,9 @@
 //
 // 8-bit colour (scene_colour_bits). The scene's colour targets - the lit
 // scene, the light accumulation, the reflections - are made RGBA8, as Kyo's
-// "rgba8f color space" patch makes them, where the game has RGBA16F and the
-// Performance patch R11G11B10F: the lighting bands and clips at white. The
-// targets are made again when it changes.
+// "rgba8f color space" patch makes them, where the game has RGBA16F: the
+// lighting bands and clips at white. The targets are made again when it
+// changes.
 //
 // The colour grading. Each area's grading tables (map/mXX/mXX_cgrading.tpf:
 // m24_00_CGrading0001 ...) are 16x256 textures, a 16x16x16 table each; every

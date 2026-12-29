@@ -20,7 +20,7 @@ using vertex_affine::Recipe;
 
 // Counted by draws on several threads: each has its own numbers, never given back, and the report adds them up.
 enum Count : int {
-    kAsked, kTriangles, kCut, kNothing, kLeftOut, kRanges, kAll, kRecipe, kElsewhere, kElements, kMesh, kHome, kNumbers, kUnread, kUntold, kCounts
+    kAsked, kTriangles, kCut, kNothing, kLeftOut, kRanges, kAll, kRecipe, kElsewhere, kElements, kMesh, kHome, kNumbers, kUnread, kUntold, kWalls, kWallRanges, kWallTriangles, kCounts
 };
 struct Tally {
     std::atomic<std::uint64_t> n[kCounts] = {};
@@ -78,9 +78,13 @@ bool cut(const Draw& d, Cut& out) {
     t.add(kAsked);
     t.add(kTriangles, triangles);
     out.homes = 0;
+    out.front.clear();
     const auto whole = [&](Count why) {
         t.add(why);
-        if (why != kAll) t.add(why == kRecipe ? kUnread : kUntold, triangles);
+        if (why != kAll) {
+            t.add(why == kRecipe ? kUnread : kUntold, triangles);
+            out.front.clear();
+        }
         out.ranges.clear();
         out.homes = 0;
         return false;
@@ -112,6 +116,7 @@ bool cut(const Draw& d, Cut& out) {
     mesh.base = d.base;
     const mesh_runs::Mesh* const runs = mesh_table::find(mesh);
     if (!runs) return whole(kMesh);
+    mesh_runs::fetch(*runs);
 
     Buffer bytes[kMostBuffers];
     for (std::uint32_t m = r->buffers; m; m &= m - 1) {
@@ -130,15 +135,25 @@ bool cut(const Draw& d, Cut& out) {
     }
     out.ranges.clear();
     vertex_affine::Planes sides[mesh_runs::kMostParts];
+    mesh_runs::Surface surfaces[mesh_runs::kMostParts];
     for (std::uint32_t instance = 0; instance < d.instances; ++instance) {
         for (std::size_t k = 0; k < runs->parts.size() && (!instance || r->by_instance); ++k) {
             vertex_affine::Matrix m;
             if (!vertex_affine::evaluate(*r, bytes, runs->parts[k], instance, m)) return whole(kNumbers);
+            if (d.wall > 0) surfaces[k] = mesh_runs::surface(m, d.screen);
             if (mutant() == 1 || mutant() == 3)
                 for (float& w : m.at[3]) w *= mutant() == 1 ? 0.8f : 0.99f;
             if (!vertex_affine::planes(m, runs->reach, sides[k])) return whole(kNumbers);
         }
-        mesh_runs::keep(*runs, sides, d.base, instance, out.ranges);
+        mesh_runs::choose(*runs, sides, surfaces, d.wall, d.base, instance, out.ranges, d.wall > 0 ? &out.front : nullptr);
+    }
+    if (out.front.size() > kMostRanges) out.front.clear();
+    if (!out.front.empty()) {
+        std::uint64_t walls = 0;
+        for (const mesh_runs::Range& x : out.front) walls += x.count / 3;
+        t.add(kWalls);
+        t.add(kWallRanges, out.front.size());
+        t.add(kWallTriangles, walls);
     }
     std::uint64_t kept = 0;
     for (const mesh_runs::Range& x : out.ranges) kept += x.count / 3;
@@ -169,6 +184,9 @@ Counts counts() {
     c.numbers = n[kNumbers];
     c.unread = n[kUnread];
     c.untold = n[kUntold];
+    c.walls = n[kWalls];
+    c.wall_ranges = n[kWallRanges];
+    c.wall_triangles = n[kWallTriangles];
     return c;
 }
 

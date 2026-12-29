@@ -18,20 +18,22 @@
 namespace glow_regions_test {
 
 using Texel = std::array<std::uint8_t, 4>;
-constexpr Texel kBlack{0, 0, 0, 255};
+// What a first image holds where nothing shines: black with the alpha 0 of the scene's glow, or with 1.
+constexpr Texel black(int ground) { return {0, 0, 0, static_cast<std::uint8_t>(255 * ground)}; }
 struct Image {
     int w = 0, h = 0;
     std::vector<Texel> t;
     Image() = default;
-    Image(int width, int height, Texel fill = kBlack) : w(width), h(height), t(static_cast<std::size_t>(width * height), fill) {}
+    Image(int width, int height, Texel fill) : w(width), h(height), t(static_cast<std::size_t>(width * height), fill) {}
     Texel& at(int x, int y) { return t[static_cast<std::size_t>(y * w + x)]; }
     const Texel& at(int x, int y) const { return t[static_cast<std::size_t>(y * w + x)]; }
 };
 
-// Black, with `lights` spots of a few texels in it: some of them a single texel one step from black.
-inline Image shining(int w, int h, int lights, std::uint32_t seed) {
+// Black, with `lights` spots of a few texels in it: some of them a single texel one step from black. On a ground of alpha
+// 0 what shines has an alpha of its own, and one or the other of the spots nothing else.
+inline Image shining(int w, int h, int lights, std::uint32_t seed, int ground) {
     std::mt19937 r(seed);
-    Image a(w, h);
+    Image a(w, h, black(ground));
     for (int n = 0; n < lights; ++n) {
         const int cx = static_cast<int>(r() % static_cast<std::uint32_t>(w)), cy = static_cast<int>(r() % static_cast<std::uint32_t>(h));
         const int radius = static_cast<int>(r() % 4);
@@ -39,9 +41,9 @@ inline Image shining(int w, int h, int lights, std::uint32_t seed) {
             for (int x = std::max(0, cx - radius); x <= std::min(w - 1, cx + radius); ++x) {
                 Texel& t = a.at(x, y);
                 if (n % 3 == 0) {
-                    t[r() % 3] = 1;
+                    t[r() % (ground ? 3 : 4)] = 1;
                 } else {
-                    for (int c = 0; c < 3; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(r());
+                    for (int c = 0; c < (ground ? 3 : 4); ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(r());
                 }
             }
         }
@@ -78,15 +80,16 @@ inline Constants constants(int n, float spread, int source_w, int source_h) {
 }
 
 // The regions something in `first` comes within `reach` of, as the shader finds them.
-inline std::uint64_t regions(const Image& first, const glow_regions::Reach& reach) {
-    const glow_regions::Sort s = glow_regions::sort_of(static_cast<std::uint32_t>(first.w), static_cast<std::uint32_t>(first.h), reach);
+inline std::uint64_t regions(const Image& first, const glow_regions::Reach& reach, int ground) {
+    const glow_regions::Sort s = glow_regions::sort_of(static_cast<std::uint32_t>(first.w), static_cast<std::uint32_t>(first.h), reach, ground);
+    const Texel none = black(ground);
     std::uint64_t mask = 0;
     for (std::uint32_t ty = 0; ty < glow_regions::groups(s.height); ++ty) {
         for (std::uint32_t tx = 0; tx < glow_regions::groups(s.width); ++tx) {
             bool lit = false;
             for (std::uint32_t y = ty * glow_regions::kTile; y < std::min((ty + 1) * glow_regions::kTile, s.height) && !lit; ++y) {
                 for (std::uint32_t x = tx * glow_regions::kTile; x < std::min((tx + 1) * glow_regions::kTile, s.width) && !lit; ++x) {
-                    lit = first.t[static_cast<std::size_t>(y) * s.width + x] != kBlack;
+                    lit = first.t[static_cast<std::size_t>(y) * s.width + x] != none;
                 }
             }
             if (lit) mask |= glow_regions::regions_of_tile(s, tx, ty);

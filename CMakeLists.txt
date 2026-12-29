@@ -99,6 +99,7 @@ add_executable(bbhost
   src/core/thunk.cpp
   src/core/portable.cpp
   src/core/paced_file.cpp
+  src/core/inflate_stream.cpp
   src/core/host_clock.cpp
   src/core/futex.cpp
   src/core/win_vm.cpp
@@ -179,6 +180,9 @@ add_executable(bbhost
   src/engine/hud_layout.cpp
   src/engine/menu_memory.cpp
   src/engine/frame_rate.cpp
+  src/engine/safe_place.cpp
+  src/engine/light_angles.cpp
+  src/engine/nav_faces.cpp
   src/engine/frame_tick.cpp
   src/engine/sound_wake.cpp
   src/engine/cloth_wind.cpp
@@ -457,9 +461,9 @@ if(Vulkan_FOUND)
   target_link_libraries(replay_common PUBLIC Vulkan::Headers)
   target_sources(bbhost PRIVATE src/host/gpu.cpp src/host/overlay_layers.cpp src/host/gpu_busy.cpp src/host/gpu_memtrack.cpp src/host/transfer_census.cpp src/host/gpu_mutex.cpp src/host/buffer_shadow.cpp src/host/gxvk_vk.cpp src/host/gxvk_homes_vk.cpp src/host/recorder.cpp src/host/bindless.cpp src/host/render.cpp src/host/vertex_snap.cpp src/host/vertex_cutaway.cpp src/host/pixel_cutaway.cpp src/host/textures.cpp src/host/depth_copy.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/upscaler.cpp src/host/upscaler_ffx.cpp src/host/upscale_pass.cpp src/host/ssr_pass.cpp src/host/glitch.cpp src/host/occlusion.cpp src/host/draw_capture.cpp src/host/stream_selftest.cpp
                                 src/host/nativeplus.cpp
-                                src/host/copy_census.cpp src/host/copy_compare.cpp src/host/post_tiles.cpp src/host/glow_regions.cpp src/host/merge_draws.cpp src/host/grading_table.cpp src/host/motion_tiles.cpp src/host/mw_copies.cpp
+                                src/host/copy_census.cpp src/host/copy_compare.cpp src/host/post_tiles.cpp src/host/glow_regions.cpp src/host/merge_draws.cpp src/host/grading_table.cpp src/host/motion_tiles.cpp src/host/front_compare.cpp src/host/mw_copies.cpp
                                 src/host/vertex_affine.cpp src/host/recipe_table.cpp src/host/mesh_runs.cpp src/host/mesh_table.cpp
-                               src/host/mesh_thread.cpp src/host/home_bytes.cpp src/host/draw_runs.cpp src/host/draw_runs_check.cpp
+                               src/host/mesh_thread.cpp src/host/home_bytes.cpp src/host/draw_runs.cpp src/host/draw_runs_check.cpp src/host/card_limit.cpp
                                 src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
   target_link_libraries(bbhost PRIVATE Vulkan::Vulkan gcn replay_common)
   # FSR 4 on Linux through AMD's own Windows DLLs (host/pe_loader.h; experimental, off unless
@@ -567,7 +571,7 @@ if(SDL3_FOUND AND Vulkan_FOUND)
   set_source_files_properties(src/host/overlay.cpp src/host/present_pass.cpp src/host/nativeplus_present.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
   set_source_files_properties(src/host/ingame_menu.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
   set_source_files_properties(src/host/buffer_shadow.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
-  set_source_files_properties(src/host/depth_copy.cpp src/host/copy_compare.cpp src/host/post_tiles.cpp src/host/glow_regions.cpp src/host/grading_table.cpp src/host/motion_tiles.cpp src/host/mw_copies.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/glitch.cpp src/host/occlusion.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
+  set_source_files_properties(src/host/depth_copy.cpp src/host/copy_compare.cpp src/host/post_tiles.cpp src/host/glow_regions.cpp src/host/grading_table.cpp src/host/motion_tiles.cpp src/host/front_compare.cpp src/host/mw_copies.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/glitch.cpp src/host/occlusion.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
 else()
   message(STATUS "bbhost: SDL3/Vulkan not found; headless only")
 endif()
@@ -751,6 +755,7 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/yebis/clear.cpp
   src/decomp/memory/game_memcpy.cpp
   src/decomp/memory/ez_copy.cpp
+  src/decomp/files/unpack.cpp
   src/decomp/sfx/ribbons.cpp
   src/decomp/sfx/step_gate.cpp
   src/decomp/sfx/node_update.cpp
@@ -764,10 +769,13 @@ set(BBHOST_DECOMP_SOURCES
   src/decomp/chr/chr_frame.cpp
   src/decomp/chr/replay_manipulator.cpp
   src/decomp/chr/chr_sync.cpp
+  src/decomp/chr/move_blend.cpp
   src/decomp/input/pad_vibration.cpp
 )
 target_sources(bbhost PRIVATE ${BBHOST_DECOMP_SOURCES})
 set_source_files_properties(${BBHOST_DECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "-fno-stack-protector;-ffp-contract=off")
+# The packed files' unpacker runs in a decomp leaf (src/decomp/files/unpack.cpp).
+set_source_files_properties(src/core/inflate_stream.cpp PROPERTIES COMPILE_OPTIONS "-fno-stack-protector")
 # The host lists record from decomp leaves, on the game's threads with the game's FS.
 set_source_files_properties(src/host/host_lists.cpp PROPERTIES COMPILE_OPTIONS "-fno-stack-protector")
 # Stage 4's census records from decomp leaves too (host/gxvk_lists.h).
@@ -990,6 +998,11 @@ if(UNIX)
     else()
       add_test(NAME ngx_bridge_test COMMAND ngx_bridge_test)
     endif()
+    # What AMD's library is told of a device's memory (host/ffx_memory.h).
+    add_executable(ffx_memory_test tests/ffx_memory_test.cpp)
+    target_include_directories(ffx_memory_test PRIVATE src)
+    target_link_libraries(ffx_memory_test PRIVATE Vulkan::Headers)
+    add_test(NAME ffx_memory_test COMMAND ffx_memory_test)
     # host/upscaler.cpp's FSR on Linux: bbhost's FidelityFX library beside
     # bbhost, alone and with the NGX bridge, and on a device it cannot run on.
     if(TARGET bbhost_fidelityfx_vk)
@@ -1408,6 +1421,10 @@ if(UNIX)
   add_executable(screen_pass_test tests/screen_pass_test.cpp)
   target_include_directories(screen_pass_test PRIVATE src)
   add_test(NAME screen_pass_test COMMAND screen_pass_test)
+  # Which brightnesses make that pass a copy of the picture, with mutants (host/screen_copy.h).
+  add_executable(screen_copy_test tests/screen_copy_test.cpp)
+  target_include_directories(screen_copy_test PRIVATE src)
+  add_test(NAME screen_copy_test COMMAND screen_copy_test)
   # The copy watch: its granules, then its ranges searched in halves (host/gxvk_watch.h).
   add_executable(gxvk_arena_test tests/gxvk_arena_test.cpp src/host/gxvk_arena.cpp)
   target_include_directories(gxvk_arena_test PRIVATE src)
@@ -1437,6 +1454,10 @@ if(UNIX)
   add_executable(memory_policy_test tests/memory_policy_test.cpp)
   target_include_directories(memory_policy_test PRIVATE src)
   add_test(NAME memory_policy_test COMMAND memory_policy_test)
+  # A start without a graphics card: how long it looks again, what it runs on in the end, what the player is told.
+  add_executable(gpu_search_test tests/gpu_search_test.cpp)
+  target_include_directories(gpu_search_test PRIVATE src)
+  add_test(NAME gpu_search_test COMMAND gpu_search_test)
   # Where a direct mapping goes when the kernel chooses its address: the view's blocks, the offset kept, the alignment.
   add_executable(dmem_place_test tests/dmem_place_test.cpp)
   target_include_directories(dmem_place_test PRIVATE src)
@@ -1575,6 +1596,11 @@ if(UNIX)
   add_executable(unread_maps_test tests/unread_maps_test.cpp)
   target_include_directories(unread_maps_test PRIVATE src)
   add_test(NAME unread_maps_test COMMAND unread_maps_test)
+  # The renderer's switches that settings turn (engine/renderer_switches.h), against a plain model of the rules.
+  add_executable(renderer_switches_test tests/renderer_switches_test.cpp)
+  target_include_directories(renderer_switches_test PRIVATE src)
+  target_link_libraries(renderer_switches_test PRIVATE Threads::Threads)
+  add_test(NAME renderer_switches_test COMMAND renderer_switches_test)
   # The scene's copy, left out of the views nobody reads it in (engine/scene_copy.h): the rule over views
   # recorded and played in every order, against a model of the texture's contents.
   add_executable(scene_copy_test tests/scene_copy_test.cpp src/engine/scene_copy.cpp)
@@ -1651,6 +1677,18 @@ if(UNIX)
   add_executable(paced_file_test tests/paced_file_test.cpp src/core/paced_file.cpp)
   target_include_directories(paced_file_test PRIVATE src)
   add_test(NAME paced_file_test COMMAND paced_file_test)
+  # The game's file calls (hle/fs.cpp): which file a path names under mods, plugins and the update, links, errors, and a read
+  # that waits for its drive holding up nobody else.
+  add_executable(fs_test tests/fs_test.cpp src/hle/fs.cpp src/core/portable.cpp)
+  target_include_directories(fs_test PRIVATE src include)
+  target_link_libraries(fs_test PRIVATE pthread)
+  add_test(NAME fs_test COMMAND fs_test)
+  # The unpacker of the game's packed files (core/inflate_stream.h) on streams made at random and on broken ones,
+  # its input and output each against a page that cannot be touched, with mutants.
+  add_executable(inflate_stream_test tests/inflate_stream_test.cpp)
+  target_include_directories(inflate_stream_test PRIVATE src tests)
+  target_compile_options(inflate_stream_test PRIVATE -fno-stack-protector)
+  add_test(NAME inflate_stream_test COMMAND inflate_stream_test)
   # The guest windows on Linux: reserved, mapped into and given back, not replaced where asked not to (core/linux_vm.h).
   add_executable(linux_vm_test tests/linux_vm_test.cpp src/core/linux_vm.cpp)
   target_include_directories(linux_vm_test PRIVATE src)
@@ -1690,6 +1728,41 @@ if(UNIX)
   target_include_directories(heap_router_test PRIVATE src tests)
   add_test(NAME heap_router_test COMMAND heap_router_test)
   set_tests_properties(heap_router_test PROPERTIES SKIP_RETURN_CODE 77)
+  # The player's last safe place as far back at every frame rate as at 30 (engine/safe_place.h): the in-game update's
+  # own code with ours in place. Skips without the eboot.
+  add_executable(safe_place_test tests/safe_place_test.cpp)
+  target_link_libraries(safe_place_test PRIVATE eboot_kit pthread)
+  target_include_directories(safe_place_test PRIVATE src tests)
+  add_test(NAME safe_place_test COMMAND safe_place_test)
+  set_tests_properties(safe_place_test PROPERTIES SKIP_RETURN_CODE 77)
+  # A map block's parts, 20 a frame in play and all at once on a loading screen (engine/map_parts.h): the game's own walk
+  # of them with ours in place. Skips without the eboot.
+  add_executable(map_parts_test tests/map_parts_test.cpp)
+  target_link_libraries(map_parts_test PRIVATE eboot_kit pthread)
+  target_include_directories(map_parts_test PRIVATE src tests)
+  add_test(NAME map_parts_test COMMAND map_parts_test)
+  set_tests_properties(map_parts_test PROPERTIES SKIP_RETURN_CODE 77)
+  # The wait between an old area and a new one, counted in frames on a loading screen (engine/area_wait.h): the world's
+  # own update with ours in place. Skips without the eboot.
+  add_executable(area_wait_test tests/area_wait_test.cpp)
+  target_link_libraries(area_wait_test PRIVATE eboot_kit pthread)
+  target_include_directories(area_wait_test PRIVATE src tests)
+  add_test(NAME area_wait_test COMMAND area_wait_test)
+  set_tests_properties(area_wait_test PROPERTIES SKIP_RETURN_CODE 77)
+  # An area's lights straight up or down, and all of them over many frames (engine/light_angles.h): every place of the
+  # game's inline arcsine, its own code against ours, and the light set's update. Skips without the eboot.
+  add_executable(light_angles_test tests/light_angles_test.cpp)
+  target_link_libraries(light_angles_test PRIVATE eboot_kit pthread)
+  target_include_directories(light_angles_test PRIVATE src tests)
+  add_test(NAME light_angles_test COMMAND light_angles_test)
+  set_tests_properties(light_angles_test PROPERTIES SKIP_RETURN_CODE 77)
+  # A navigation mesh's changed faces, their tables grown while other characters read them (engine/nav_faces.h): the
+  # game's own growth and its own readers, with ours in place and without. Skips without the eboot.
+  add_executable(nav_faces_test tests/nav_faces_test.cpp)
+  target_link_libraries(nav_faces_test PRIVATE eboot_kit pthread)
+  target_include_directories(nav_faces_test PRIVATE src tests)
+  add_test(NAME nav_faces_test COMMAND nav_faces_test)
+  set_tests_properties(nav_faces_test PROPERTIES SKIP_RETURN_CODE 77)
   if(QEMU_X86_64)
     add_test(NAME legacy_cpu_sites_test_ivybridge COMMAND ${QEMU_X86_64} -cpu IvyBridge $<TARGET_FILE:legacy_cpu_sites_test>)
     set_tests_properties(legacy_cpu_sites_test_ivybridge PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600
@@ -1711,6 +1784,7 @@ if(UNIX)
   bbhost_decomp_test(follow_camera SOURCES src/decomp/camera/follow_camera.cpp src/engine/mouse_camera_stubs.cpp ARGS 2000)
   bbhost_decomp_test(sfx_ribbons SOURCES src/core/write_watch.cpp)
   bbhost_decomp_test(sfx_step_gate SOURCES src/decomp/sfx/node_update.cpp src/decomp/sfx/node_emit.cpp)
+  bbhost_decomp_test(sfx_particle_kicks SOURCES src/decomp/sfx/node_update.cpp src/decomp/sfx/node_emit.cpp)
   bbhost_decomp_test(sfx_node_update SOURCES src/decomp/sfx/node_emit.cpp)
   bbhost_decomp_test(sfx_node_emit)
   bbhost_decomp_test(sfx_emission_clock SOURCES src/decomp/sfx/node_emit.cpp)
@@ -1755,7 +1829,9 @@ if(UNIX)
   bbhost_decomp_test(chr_frame)
   bbhost_decomp_test(chr_replay_manipulator)
   bbhost_decomp_test(chr_sync)
+  bbhost_decomp_test(chr_move_blend)
   bbhost_decomp_test(pad_vibration)
+  bbhost_decomp_test(files_unpack SOURCES src/core/inflate_stream.cpp src/core/write_watch.cpp)
   # Stage 4b.5's list programs without the game, a walk compared with them, with mutants (tests/gxvk_list_token_test.cpp).
   add_executable(gxvk_list_token_test tests/gxvk_list_token_test.cpp src/host/host_lists.cpp src/host/gxvk_lists_leaf.cpp src/core/portable.cpp)
   target_include_directories(gxvk_list_token_test PRIVATE src include)
@@ -2074,7 +2150,8 @@ if(UNIX)
   # An older options file read and written back by bbhost itself
   # (host/options.h host_options_selftest), in a folder of its own: Character
   # motion's Velocity map, Off's name until 2026-11-10, reads as Off and is
-  # written back as Off.
+  # written back as Off, and the Native frame clock's Off of the time it was
+  # the default reads as On.
   add_test(NAME options_file_test COMMAND bbhost --options-selftest ${CMAKE_BINARY_DIR}/options-selftest)
   set_tests_properties(options_file_test PROPERTIES TIMEOUT 60)
   add_executable(gcn_wave_test tests/gcn_wave_test.cpp)
@@ -2169,6 +2246,14 @@ if(UNIX)
     target_include_directories(draw_runs_test PRIVATE src)
     target_link_libraries(draw_runs_test PRIVATE ${SPIRV_TOOLS_LIB} Threads::Threads)
     add_test(NAME draw_runs_test COMMAND draw_runs_test)
+    # Which walls may be drawn first by their depth (host/depth_first.h): both orders drawn pixel by pixel.
+    add_executable(depth_first_test tests/depth_first_test.cpp)
+    target_include_directories(depth_first_test PRIVATE src)
+    add_test(NAME depth_first_test COMMAND depth_first_test)
+    # Whether a graphics card is what the frame rate waits for (host/card_limit.h): cards and processors of any speed acted out.
+    add_executable(card_limit_test tests/card_limit_test.cpp)
+    target_include_directories(card_limit_test PRIVATE src)
+    add_test(NAME card_limit_test COMMAND card_limit_test)
     # A pixel shader given the colour of the copy drawn before it (host/merge_draws.h).
     add_executable(merge_draws_test tests/merge_draws_test.cpp src/host/merge_draws.cpp)
     target_include_directories(merge_draws_test PRIVATE src)

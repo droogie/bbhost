@@ -33,9 +33,9 @@ struct HostSettings {
     // Discord Rich Presence (host/discord_presence.h).
     bool discord_presence = true;
     int frame_cap = 30;   // the game's frame rate (engine/frame_rate.h): 10 to 960; 0 is Display-Limited (the display's rate)
-    // The Native frame clock (experimental, off): read once as the game starts
+    // The Native frame clock: read once as the game starts
     // (engine/frame_rate.cpp, config_frame_clock; BBHOST_FRAME_CLOCK=0|1 wins).
-    bool frame_clock = false;
+    bool frame_clock = true;
     // Effect timing's choice as the frame rate reads it: "smooth", "30", "auto"
     // or "fps" (core/config.h's config_effect_timing), read once as the game
     // starts; null until the options are loaded.
@@ -102,6 +102,8 @@ struct HostSettings {
     bool depth_of_field = true;
     bool chromatic_aberration = true;
     bool vignette = true;
+    bool light_shafts = true;   // YEBIS's beams of light where the area has them on
+    bool skin_lighting = true;  // the light on skin spread under it (the renderer's SSS)
     float bloom = 1.0f;         // 1.0 the area's own glare, 0 none
     float saturation = 1.0f;    // 1.0 the area's own, 0 black and white, 2 twice
     float fog = 1.0f;           // 1.0 the area's own opacities, 0 clear
@@ -144,10 +146,13 @@ struct HostSettings {
     // HD motion blur (engine/patch_manifest.cpp's hd-motion-blur, read once as
     // the game starts): motion blur's velocity map and the depth it blurs
     // with at a share of the render size - 0 a quarter, 1 half (the game's
-    // own), 2 full - in place of the performance patch's 640x360, and the
-    // camera blur on.
+    // own), 2 full - and the camera blur on.
     bool hd_motion_blur = false;
     int hd_motion_blur_res = 2;
+    // Colour precision, the lit scene's format (engine/patch_manifest.cpp's
+    // scene-colour): 0 Auto, 1 Full (16 bits a channel, the game's own), 2
+    // Reduced (11, 11 and 10).
+    int colour_precision = 0;
     // The temporal upscaler (host/upscaler.h): 0 off, 1 DLSS, 2 FSR (4 where
     // it can run), 3 FSR 3, 4 TAA (bbhost's own, at the Resolution's size); and its quality, 0 native AA (DLAA, FSR native
     // AA), 1 Quality, 2 Balanced, 3 Performance. Follow the settings live.

@@ -48,10 +48,11 @@
 // its segment keyed by its own first item. So a task-stealing run is cut at
 // run time into pieces of a grain, its last one to two grains. The execute
 // takes the byte from the graphics manager's +0x78bd (its sixth argument,
-// 0x26b0e1c), which the game's constructor clears and the Performance Patch
-// (Perf Increase), on by default, sets (0x2695d04): with it every run the
-// table cuts is one such job - 3e/04, 98 to 190 items, at a grain of 10 to 15
-// - and the cut's two entries act through the grain they give.
+// 0x26b0e1c), which the game's constructor clears and bbhost has it set
+// (engine/graphics_patch.cpp task_stealing_install; BBHOST_TASK_STEALING=0:
+// not): with it every run the table cuts is one such job - 3e/04, 98 to 190
+// items, at a grain of 10 to 15 - and the cut's two entries act through the
+// grain they give.
 //
 // The cut (BBHOST_RQ_SPLIT; unset, on while the frame rate's limit is above
 // 60, at 90, 120 or uncapped but for V-Sync on a 60 Hz display, and off at 60

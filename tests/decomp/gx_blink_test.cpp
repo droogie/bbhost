@@ -1,7 +1,7 @@
 // The GX lights' blink (decomp/gx/blink.cpp) against the game's own update,
-// sub_12a25f0, in the loaded eboot - the effects' schedule (engine/
-// sfx_schedule.h) saying which frames take a whole step, as the frame-rate code
-// has it:
+// sub_12a25f0, in the loaded eboot - the schedule of whole 1/30 s (engine/
+// sfx_schedule.h) saying which frames take a whole step, told before each
+// update as the frame-rate code tells it (decomp_gx_blink_frame):
 //   - at 30, where every frame takes a whole step: every update the game's,
 //     bit for bit, over the Grand Cathedral's lights (its torches and braziers,
 //     the effects' light modules) and over fuzzed blinks (zeros, denormals,
@@ -51,14 +51,8 @@ int g_blink_mutant = 0;
 #include <vector>
 
 namespace {
-bool g_between = false;
-}  // namespace
 
-// What the frame-rate code last told the step gate (decomp/sfx/step_gate.h).
-bool decomp_sfx_between_steps() { return g_between; }
-
-namespace {
-
+bool g_between = false;  // the frame about to run falls between whole 1/30 s steps
 bool g_quiet = false;
 int g_fail = 0;
 
@@ -83,8 +77,10 @@ bool same(const Blink& x, const Blink& y) { return std::memcmp(x.b, y.b, kBlinkB
 
 BlinkUpdate g_game = nullptr;
 
-// The game's update on x, and ours on y, from the same blink; whether ours held.
+// The game's update on x, and ours on y, from the same blink, the frame told as
+// g_between has it; whether ours held.
 bool both(Blink& game, Blink& ours, float step) {
+    decomp_gx_blink_frame(g_between);
     g_game(game.at(), step);
     const u64 before = g_held.load();
     blink_update(ours.at(), step);
@@ -484,7 +480,7 @@ int main() {
     }
     g_game = eboot_kit::fn<BlinkUpdate>(kBlinkUpdate);
     g_game_blink = eboot_kit::at(kBlinkUpdate);
-    std::printf("decomp_gx_blink: the GX lights' blink, its cycles begun on whole effect steps\n");
+    std::printf("decomp_gx_blink: the GX lights' blink, its cycles begun on whole 1/30 s of game time\n");
     const int fails = run_all(600.0, 200000);
     // the mutants' runs, shorter: without a mutant they pass
     g_quiet = true;

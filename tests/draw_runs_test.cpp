@@ -253,15 +253,15 @@ void place(Rng& g, const Mesh& m, Constants& c) {
     const float projection[16] = {n * wide, 0, s * wide, g.in(-0.01f, 0.01f), 0, high, 0, 0, -s * 0.99f, 0, n * 0.99f, -0.1f, -s, 0, n, 0};
     for (u32 j = 0; j < 16; ++j) put(c.bytes[kView], kProjection + j, projection[j]);
 }
-// The sides of the screen a vertex lies past, its index at that dword.
-unsigned past(const Constants& c, const Vertex& v, u32 index_at) {
+// Where a vertex goes, its index at that dword.
+void clip_of(const Constants& c, const Vertex& v, u32 index_at, double clip[4]) {
     const auto f = [&](u32 buffer, std::size_t at) {
         float r;
         std::memcpy(&r, &c.bytes[buffer].at(at), 4);
         return static_cast<double>(r);
     };
     const std::size_t row = (std::size_t{c.bytes[kIndex][index_at]} + v.part) * 12;
-    double world[3], clip[4];
+    double world[3];
     for (u32 i = 0; i < 3; ++i) {
         world[i] = f(kPalette, row + i * 4 + 3) - f(kView, kCamera + i);
         for (u32 j = 0; j < 3; ++j) world[i] += f(kPalette, row + i * 4 + j) * static_cast<double>(v.at[j]);
@@ -270,6 +270,14 @@ unsigned past(const Constants& c, const Vertex& v, u32 index_at) {
         clip[i] = f(kView, kProjection + i * 4 + 3);
         for (u32 j = 0; j < 3; ++j) clip[i] += f(kView, kProjection + i * 4 + j) * world[j];
     }
+}
+// The sides of the screen it lies past, each as far out as the draw's planes have it (vertex_affine::kEdge). What is on the screen
+// has a w above 0 and lies inside all four, so a triangle with its three corners past one of them is not on it - also with a
+// corner behind the eye, for which the margin counts the other way round: there it need not be past the screen's own side.
+unsigned past(const Constants& c, const Vertex& v, u32 index_at) {
+    double clip[4];
+    clip_of(c, v, index_at, clip);
+    clip[3] *= 1 + 1.0 / 256;
     return (clip[0] < -clip[3] ? 1u : 0u) | (clip[0] > clip[3] ? 2u : 0u) | (clip[1] < -clip[3] ? 4u : 0u) | (clip[1] > clip[3] ? 8u : 0u);
 }
 // Whether every triangle that `ranges` leave out lies past a side; how many those are. The ranges come as one draw of them all
@@ -344,12 +352,89 @@ void put_constants(Rng& g, Setup& s, Constants& kept) {
 struct Sums {
     u64 asked = 0, triangles = 0, cut = 0, nothing = 0, left_out = 0, ranges = 0, all = 0;
     u64 several = 0, apart = 0;  // cut draws of more than one instance; those whose instances kept different parts
+    u64 walls = 0, wall_ranges = 0, wall_triangles = 0;  // draws with walls, and what they have
+    u64 surely = 0, surely_not = 0;                      // runs well over what it takes to be one, and well under
 };
+// Its walls, against what its triangles fill of the screen, one by one, with each instance's own constants.
+void walls(const Mesh& m, const Setup& s, const draw_runs::Cut& out, bool some, Sums& n) {
+    if (!(s.draw.wall > 0)) {
+        CHECK(out.front.empty());
+        return;
+    }
+    const u32 runs = (m.count / 3 + mesh_runs::kRun - 1) / mesh_runs::kRun;
+    const auto marked = [&](const std::vector<mesh_runs::Range>& ranges, u32 more) {
+        std::vector<bool> is(std::size_t{runs} * m.instances);
+        const mesh_runs::Range* last = nullptr;
+        for (const mesh_runs::Range& r : ranges) {
+            CHECK(r.base == m.expected.base && r.count && r.first % (3 * mesh_runs::kRun) == 0 && r.first + r.count <= m.count && r.instance < m.instances);
+            CHECK(!last || r.instance > last->instance || (r.instance == last->instance && r.first >= last->first + last->count + more));
+            last = &r;
+            for (u32 k = r.first; k < r.first + r.count; k += 3 * mesh_runs::kRun) is[std::size_t{runs} * r.instance + k / (3 * mesh_runs::kRun)] = true;
+        }
+        return is;
+    };
+    const std::vector<bool> kept = marked(out.ranges, 1), wall = marked(out.front, 1);
+    n.walls += !out.front.empty();
+    n.wall_ranges += out.front.size();
+    for (const mesh_runs::Range& r : out.front) n.wall_triangles += r.count / 3;
+    for (u32 i = 0; i < m.instances; ++i) {
+        for (u32 run = 0; run < runs; ++run) {
+            const std::size_t at = std::size_t{runs} * i + run;
+            CHECK(!wall[at] || !some || kept[at]);  // (one that is left out hides nothing)
+            if (some && !kept[at]) continue;
+            const u32 first = run * 3 * mesh_runs::kRun, end = std::min(m.count, first + 3 * mesh_runs::kRun);
+            struct Part {
+                double sum = 0, low[3] = {1e30, 1e30, 1e30}, high[3] = {-1e30, -1e30, -1e30};
+            };
+            std::map<u32, Part> parts;
+            for (u32 k = first; k < end; k += 3) {
+                double c[3][4];
+                Vertex v[3];
+                for (u32 j = 0; j < 3; ++j) {
+                    v[j] = vertex_of(m, k + j);
+                    clip_of(s.now, v[j], kIndexAt + i * m.step, c[j]);
+                    Part& p = parts[v[j].part];
+                    for (int a = 0; a < 3; ++a) p.low[a] = std::min<double>(p.low[a], v[j].at[a]), p.high[a] = std::max<double>(p.high[a], v[j].at[a]);
+                }
+                if (v[0].part != v[1].part || v[0].part != v[2].part) continue;
+                // -1/2 of the sum of x y' - x' y over its sides, in pixels, times its three w's.
+                parts[v[0].part].sum -= double{s.draw.screen.width} * s.draw.screen.height / 8 *
+                                        (c[0][0] * (c[1][1] * c[2][3] - c[2][1] * c[1][3]) - c[1][0] * (c[0][1] * c[2][3] - c[2][1] * c[0][3]) +
+                                         c[2][0] * (c[0][1] * c[1][3] - c[1][1] * c[0][3]));
+            }
+            // Each part's as large as if it all stood in the middle of the part's box, no nearer than half of what the box reaches over.
+            double filled = 0;
+            for (const auto& [part, p] : parts) {
+                Vertex v = {{}, part};
+                double c[4], w = 0, reach = 0;
+                for (int a = 0; a < 3; ++a) v.at[a] = static_cast<float>((p.low[a] + p.high[a]) / 2);
+                clip_of(s.now, v, kIndexAt + i * m.step, c);
+                w = c[3];
+                for (int a = 0; a < 3; ++a) {
+                    Vertex far = v;
+                    far.at[a] = static_cast<float>(p.high[a]);
+                    clip_of(s.now, far, kIndexAt + i * m.step, c);
+                    reach += std::fabs(c[3] - w);
+                }
+                w = std::max(w, reach);
+                if (p.sum > 0 ? s.draw.screen.positive : s.draw.screen.negative) filled += std::fabs(p.sum) / (w * w * w);
+            }
+            const double wanted = double{s.draw.wall} * ((end - first) / 3);
+            const bool surely = filled > wanted * 1.01, surely_not = filled < wanted * 0.99;
+            CHECK(!surely || wall[at]);
+            CHECK(!surely_not || !wall[at]);
+            n.surely += surely;
+            n.surely_not += surely_not;
+        }
+    }
+}
 void one(const Mesh& m, Setup& s, Sums& n) {
     draw_runs::Cut out;
     out.ranges.push_back({7, 7, 7});
+    out.front.push_back({7, 7, 7, 7});
     out.homes = 77;
     const bool some = draw_runs::cut(s.draw, out);
+    walls(m, s, out, some, n);
     ++n.asked;
     n.triangles += u64{m.count / 3} * m.instances;
     if (!some) {
@@ -395,6 +480,14 @@ Sums many(u32 seed, int rounds) {
             build(g, *m, 300 + g.below(4000));
         }
         name(s, *m);
+        if (g.below(4)) {
+            s.draw.wall = std::exp(g.in(-2, 5));
+            s.draw.screen.width = g.in(640, 3840) * (g.below(4) ? 1.0f : -1.0f);
+            s.draw.screen.height = g.in(480, 2160) * (g.below(2) ? 1.0f : -1.0f);
+            const u32 sides = g.below(5);
+            s.draw.screen.positive = sides != 1;
+            s.draw.screen.negative = sides != 2;
+        }
         if (g.below(3) || round % 10 == 0) place(g, *m, s.now);
         put_constants(g, s, kept);
         homes += s.homes;
@@ -432,8 +525,12 @@ template <class F> void expect(std::uint64_t draw_runs::Counts::*why, const Setu
     const draw_runs::Counts before = draw_runs::counts();
     draw_runs::Cut out;
     out.ranges.push_back({7, 7, 7});
+    out.front.push_back({7, 7, 7, 7});
     out.homes = 77;
-    CHECK(!draw_runs::cut(x.draw, out) && out.ranges.empty() && !out.homes);
+    x.draw.wall = 1e-9f;  // (all that can be told of it would be wall)
+    x.draw.screen.width = 1280, x.draw.screen.height = 800;
+    x.draw.screen.positive = x.draw.screen.negative = true;
+    CHECK(!draw_runs::cut(x.draw, out) && out.ranges.empty() && out.front.empty() && !out.homes);
     const draw_runs::Counts after = draw_runs::counts();
     u64 others = 0;
     for (const auto k : {&draw_runs::Counts::cut, &draw_runs::Counts::nothing, &draw_runs::Counts::all, &draw_runs::Counts::recipe,
@@ -441,7 +538,7 @@ template <class F> void expect(std::uint64_t draw_runs::Counts::*why, const Setu
                          &draw_runs::Counts::numbers})
         if (k != why) others += after.*k - before.*k;
     CHECK(after.*why == before.*why + 1 && !others && after.asked == before.asked + 1 && after.left_out == before.left_out &&
-          after.ranges == before.ranges);
+          after.ranges == before.ranges && after.walls == before.walls && after.wall_ranges == before.wall_ranges && after.wall_triangles == before.wall_triangles);
     // (Its triangles among those without a recipe, or among the others that could not be told.)
     const u64 triangles = u64{x.draw.count / 3} * x.draw.instances, unread = why == &draw_runs::Counts::recipe ? triangles : 0;
     CHECK(after.triangles == before.triangles + triangles && after.unread == before.unread + unread &&
@@ -638,25 +735,30 @@ void pieces() {
         std::memcpy(&s.now.bytes[kView][kProjection], view, sizeof view);
         for (const u32 k : {kIndex, kPalette, kView})
             s.sources[k] = {draw_runs::Source::kMemory, static_cast<u32>(s.now.bytes[k].size() * 4), 0, reinterpret_cast<std::uintptr_t>(s.now.bytes[k].data())};
+        s.draw.wall = 4;
+        s.draw.screen.width = 1280, s.draw.screen.height = 800;
+        s.draw.screen.positive = s.draw.screen.negative = true;
         draw_runs::Cut out;
         const bool some = draw_runs::cut(s.draw, out);
         CHECK(some == (runs * instances == 2048) && out.ranges.size() == (some ? 1024u : 0u));
+        CHECK(out.front.size() == out.ranges.size() && !std::memcmp(out.front.data(), out.ranges.data(), out.ranges.size() * sizeof(mesh_runs::Range)));
         for (std::size_t k = 0; k < out.ranges.size(); ++k) CHECK(out.ranges[k].instance == k / (runs / 2) && out.ranges[k].first == k % (runs / 2) * 6 * mesh_runs::kRun);
     }
 }
 
-// Who cuts the meshes: the switch on any device, and without it a smaller integrated GPU under Linux that can draw what is left
-// of one in one call.
+// Who cuts the meshes: the switch on any device, and without it an integrated GPU, and a graphics card while it is the limit.
 void modes() {
     using draw_runs::mode_for;
-    for (u32 k = 0; k < 8; ++k) {
-        const bool small = k & 1, windows = k & 2, one_call = k & 4;
-        CHECK(mode_for("0", small, windows, one_call) == 0);
-        CHECK(mode_for("1", small, windows, one_call) == 1);
-        CHECK(mode_for("2", small, windows, one_call) == 2);
-        CHECK(mode_for("x", small, windows, one_call) == 0);
-        const int unset = small && !windows && one_call ? 1 : 0;
-        CHECK(mode_for(nullptr, small, windows, one_call) == unset && mode_for("", small, windows, one_call) == unset);
+    for (const bool integrated : {false, true}) {
+        const bool card = !integrated;
+        CHECK(mode_for("0", integrated, card) == 0 && mode_for("0", false, false) == 0);
+        CHECK(mode_for("1", integrated, card) == 1 && mode_for("1", false, false) == 1);
+        CHECK(mode_for("2", integrated, card) == 2 && mode_for("2", false, false) == 2);
+        CHECK(mode_for("x", integrated, card) == 0);
+        for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
+            CHECK(mode_for(unset, integrated, card) == (integrated ? 1 : draw_runs::kByLimit));
+            CHECK(mode_for(unset, false, false) == 0);  // (a software driver)
+        }
     }
 }
 
@@ -683,11 +785,18 @@ int main() {
         all.all += x.all;
         all.several += x.several;
         all.apart += x.apart;
+        all.walls += x.walls;
+        all.wall_ranges += x.wall_ranges;
+        all.wall_triangles += x.wall_triangles;
+        all.surely += x.surely;
+        all.surely_not += x.surely_not;
     }
     const draw_runs::Counts after = draw_runs::counts();
     CHECK(after.asked - before.asked == all.asked && after.triangles - before.triangles == all.triangles);
     CHECK(after.cut - before.cut == all.cut && after.nothing - before.nothing == all.nothing && after.all - before.all == all.all);
     CHECK(after.left_out - before.left_out == all.left_out && after.ranges - before.ranges == all.ranges);
+    CHECK(after.walls - before.walls == all.walls && after.wall_ranges - before.wall_ranges == all.wall_ranges && after.wall_triangles - before.wall_triangles == all.wall_triangles);
+    CHECK(all.walls > 1000 && all.surely > 1000 && all.surely_not > 1000);
     CHECK(after.unread == before.unread && after.untold == before.untold);  // (all of these could be told)
     CHECK(all.cut > 1000 && all.nothing > 500 && all.all > 100 && all.several > 500 && all.apart > 300);  // (each often enough to have been tried)
     CHECK(draw_runs::report().find(" cut (") != std::string::npos);
@@ -698,6 +807,9 @@ int main() {
                 static_cast<unsigned long long>(all.apart), static_cast<unsigned long long>(all.nothing),
                 static_cast<unsigned long long>(all.all), static_cast<unsigned long long>(all.left_out),
                 static_cast<unsigned long long>(all.triangles));
+    std::printf("draw_runs_test: walls in %llu draws, %llu ranges of %llu triangles; %llu runs well over what it takes and %llu well under\n",
+                static_cast<unsigned long long>(all.walls), static_cast<unsigned long long>(all.wall_ranges), static_cast<unsigned long long>(all.wall_triangles),
+                static_cast<unsigned long long>(all.surely), static_cast<unsigned long long>(all.surely_not));
     if (g_failures) {
         std::fprintf(stderr, "draw_runs_test: %d checks failed\n", g_failures.load());
         return 1;

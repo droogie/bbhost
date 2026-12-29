@@ -156,6 +156,8 @@ struct GxDrawObjects {
     std::uint32_t call_frame = 0;  // the number of the game's frame the GX method was called in (hle_gnm_call_frame)
     // A plugin's draw restyled into the G-buffer (kGxDrawGbuffer, API 19).
     bool gbuffer = false;
+    // The frame's last pass with a brightness that leaves every value as it is (host/screen_copy.h): it copies the picture.
+    bool screen_copy = false;
     // Stage 7 (host/mw_native.h): a middleware draw's objects - its library's
     // own, not GX's (mw_native::kYebis, kScaleform) - drawn from GX records
     // built from them.
@@ -314,6 +316,11 @@ bool host_gpu_init(const char* const* instance_exts, std::uint32_t n_exts, bool 
 // True when a Vulkan device with the required features is available;
 // initialises it (headless) on first use.
 bool host_gpu_available();
+// Why there is none, for the player: what is wrong and what to do about it
+// (host/gpu_search.h). Empty before the first try, with a device, and with
+// BBHOST_GPU=0.
+std::string host_gpu_failure();
+bool host_gpu_off();  // BBHOST_GPU=0: none wanted
 // The device was lost (VK_ERROR_DEVICE_LOST: the GPU hung and the system reset
 // it). Nothing will be drawn again this run; the window's loop tells the
 // player and closes.
@@ -513,6 +520,11 @@ bool host_gpu_recorder_ns(std::uint64_t* replay_ns, std::uint64_t* spin_ns);
 // The main loop's frame limiter, once a frame (engine/frame_rate.cpp): how long it waited, the rate it held the frame to
 // and whether a loading screen is up - the recorder's rest at a frame cap (host/recorder_rest.h, BBHOST_RECORDER_REST).
 void host_gpu_recorder_paced(std::uint64_t wait_ns, float cap_fps, bool loading);
+// And whether frames are generated between the game's: what a graphics card is spared while it is the limit
+// (host/card_limit.h).
+void host_gpu_frame_paced(std::uint64_t wait_ns, bool loading, bool generating);
+// In how many frames it was, in the run so far (`all`) or since the last time; empty where nothing goes by it.
+std::string host_gpu_card_limit_report(bool all);
 // A test's (engine/frame_rate.cpp BBHOST_STEADY_AB with BBHOST_AB_WHAT=recorder_rest): the recorder rests always (1),
 // never (0), or by its rule again (-1), from the next frame paced.
 void host_gpu_recorder_test_rest(int rest);
@@ -845,7 +857,11 @@ std::string host_gpu_post_tiles_report(bool all);
 std::string host_gpu_glow_regions_report(bool all);  // BBHOST_GLOW_REGIONS: the same for the glow
 std::string host_gpu_merge_draws_report();           // BBHOST_MERGE_DRAWS: the same for the depth of field's picture, in the run so far
 std::string host_gpu_grading_table_report();         // BBHOST_GRADING_TABLE: the same for the colour grading's table
+std::string host_gpu_walls_first_report();             // BBHOST_DEPTH_FIRST: how often the walls went first, in the run so far
 std::string host_gpu_motion_tiles_report(bool all);  // BBHOST_MOTION_TILES: how the motion blur was drawn, as the first two
+int host_gpu_screen_copy_mode();                     // BBHOST_SCREEN_COPY: screen_copy::Mode (host/screen_copy.h)
+int host_gpu_screen_copy_mutant();                   // BBHOST_SCREEN_COPY_MUTANT=1 (checks): half the pass is drawn, which compare must see
+std::string host_gpu_screen_copy_report();           // how often the last pass was left undrawn, in the run so far; empty with none
 // The texture image heap's blocks and use (gpu.cpp).
 std::string host_gpu_image_heap_report();
 // The 5-second report's resource lines (host/textures.cpp

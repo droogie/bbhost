@@ -4,22 +4,27 @@
 // (engine/frame_rate.cpp). Its each_frame publishes it once a frame, before
 // the game's frame runs, at every converted rate: the game's task step - the
 // measured frame time clamped to [target, 1/30], the game's own rule (a long
-// frame slows the game, it never jumps), times a plugin's time scale.
-//
-// The Native frame clock setting turns it on (F10, the setup window;
-// bbhost.toml's [video] frame_clock its default; BBHOST_FRAME_CLOCK=0|1 over
-// both - core/config.h's config_frame_clock), experimental and off by default:
-// what the frame-rate code would otherwise convert once, for the rate chosen
-// at start, it converts from this clock every frame instead, so a frame of any
-// length - a rate the PC does not hold, a variable refresh rate, a dip - is
-// converted as the frame it is. Off, nothing publishes or reads it, and the
-// frame-rate code works as it does without it. Each reader says so where it
-// reads it.
+// frame slows the game, it never jumps), times a plugin's time scale. What
+// counts game time - the replay ghosts, the character sync, the ragdolls'
+// drive, YEBIS's elapsed time, the moves' fades, the last safe place - goes by
+// it, so a frame of any length - a rate the PC does not hold, a variable
+// refresh rate, a dip - counts as the frame it is. Each reader says so where
+// it reads it.
 //
 // At the game's own 30 nothing publishes, and the clock holds the game's 1/30:
-// whatever converts a value by it gets the game's own value back there. With
-// the switch off it is published at a converted rate all the same for what
-// counts game time by default (publishing(), below).
+// whatever converts a value by it gets the game's own value back there.
+//
+// The Native frame clock setting (F9, the setup window; bbhost.toml's [video]
+// frame_clock its default; BBHOST_FRAME_CLOCK=0|1 over both - core/config.h's
+// config_frame_clock) is on by default and decides two things beside that:
+//   - on a loading screen, whose frames run as fast as the PC makes them, the
+//     values that follow the frame's seconds take the step itself; off, at
+//     least the rate's own frame (engine/frame_rate.cpp, each_frame);
+//   - the decomps among those readers are in place at the game's own 30 too,
+//     where each leaves everything to the game's function, so a game started
+//     at 30 goes over whole when another rate is chosen while it runs; off,
+//     they are in place where the start was at a converted rate, and such a
+//     change takes the rate's values at start for them.
 //
 // Plain atomics, read relaxed and defined here: decomp leaves read it on the
 // game's threads (no host thread-locals, no libm), and the eboot kit's tests
@@ -47,12 +52,9 @@ inline constexpr float kThirtieth = std::bit_cast<float>(kThirtiethBits);
 // BBHOST_FRAME_CLOCK) before the decomps are added, which ask it.
 inline std::atomic<bool> g_on{false};
 // Whether the frame-time manager publishes the clock every frame although the
-// switch is off: at a converted rate, for what counts game time by default -
-// the replay ghosts and the local player's character sync
-// (decomp/chr/replay_manipulator.cpp, decomp/chr/chr_sync.cpp; their own
-// switches, BBHOST_REPLAY_STEP=0 and BBHOST_CHR_SYNC_STEP=0, turn them off).
-// Publishing alone converts nothing: everything else that reads the clock
-// asks on(). Set by frame_rate_install, before the decomps are added.
+// setting is off: at a converted rate, for what counts game time (each has a
+// switch of its own, engine/frame_rate.cpp's kHandedOver and
+// kCountsHandedOver). Set by frame_rate_install, before the decomps are added.
 inline std::atomic<bool> g_publishing{false};
 // This frame's step in game seconds.
 inline std::atomic<float> g_dt{kThirtieth};

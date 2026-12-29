@@ -20,6 +20,7 @@
 #include "host/gpu_catch_up.h"
 #include "host/gpu_internal.h"
 #include "host/gpu_markers.h"
+#include "host/gpu_search.h"
 #include "host/grading_table.h"
 #include "host/gxvk.h"
 #include "host/gxvk_table.h"
@@ -275,7 +276,7 @@ std::uint64_t poll_slack(std::uint64_t timeout_ns) { return timeout_ns <= kPollS
 // QueueGuard. A failed submission is passed back (g_sub_failed) and handled on
 // the command processor as before: no more GPU execution.
 struct SubmitJob {
-    VkCommandBuffer cmds[2] = {};
+    VkCommandBuffer cmds[stream::kMostCmds] = {};
     std::uint32_t ncmds = 0;
     VkSemaphore wait = VK_NULL_HANDLE;
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -383,6 +384,7 @@ void submit_job_now(const SubmitJob& job) {
         si.pSignalSemaphores = &job.signal;
     }
     tl.add(si, job.serial);
+    if (job.serial != ~0ull) card_limit_submits(g_stream_submitted.load(std::memory_order_relaxed));
     VkResult r;
     {
         slow_calls::Scope timed(kSubmitLockSite);
@@ -440,14 +442,14 @@ const std::uint64_t g_test_gpu_delay_ns = [] {
 // Written by the submission thread only (relaxed stores), read by the report.
 std::atomic<std::uint64_t> g_sub_jobs_done{0}, g_sub_queue_submits{0}, g_sub_jobs_merged{0}, g_sub_fence_submits{0};
 
-bool merge_candidate(const SubmitJob& j) { return j.serial != ~0ull && !j.foreign && !j.signal && j.ncmds <= 2; }
+bool merge_candidate(const SubmitJob& j) { return j.serial != ~0ull && !j.foreign && !j.signal; }
 
 void add_relaxed_counter(std::atomic<std::uint64_t>& c, std::uint64_t n = 1) { c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed); }
 
 // Jobs [0, n) of `jobs` (n >= 2, every one a merge candidate, only the first
 // waiting on a semaphore) as one queue submission.
 void submit_jobs_merged(const SubmitJob* jobs, std::uint32_t n) {
-    VkCommandBuffer cmds[2 * 16];
+    VkCommandBuffer cmds[stream::kMostCmds * 16];
     std::uint32_t ncmds = 0, items = 0;
     for (std::uint32_t i = 0; i < n; ++i) {
         for (std::uint32_t k = 0; k < jobs[i].ncmds; ++k) cmds[ncmds++] = jobs[i].cmds[k];
@@ -473,6 +475,7 @@ void submit_jobs_merged(const SubmitJob* jobs, std::uint32_t n) {
     SubmitWaits waits;
     waits.set(si, tl.wait_values, first.wait, first.wait_stage, first.wait_value, ring);
     tl.add(si, last.serial);
+    card_limit_submits(g_stream_submitted.load(std::memory_order_relaxed));
     VkResult r;
     std::uint32_t fences = 0;
     {
@@ -1574,7 +1577,7 @@ void stream_submit_job(const VkCommandBuffer* cmds, std::uint32_t ncmds, VkSemap
     job.xfer = xfer;
     job.ring_wait = ring_wait;
     job.ncmds = ncmds;
-    for (std::uint32_t k = 0; k < ncmds && k < 2; ++k) job.cmds[k] = cmds[k];
+    std::copy(cmds, cmds + ncmds, job.cmds);
     job.wait = wait;
     job.wait_stage = wait_stage;
     job.wait_value = wait_value;
@@ -4565,8 +4568,11 @@ static void shader_caches_check_build() {
     std::ofstream(stamp, std::ios::trunc) << ours << '\n';
 }
 
-// Rebuild the guest page tables when the mapping list changed.
+// Rebuild the guest page tables when the mapping list changed. False without a
+// device (none found, lost, BBHOST_GPU=0): a caller that did not ask crashed in
+// import_anon, at the first memory the game handed to the card (2026-12-27).
 bool rebuild_page_tables() {
+    if (!g.ok) return false;
     static std::atomic<std::uint64_t> seen_gen{0};  // (atomic: stage 4b.1b's pool asks it beside the command processor)
     const std::uint64_t gen = hle_kernel_maps_generation();
     if (gen == seen_gen.load(std::memory_order_acquire)) {
@@ -5123,16 +5129,128 @@ struct Candidate {
     std::uint32_t vendor = 0;  // its PCI vendor (the memory policy: NVIDIA's driver stalls a frame at a staging chunk's free)
 };
 
+// ---- A start that gets no card (host/gpu_search.h) ---------------------------
+static_assert(gpu_search::kOk == VK_SUCCESS && gpu_search::kNoHostMemory == VK_ERROR_OUT_OF_HOST_MEMORY &&
+              gpu_search::kNoCardMemory == VK_ERROR_OUT_OF_DEVICE_MEMORY && gpu_search::kNotStarted == VK_ERROR_INITIALIZATION_FAILED &&
+              gpu_search::kLost == VK_ERROR_DEVICE_LOST && gpu_search::kNoExtension == VK_ERROR_EXTENSION_NOT_PRESENT &&
+              gpu_search::kNoFeature == VK_ERROR_FEATURE_NOT_PRESENT && gpu_search::kNoDriver == VK_ERROR_INCOMPATIBLE_DRIVER);
+// This start's looks - the probe's, then the device's own - and why there is no
+// card in the end (host_gpu_failure).
+std::mutex g_search_mu;
+gpu_search::Search g_search;
+std::string g_no_card;
+
+double search_now() { return static_cast<double>(host_clock_monotonic_ns()) * 1e-9; }
+
+void no_card(const gpu_search::Failure& f) {
+    std::lock_guard<std::mutex> lk(g_search_mu);
+    if (g_no_card.empty()) g_no_card = gpu_search::told(f);
+}
+
+// Something the driver could not do for the moment: true once the pause before
+// asking again is over.
+bool ask_again(const char* what, int result) {
+    bool begins = false;
+    {
+        std::lock_guard<std::mutex> lk(g_search_mu);
+        begins = !g_search.asking();
+        if (!g_search.again(search_now(), result)) return false;
+    }
+    if (begins)
+        host_log("gpu: %s (%s); asked again twice a second, for up to %.0f s (host/gpu_search.h)", what,
+                 result == VK_SUCCESS ? "no error given" : gpu_search::name(result).c_str(), gpu_search::kLongest);
+    host_sleep_us(static_cast<std::uint64_t>(gpu_search::kPause * 1e6));
+    return true;
+}
+
+// Whether to run on the device a look chose (kTake), after the pause before
+// another look (kAgain), or to end without one.
+gpu_search::Next after_look(const gpu_search::Look& look, bool window) {
+    bool began = false, asking = false;
+    gpu_search::Next next;
+    {
+        std::lock_guard<std::mutex> lk(g_search_mu);
+        began = g_search.asking();
+        next = g_search.next(look, search_now(), window);
+        asking = g_search.asking();
+    }
+    if (next == gpu_search::Next::kAgain) {
+        if (!began)
+            host_log("gpu: %s%s%s%s; looked for again twice a second, for up to %.0f s (host/gpu_search.h)",
+                     look.started ? "no graphics card listed" : "the graphics driver did not start", look.card.empty() ? "" : ", only ",
+                     look.card.c_str(), look.result == VK_SUCCESS ? "" : (" (" + gpu_search::name(look.result) + ")").c_str(),
+                     gpu_search::kLongest);
+        host_sleep_us(static_cast<std::uint64_t>(gpu_search::kPause * 1e6));
+    } else if (began && !asking) {
+        host_log("gpu: the graphics card is listed again");
+    }
+    return next;
+}
+
+// Whether a Vulkan driver is installed at all, where the loader found none that
+// would start: the surface extensions are the drivers' own, named without
+// starting them.
+bool driver_installed() {
+    std::uint32_t n = 0;
+    vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> ie(n);
+    if (n) vkEnumerateInstanceExtensionProperties(nullptr, &n, ie.data());
+    for (std::uint32_t i = 0; i < n && i < ie.size(); ++i)
+        if (std::strcmp(ie[i].extensionName, VK_KHR_SURFACE_EXTENSION_NAME) == 0) return true;
+    return false;
+}
+
+// What a look brings whose instance could not be made.
+gpu_search::Look not_started(VkResult r) {
+    gpu_search::Look look;
+    look.started = false;
+    look.installed = r != VK_ERROR_INCOMPATIBLE_DRIVER || driver_installed();
+    look.result = r;
+    return look;
+}
+
+// BBHOST_TEST_NO_DEVICE=<n>[,<after>] (tests): of this start's looks, `after`
+// as they come and the next n with no card listed, as a driver answers whose
+// card another program has filled.
+bool test_no_device() {
+    static const auto asked = [] {
+        std::pair<int, int> v{0, 0};
+        if (const char* e = std::getenv("BBHOST_TEST_NO_DEVICE")) std::sscanf(e, "%d,%d", &v.first, &v.second);
+        return v;
+    }();
+    static std::atomic<int> looks{0};
+    const int k = looks.fetch_add(1);
+    return asked.first > 0 && k >= asked.second && k - asked.second < asked.first;
+}
+
+// BBHOST_TEST_DEVICE_FAIL=<n> (tests): the card's first n starts fail, as with
+// no memory left for them.
+bool test_device_fails() {
+    static std::atomic<int> left{[] {
+        const char* e = std::getenv("BBHOST_TEST_DEVICE_FAIL");
+        return e ? std::atoi(e) : 0;
+    }()};
+    return left.load() > 0 && left.fetch_sub(1) > 0;
+}
+
 // The usable devices of `instance` and the index of the one to run on in
-// `usable` (-1: none); each device is logged when `say`.
-int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable) {
+// `usable` (-1: none); each device is logged when `say`. `look`: the same for
+// host/gpu_search.h.
+int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable, gpu_search::Look& look) {
     usable.clear();
+    look = {};
     std::uint32_t ndev = 0;
-    vkEnumeratePhysicalDevices(instance, &ndev, nullptr);
-    std::vector<VkPhysicalDevice> devs(ndev);
-    vkEnumeratePhysicalDevices(instance, &ndev, devs.data());
+    VkResult listed = vkEnumeratePhysicalDevices(instance, &ndev, nullptr);
+    std::vector<VkPhysicalDevice> devs(listed == VK_SUCCESS ? ndev : 0);
+    if (!devs.empty()) {
+        listed = vkEnumeratePhysicalDevices(instance, &ndev, devs.data());
+        devs.resize(listed < 0 ? 0 : std::min<std::size_t>(ndev, devs.size()));
+    }
+    if (test_no_device()) devs.clear();
+    look.result = listed < 0 ? listed : VK_SUCCESS;  // (VK_INCOMPLETE: one more since the count)
     const char* want = std::getenv("BBHOST_GPU_DEVICE");
     int chosen = -1;
+    std::vector<std::string> names;  // the usable ones'
     for (std::uint32_t index = 0; index < devs.size(); ++index) {
         VkPhysicalDevice d = devs[index];
         std::uint32_t next = 0;
@@ -5180,11 +5298,11 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             }
             break;
         }
-        c.type_rank = dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? 4
-                      : dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 3
-                      : dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU    ? 2
-                      : dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU            ? 1
-                                                                                  : 0;
+        c.type_rank = dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? gpu_search::kCard
+                      : dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? gpu_search::kIntegrated
+                      : dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU    ? gpu_search::kVirtual
+                      : dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU            ? gpu_search::kSoftware
+                                                                                  : gpu_search::kOther;
         static const char* const kType[5] = {"other", "CPU", "virtual", "integrated", "discrete"};
         const char* missing = nullptr;
         std::string fams;  // the queue families, for the device's line (a copy engine's: transfer only)
@@ -5227,7 +5345,10 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             host_log("gpu: device %u: %s (%s, %llu MiB device-local)%s%s%s%s", index, dp.deviceName, kType[c.type_rank],
                      static_cast<unsigned long long>(c.local >> 20), missing ? " - unusable: " : "", missing ? missing : "",
                      fams.empty() ? "" : "; queue families: ", fams.c_str());
-        if (missing) continue;
+        if (missing) {
+            if (c.type_rank != gpu_search::kSoftware) look.unfit.push_back(std::string(dp.deviceName) + ": " + missing);
+            continue;
+        }
         if (want && *want) {
             char* end = nullptr;
             const long n = std::strtol(want, &end, 10);
@@ -5241,8 +5362,13 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             if (number ? n == static_cast<long>(index) : lname.find(lwant) != std::string::npos) chosen = static_cast<int>(usable.size());
         }
         usable.push_back(c);
+        names.emplace_back(dp.deviceName);
     }
     if (usable.empty()) return -1;
+    look.named = chosen >= 0;
+    // The loader's own ways to say which driver: a software renderer meant to be run on (a test's).
+    for (const char* v : {"VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_LOADER_DRIVERS_SELECT"})
+        if (const char* e = std::getenv(v); e && *e) look.named = true;
     if (chosen < 0) {
         if (want && *want && say) host_log("gpu: BBHOST_GPU_DEVICE=%s matches no usable device; choosing by type and memory", want);
         chosen = 0;
@@ -5252,6 +5378,8 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             if (a.type_rank > best.type_rank || (a.type_rank == best.type_rank && a.local > best.local)) chosen = static_cast<int>(k);
         }
     }
+    look.kind = usable[static_cast<std::size_t>(chosen)].type_rank;
+    look.card = names[static_cast<std::size_t>(chosen)];
     return chosen;
 }
 
@@ -5396,7 +5524,8 @@ void obs_capture_policy_once() {
         VkInstance instance = VK_NULL_HANDLE;
         if (vkCreateInstance(&ici, nullptr, &instance) == VK_SUCCESS) {
             std::vector<Candidate> usable;
-            const int chosen = choose_device(instance, false, usable);
+            gpu_search::Look look;
+            const int chosen = choose_device(instance, false, usable, look);
             if (chosen >= 0) {
                 VkPhysicalDeviceProperties dp{};
                 vkGetPhysicalDeviceProperties(usable[static_cast<std::size_t>(chosen)].device, &dp);
@@ -5430,6 +5559,7 @@ static bool bindless_device_ok(VkPhysicalDevice phys, bool push, VkPhysicalDevic
            q2.features.shaderSampledImageArrayDynamicIndexing && q2.features.shaderStorageImageArrayDynamicIndexing;
 }
 
+bool start_locked();
 bool init_locked() {
     if (g.tried) {
         return g.ok;
@@ -5439,6 +5569,20 @@ bool init_locked() {
         host_log("gpu: disabled by BBHOST_GPU=0");
         return false;
     }
+    if (start_locked()) return true;
+    // A step behind the card's own start, unless one before it has said why (no_card keeps the first).
+    gpu_search::Failure f;
+    f.step = gpu_search::Step::kSetup;
+    if (g.phys) {
+        VkPhysicalDeviceProperties dp{};
+        vkGetPhysicalDeviceProperties(g.phys, &dp);
+        f.card = dp.deviceName;
+    }
+    no_card(f);
+    return false;
+}
+
+bool start_locked() {
     obs_capture_policy();
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "bbhost";
@@ -5515,12 +5659,33 @@ bool init_locked() {
     // The upscaler bridge (host/upscaler.h) adds what DLSS needs to the
     // instance and the device; without it, or when that fails, ours as asked.
     upscaler_open();
-    const VkInstanceCreateInfo* ici_use = upscaler_prepare_instance(&ici);
-    VkResult ir = vkCreateInstance(ici_use, nullptr, &g.instance);
-    upscaler_instance_done(ir);
-    if (ir != VK_SUCCESS && upscaler_instance_retry(&ici, ici_use)) ir = vkCreateInstance(&ici, nullptr, &g.instance);
-    if (ir != VK_SUCCESS) {
-        host_log("gpu: no Vulkan 1.3 instance%s", g_validate ? " (validation layer requested)" : "");
+    // An instance of its own for every look (host/gpu_search.h): a driver may keep its first answer for one.
+    std::vector<Candidate> usable;
+    int chosen = -1;
+    for (;;) {
+        const VkInstanceCreateInfo* ici_use = upscaler_prepare_instance(&ici);
+        VkResult ir = vkCreateInstance(ici_use, nullptr, &g.instance);
+        upscaler_instance_done(ir);
+        if (ir != VK_SUCCESS && upscaler_instance_retry(&ici, ici_use)) ir = vkCreateInstance(&ici, nullptr, &g.instance);
+        gpu_search::Look look;
+        if (ir == VK_SUCCESS) {
+            chosen = choose_device(g.instance, true, usable, look);
+        } else {
+            g.instance = VK_NULL_HANDLE;
+            look = not_started(ir);
+        }
+        const gpu_search::Next next = after_look(look, g_want_present);
+        if (next == gpu_search::Next::kTake) break;
+        if (g.instance) vkDestroyInstance(g.instance, nullptr);
+        g.instance = VK_NULL_HANDLE;
+        if (next == gpu_search::Next::kAgain) continue;
+        if (ir != VK_SUCCESS)
+            host_log("gpu: no Vulkan 1.3 instance (%s)%s", gpu_search::name(ir).c_str(), g_validate ? " (validation layer requested)" : "");
+        else if (chosen >= 0)
+            host_log("gpu: only %s, which draws on the processor (BBHOST_GPU_DEVICE=<part of its name> runs on it all the same)", look.card.c_str());
+        else
+            host_log("gpu: no Vulkan 1.3 device with VK_EXT_external_memory_host and a graphics+compute queue");
+        no_card(gpu_search::failure(look));
         return false;
     }
     if (g_validate) {
@@ -5551,12 +5716,6 @@ bool init_locked() {
         }
     }
     bool has_swapchain = false;
-    std::vector<Candidate> usable;
-    const int chosen = choose_device(g.instance, true, usable);
-    if (chosen < 0) {
-        host_log("gpu: no Vulkan 1.3 device with VK_EXT_external_memory_host and a graphics+compute queue");
-        return false;
-    }
     {
         const Candidate& c = usable[static_cast<std::size_t>(chosen)];
         g.phys = c.device;
@@ -5816,7 +5975,7 @@ bool init_locked() {
                      stages, subp.supportedOperations);
         }
     }
-    bool multi_draw = false;  // VK_EXT_multi_draw, asked for where the world's meshes are cut (g.mesh_runs)
+    bool multi_draw = false;  // VK_EXT_multi_draw, asked for where the world's meshes are cut (g.asks_meshes())
     {
         // Shader-level compile paths: D3D11 titles compile
         // each stage once when it is created and keep state separate; these are
@@ -5888,9 +6047,18 @@ bool init_locked() {
             const char* e = std::getenv("BBHOST_MULTI_DRAW");
             one_call = qm.multiDraw && pm.maxMultiDrawCount >= draw_runs::kMostRanges && !(e && e[0] == '0');
         }
-        const memory_policy::Policy& mp = host_gpu_memory_policy();
-        g.mesh_runs = draw_runs::mode_for(std::getenv("BBHOST_MESH_RUNS"), mp.device == memory_policy::Device::kIntegrated, mp.windows_host, one_call);
-        multi_draw = g.mesh_runs && one_call;
+        const bool integrated = memory_policy::is_integrated(host_gpu_memory_policy().device);
+        const bool card = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        g.mesh_runs = draw_runs::mode_for(std::getenv("BBHOST_MESH_RUNS"), integrated, card);
+        if ((g.runs_by_limit = g.mesh_runs == draw_runs::kByLimit)) g.mesh_runs = 1;
+        // And the walls of the pass they are drawn in ahead of it, by their depth alone (BBHOST_DEPTH_FIRST=0|1, =compare checked).
+        g.depth_first = depth_first::mode_for(std::getenv("BBHOST_DEPTH_FIRST"), integrated, card, g_vendor.load());
+        if ((g.walls_by_limit = g.depth_first == depth_first::kByLimit)) g.depth_first = depth_first::kOn;
+        if (card_limit_told() > 1) {
+            g.runs_by_limit = g.mesh_runs != 0;
+            g.walls_by_limit = g.depth_first != depth_first::kOff;
+        }
+        multi_draw = g.asks_meshes() && one_call;
         // GL's clip space (PA_CL_CLIP_CNTL's DX_CLIP_SPACE_DEF clear: z clipped at
         // -w, not 0 - the point lights' cube shadows' casters): VK_EXT_depth_clip_control's
         // [-1, 1]. Without it those draws lost everything in the near part of
@@ -6502,10 +6670,24 @@ bool init_locked() {
     dci.pQueueCreateInfos = qcis;
     dci.enabledExtensionCount = static_cast<std::uint32_t>(dext.size());
     dci.ppEnabledExtensionNames = dext.data();
-    const VkDeviceCreateInfo* dci_use = upscaler_prepare_device(g.instance, g.phys, &dci);
-    VkResult dr = vkCreateDevice(g.phys, dci_use, nullptr, &g.device);
-    upscaler_device_done(dr);
-    if (dr != VK_SUCCESS && dci_use != &dci) dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    VkResult dr = VK_SUCCESS;
+    for (;;) {
+        const VkDeviceCreateInfo* dci_use = upscaler_prepare_device(g.instance, g.phys, &dci);
+        dr = vkCreateDevice(g.phys, dci_use, nullptr, &g.device);
+        upscaler_device_done(dr);
+        if (dr != VK_SUCCESS && dci_use != &dci) dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+        if (dr == VK_SUCCESS && test_device_fails()) {
+            vkDestroyDevice(g.device, nullptr);
+            dr = VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (dr == VK_SUCCESS) {
+            std::lock_guard<std::mutex> lk(g_search_mu);
+            g_search.started();
+            break;
+        }
+        g.device = VK_NULL_HANDLE;
+        if (!ask_again("the graphics card could not be started", dr)) break;
+    }
     if (dr == VK_SUCCESS) upscaler_attach(g.instance, g.phys, g.device, kSlots + 2);
     if (dr == VK_SUCCESS && g.has_push_descriptor) {
         g.cmd_push_descriptor_set =
@@ -6575,13 +6757,26 @@ bool init_locked() {
     if (g.mesh_runs) {
         const char* const e = std::getenv("BBHOST_MESH_RUNS");
         host_log("gpu: the world's meshes drawn without what of them is off the screen (%s), the rest of one %s",
-                 !(e && *e)         ? "the default on this GPU; BBHOST_MESH_RUNS=0 draws them whole"
+                 g.runs_by_limit    ? "while the card is what the frame rate waits for; BBHOST_MESH_RUNS=0 never, =1 always"
+                 : !(e && *e)       ? "the default on this GPU; BBHOST_MESH_RUNS=0 draws them whole"
                  : g.mesh_runs == 2 ? "BBHOST_MESH_RUNS=2: and checked"
                                     : "BBHOST_MESH_RUNS=1",
                  g.cmd_draw_multi_indexed ? "in one call (VK_EXT_multi_draw)" : "in a call a range (no VK_EXT_multi_draw, or BBHOST_MULTI_DRAW=0)");
     }
+    if (g.depth_first) {
+        const char* const e = std::getenv("BBHOST_DEPTH_FIRST");
+        host_log("gpu: the main geometry pass's walls first, by their depth alone (%s)",
+                 g.walls_by_limit                         ? "while the card is what the frame rate waits for; BBHOST_DEPTH_FIRST=0 never, =1 always"
+                 : !(e && *e)                             ? "the default on this GPU; BBHOST_DEPTH_FIRST=0 draws the pass as it comes"
+                 : g.depth_first == depth_first::kCompare ? "BBHOST_DEPTH_FIRST=compare: and compared with the pass as it comes"
+                                                          : "BBHOST_DEPTH_FIRST=1");
+    }
     if (g.device == VK_NULL_HANDLE) {
-        host_log("gpu: device creation failed (needs Vulkan 1.3 dynamic rendering, bufferDeviceAddress, shaderInt64, geometry shaders, host memory import)");
+        host_log("gpu: device creation failed (%s; needs Vulkan 1.3 dynamic rendering, bufferDeviceAddress, shaderInt64, geometry shaders, host memory import)",
+                 gpu_search::name(dr).c_str());
+        VkPhysicalDeviceProperties dp{};
+        vkGetPhysicalDeviceProperties(g.phys, &dp);
+        no_card({gpu_search::Step::kDevice, dr, dp.deviceName, {}, {}});
         return false;
     }
     g.get_host_pointer_props = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
@@ -6638,6 +6833,10 @@ bool init_locked() {
         cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cai.commandBufferCount = 1;
         vkAllocateCommandBuffers(g.device, &cai, &g.slots[k].cmd);
+        if (g.depth_first) {
+            cai.commandBufferCount = g.depth_first == depth_first::kCompare ? 3 : 2;
+            if (vkAllocateCommandBuffers(g.device, &cai, g.slots[k].cut) != VK_SUCCESS) g.slots[k].cut[0] = VK_NULL_HANDLE;  // (not cut)
+        }
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         vkCreateFence(g.device, &fci, nullptr, &g.slots[k].fence);
         glitch_slot_init_locked(g.slots[k]);
@@ -7003,6 +7202,7 @@ bool init_locked() {
     // default) - those cores sat idle with every other GPU-feeding thread kept off them. They go back, before the
     // submission thread starts.
     if (const char* why = host_gpu_run_commit_never()) host_thread_drop_run_workers(why);
+    if (g.runs_by_limit || g.walls_by_limit) card_limit_start();
     start_submit_thread();
     start_hang_watchdog();
     start_memory_reserve();
@@ -8639,8 +8839,22 @@ void gpu_write_markers(VkCommandBuffer cmd, std::uint32_t value) {
     g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kFinishedBefore, value);
 }
 
-void gpu_write_op_marker(VkCommandBuffer cmd, std::uint32_t seq) {
-    g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.marker_buf.buffer, gpu_markers::kOpReached, seq);
+void gpu_write_op_marker(VkCommandBuffer cmd, std::uint32_t seq, std::uint32_t word) {
+    g.cmd_buffer_marker(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.marker_buf.buffer, word, seq);
+}
+
+// The marker buffer's words as they stand.
+struct MarkerWords {
+    std::uint32_t started = 0, finished = 0, reached = 0, presenter = 0;
+};
+MarkerWords marker_words() {
+    MarkerWords w;
+    const auto* at = static_cast<const std::uint8_t*>(g.marker_buf.map);
+    std::memcpy(&w.started, at + gpu_markers::kStarted, 4);
+    std::memcpy(&w.finished, at + gpu_markers::kFinishedBefore, 4);
+    std::memcpy(&w.reached, at + gpu_markers::kOpReached, 4);
+    std::memcpy(&w.presenter, at + gpu_markers::kPresentReached, 4);
+    return w;
 }
 
 // Where a recording begins (begin_recording_locked, under g.mu): the markers'
@@ -8665,15 +8879,16 @@ void gpu_write_op_marker(VkCommandBuffer cmd, std::uint32_t seq) {
 }
 
 }  // namespace gpu
-// The presenter's command buffer (window.cpp): an op's marker at its start and at its end, noted as another thread's
-// (host/gpu_markers.h), while the markers' window is open - the window its start found, for both. The presenter records
-// it under the renderer's lock.
+// The presenter's command buffer (window.cpp): an op's marker at its start and at its end, in a word of its own and noted
+// as another thread's (host/gpu_markers.h), while the markers' window is open - the window its start found, for both. The
+// presenter records it under the renderer's lock.
 void host_gpu_present_markers(void* cmd, bool end) {
     using namespace gpu;
     static thread_local bool marked = false;
     if (!end) marked = g.cmd_buffer_marker && markers_live();
     if (!marked || !cmd) return;
-    gpu_write_op_marker(static_cast<VkCommandBuffer>(cmd), recorder_note_op(static_cast<std::uint16_t>(stream::Op::kForeignSubmit), end ? 1 : 0));
+    gpu_write_op_marker(static_cast<VkCommandBuffer>(cmd), recorder_note_op(static_cast<std::uint16_t>(stream::Op::kForeignSubmit), end ? 1 : 0),
+                        gpu_markers::kPresentReached);
 }
 namespace gpu {
 
@@ -8828,12 +9043,6 @@ void report_between_draws(std::uint32_t started, std::uint32_t reached, bool loc
     const bool window = kind == 0 && (started & 1);
     const bool inferable = kind == 1 || kind == 2 || window;
     const std::string what = marker_text(started);
-    if (w.other) {
-        host_log("gpu: buffer marker: that is the presenter's command buffer, whose place among the stream's ops its number does not "
-                 "give: nothing said of %s from it",
-                 what.c_str());
-        return;
-    }
     if (!w.word.seq) {
         host_log("gpu: buffer marker: the recorder's notes no longer hold op %u (they keep the last 4096): nothing more said from it", reached);
         return;
@@ -8943,9 +9152,18 @@ void report_between_draws(std::uint32_t started, std::uint32_t reached, bool loc
     }
 }
 
+// The presenter's own word: how far the front end had come with its command buffers, beside the stream's ops - on a queue of
+// their own where its copies have one, whose place among those ops the numbers do not give.
+void report_presenter_word(std::uint32_t reached) {
+    if (!reached) return;
+    const std::string s = recorder_op_note_text(reached);
+    host_log("gpu: buffer marker: with the presenter's command buffers the GPU's front end had come to op %u%s%s", reached, s.empty() ? "" : ": ",
+             s.c_str());
+}
+
 // The words read as a device loss reads them (host/gpu_markers.h): where the markers' window was, what the GPU had
 // started and finished, and the ops around the front end's word. `locked`: the caller holds the renderer's lock.
-void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uint32_t reached, bool locked) {
+void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uint32_t reached, bool locked, std::uint32_t presenter) {
     const auto say = [](const char* what, std::uint32_t v) {
         const unsigned kind = v >> 30;
         const std::uint64_t which = v & 0x3fffffff;
@@ -8988,6 +9206,7 @@ void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uin
                  loading_only ? " (a loading screen's)" : "");
         if (!at.finished_all) say("finished everything before", finished);
         report_between_draws(started, reached, locked);
+        report_presenter_word(presenter);
         return;
     case gpu_markers::Where::kInside:
         if (loading_only) {
@@ -8998,6 +9217,7 @@ void report_marker_words(std::uint32_t started, std::uint32_t finished, std::uin
         say("finished everything before", finished);
         say("started", started);
         report_between_draws(started, reached, locked);
+        report_presenter_word(presenter);
         return;
     }
 }
@@ -9014,11 +9234,8 @@ void report_checkpoints() {
                      "loading-dry; BBHOST_TEST_LOSS_REPORT reads the recorded ops as a loss would)");
             return;
         }
-        std::uint32_t started = 0, finished = 0, reached = 0;
-        std::memcpy(&started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kStarted, 4);
-        std::memcpy(&finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFinishedBefore, 4);
-        std::memcpy(&reached, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kOpReached, 4);
-        report_marker_words(started, finished, reached, true);
+        const MarkerWords w = marker_words();
+        report_marker_words(w.started, w.finished, w.reached, true, w.presenter);
         return;
     }
     auto get_data = reinterpret_cast<PFN_vkGetQueueCheckpointDataNV>(vkGetDeviceProcAddr(g.device, "vkGetQueueCheckpointDataNV"));
@@ -11266,7 +11483,7 @@ void profile_note_site_locked(void* site) {
     }
 }
 
-void profile_begin_locked(const std::string* name) {
+void profile_begin_locked(const std::string* name, bool counts) {
     if (!g.profile) return;
     Gpu::Slot& sl = g.slots[g.slot];
     if (sl.qnames.size() * 2 + 4 > kQueriesPerSlot) return;  // the last pair is the command-buffer span
@@ -11277,16 +11494,22 @@ void profile_begin_locked(const std::string* name) {
         sl.qreset = true;
     }
     vkCmdWriteTimestamp(g_cmd(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sl.qpool, static_cast<std::uint32_t>(sl.qnames.size() * 2));
-    if (g.profile_stats && !sl.stat_open) {
-        vkCmdBeginQuery(g_cmd(), sl.stat_pool, static_cast<std::uint32_t>(sl.qnames.size()), 0);
-        sl.stat_open = true;
-    }
     g_in_profiler = false;
     sl.qnames.push_back(name);
     if (g.profile_gaps) {
         sl.qgaps.push_back(g_gap_sites);
         g_gap_sites = {};
     }
+    if (counts) profile_counts_locked();
+}
+
+void profile_counts_locked() {
+    Gpu::Slot& sl = g.slots[g.slot];
+    if (!g.profile_stats || sl.stat_open || sl.qnames.empty()) return;
+    g_in_profiler = true;
+    vkCmdBeginQuery(g_cmd(), sl.stat_pool, static_cast<std::uint32_t>(sl.qnames.size() - 1), 0);
+    g_in_profiler = false;
+    sl.stat_open = true;
 }
 
 void profile_end_locked() {
@@ -11470,12 +11693,17 @@ void submit_locked() {
     homes_hoist_submit_locked();  // (the homes' copies put first or read since they waited: into the uploads)
     const VkCommandBuffer rings_cmd = staged_rings_submit_locked(&rings_xfer_cmd, &rings_wait);
     const VkCommandBuffer uploads = shadow_end_uploads_locked();
-    const VkCommandBuffer cmds[2] = {uploads ? uploads : rings_cmd, g.cmd_};
+    VkCommandBuffer cmds[stream::kMostCmds];
+    std::uint32_t ncmds = 0;
+    if (const VkCommandBuffer first = uploads ? uploads : rings_cmd) cmds[ncmds++] = first;
+    for (std::uint32_t k = 0; k < g.cut.n; ++k) cmds[ncmds++] = g.cut.ahead[k];  // the recording's own, up to where it was cut
+    cmds[ncmds++] = g.cmd_;
+    g.cut.n = 0;
     const BindSignal bind = shadow_bind_sparse_locked();
     const VkPipelineStageFlags bind_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = cmds[0] ? 2 : 1;
-    si.pCommandBuffers = cmds[0] ? cmds : &g.cmd_;
+    si.commandBufferCount = ncmds;
+    si.pCommandBuffers = cmds;
     Gpu::Slot& cur = g.slots[g.slot];
     cur.serial = g.flushes;
     {
@@ -11512,9 +11740,8 @@ void submit_locked() {
     }
     if (streamed) {
         stream::EndSubmit es{};
-        es.ncmds = si.commandBufferCount;
-        es.cmds[0] = si.pCommandBuffers[0];
-        if (es.ncmds > 1) es.cmds[1] = si.pCommandBuffers[1];
+        es.ncmds = ncmds;
+        std::copy(cmds, cmds + ncmds, es.cmds);
         es.items = g.queued;
         es.wait = bind.sem;
         es.wait_stage = bind_stage;
@@ -11528,9 +11755,8 @@ void submit_locked() {
         cur.in_flight = true;
     } else if (g_sub_running) {
         SubmitJob job;
-        job.ncmds = si.commandBufferCount;
-        job.cmds[0] = si.pCommandBuffers[0];
-        if (job.ncmds > 1) job.cmds[1] = si.pCommandBuffers[1];
+        job.ncmds = ncmds;
+        std::copy(cmds, cmds + ncmds, job.cmds);
         job.wait = bind.sem;
         job.wait_stage = bind_stage;
         job.wait_value = bind.value;
@@ -11549,6 +11775,7 @@ void submit_locked() {
         const std::uint64_t ring = rings_xfer_cmd && rings_xfer_submit(&rings_xfer_cmd, 1, rings_wait) ? rings_wait : 0;
         waits.set(si, tl.wait_values, bind.sem, bind_stage, bind.value, ring);
         tl.add(si, cur.serial);
+        card_limit_submits(g_stream_submitted.load(std::memory_order_relaxed));
         VkResult r;
         {
             slow_calls::Scope timed(kSubmitInPlaceSite);
@@ -11739,21 +11966,26 @@ void probe_before_device() {
             app.apiVersion = VK_API_VERSION_1_3;
             VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
             ici.pApplicationInfo = &app;
-            VkInstance instance = VK_NULL_HANDLE;
-            if (vkCreateInstance(&ici, nullptr, &instance) == VK_SUCCESS) {
-                std::vector<Candidate> usable;
-                const int chosen = choose_device(instance, false, usable);
-                if (chosen >= 0) {
-                    const Candidate& c = usable[static_cast<std::size_t>(chosen)];
-                    tight = memory_tight(c);
-                    small = small_vram(c);
-                    few = short_shared(c);
-                    integrated = c.type_rank == 3;
-                    room = integrated_room(c);
-                    free = static_cast<std::int64_t>(start_vram_free(c));
-                    vendor = c.vendor;
+            for (;;) {  // (a card not listed for the moment is looked for again: host/gpu_search.h)
+                VkInstance instance = VK_NULL_HANDLE;
+                gpu_search::Look look;
+                if (const VkResult r = vkCreateInstance(&ici, nullptr, &instance); r != VK_SUCCESS) {
+                    look = not_started(r);
+                } else {
+                    std::vector<Candidate> usable;
+                    if (const int chosen = choose_device(instance, false, usable, look); chosen >= 0) {
+                        const Candidate& c = usable[static_cast<std::size_t>(chosen)];
+                        tight = memory_tight(c);
+                        small = small_vram(c);
+                        few = short_shared(c);
+                        integrated = c.type_rank == 3;
+                        room = integrated_room(c);
+                        free = static_cast<std::int64_t>(start_vram_free(c));
+                        vendor = c.vendor;
+                    }
+                    vkDestroyInstance(instance, nullptr);
                 }
-                vkDestroyInstance(instance, nullptr);
+                if (after_look(look, false) != gpu_search::Next::kAgain) break;
             }
         }
         int unknown = -1;
@@ -11841,6 +12073,13 @@ const memory_policy::Policy& host_gpu_memory_policy() {
 bool host_gpu_available() {
     std::lock_guard<GpuMutex> lock(g.mu);
     return init_locked();
+}
+
+bool host_gpu_off() { return !g_enabled; }
+
+std::string host_gpu_failure() {
+    std::lock_guard<std::mutex> lk(g_search_mu);
+    return g_no_card;
 }
 
 GpuStats host_gpu_stats() {
@@ -14530,14 +14769,12 @@ void host_gpu_resources_report() {
         return e && *e;
     }();
     if (snapshot && g.cmd_buffer_marker && g.marker_buf.map && !g_dry_buffer_marker) {
-        std::uint32_t started = 0, finished = 0, reached = 0;
-        std::memcpy(&started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kStarted, 4);
-        std::memcpy(&finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFinishedBefore, 4);
-        std::memcpy(&reached, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kOpReached, 4);
+        const gpu::MarkerWords w = gpu::marker_words();
         host_log("gpu: marker snapshot (as a device loss now would read the words; the GPU runs on): last started %s, everything "
                  "finished before %s",
-                 gpu::marker_text(started).c_str(), gpu::marker_text(finished).c_str());
-        gpu::report_between_draws(started, reached, false);
+                 gpu::marker_text(w.started).c_str(), gpu::marker_text(w.finished).c_str());
+        gpu::report_between_draws(w.started, w.reached, false);
+        gpu::report_presenter_word(w.presenter);
     }
     // BBHOST_TEST_LOSS_REPORT=<flip>: once, at the first of these reports when that many flips have been shown, the loss
     // report from the ops the recorder noted (gpu.cpp test_loss_report).
@@ -16722,14 +16959,12 @@ void host_gpu_report() {
             QueueGuard queue;
             vkQueueWaitIdle(g.queue);
         }
-        std::uint32_t started = 0, finished = 0, reached = 0;
-        std::memcpy(&started, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kStarted, 4);
-        std::memcpy(&finished, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kFinishedBefore, 4);
-        std::memcpy(&reached, static_cast<const std::uint8_t*>(g.marker_buf.map) + gpu_markers::kOpReached, 4);
+        const MarkerWords w = marker_words();
         host_log("gpu: buffer markers at exit (%s, %u window%s, the last %s): last started %s, everything finished before %s; ops between "
-                 "draws: the last the front end reached %u (the last noted with a word %u)",
+                 "draws: the last the front end reached %u (the last noted with a word %u); the presenter's %u",
                  g_marker_mode == gpu_markers::Mode::kAlways ? "everywhere" : "in loading screens", windows, windows == 1 ? "" : "s",
-                 open ? "open" : "closed", marker_text(started).c_str(), marker_text(finished).c_str(), reached, recorder_last_op_note());
+                 open ? "open" : "closed", marker_text(w.started).c_str(), marker_text(w.finished).c_str(), w.reached, recorder_last_op_note(),
+                 w.presenter);
     }
     host_log("gpu: dispatches=%llu draws=%llu draw-failures=%llu flushes=%llu failures=%llu pipelines=%llu/%llu dummy-images=%llu gpu-time=%llu ms",
              static_cast<unsigned long long>(g.dispatches.load()), static_cast<unsigned long long>(g.draws.load()),

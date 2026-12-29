@@ -3,7 +3,7 @@
 // Random meshes of one to many parts, in buffers laid out in every way a draw may have them, seen by random cameras. What is
 // left out is checked triangle by triangle against the vertices themselves, read here a second time: all three must lie past
 // the same side of the screen. What is kept must be in order and whole, and a run whose boxes lie clearly past a side must be
-// left out. Then what a mesh must not be made of.
+// left out. Meshes of one part, asked about four runs at a time, must give the same ranges. Then what a mesh must not be made of.
 #include "host/mesh_runs.h"
 
 #include <algorithm>
@@ -202,6 +202,7 @@ void build(Rng& g, Made& m, u32 parts, u32 squares, bool wide, bool apart, bool 
 
 struct Total {
     std::uint64_t meshes = 0, draws = 0, runs = 0, out = 0, whole = 0, nothing = 0, triangles = 0;
+    std::uint64_t asked = 0, walls = 0, measured = 0, turned = 0;  // of what may be seen: runs, those chosen; pieces measured, facing away
 };
 
 vertex_affine::Matrix product(const double a[4][4], const double b[4][4]) {
@@ -214,6 +215,112 @@ vertex_affine::Matrix product(const double a[4][4], const double b[4][4]) {
             m.sum[r][c] = static_cast<float>(sum);
         }
     return m;
+}
+
+bool same(const std::vector<Range>& a, const std::vector<Range>& b) { return a.size() == b.size() && (a.empty() || !std::memcmp(a.data(), b.data(), a.size() * sizeof a[0])); }
+
+// The runs that fill much of the screen, of those `kept`: a piece's pixels against the areas of its own triangles as Vulkan counts
+// them, one by one, and the choice against the pieces' sums.
+void fronts(Rng& g, const Made& m, const Mesh& mesh, const std::map<u32, vertex_affine::Matrix>& matrices, const std::vector<vertex_affine::Planes>& planes,
+            const std::vector<Range>& kept, u32 instance, Total& t) {
+    Screen screen;
+    screen.width = g.in(640, 3840) * (g.below(4) ? 1.0f : -1.0f);
+    screen.height = g.in(480, 2160) * (g.below(2) ? 1.0f : -1.0f);
+    const u32 sides = g.below(8);
+    screen.positive = sides == 0 || (sides & 1);
+    screen.negative = sides == 0 || (sides & 2);
+    std::vector<Surface> surfaces;
+    for (const u32 part : mesh.parts) surfaces.push_back(surface(matrices.at(part), screen));
+    const float least = std::exp(g.in(-3, 6));
+    std::vector<bool> wanted(mesh.triangles / kRun + 1);
+    for (const Range& r : kept) {
+        for (u32 first = r.first; first < r.first + r.count; first += 3 * kRun) {
+            const u32 end = std::min(r.first + r.count, first + 3 * kRun), run = first / (3 * kRun);
+            float filled = 0;
+            for (const Piece& p : mesh.pieces) {
+                if (p.run != run) continue;
+                const Surface& s = surfaces[p.part];
+                const vertex_affine::Matrix& at = matrices.at(mesh.parts[p.part]);
+                const float said = pixels(p, s);
+                filled += said;
+                // Its own triangles: the determinants of their corners' x, y and w, and their areas.
+                double sum = 0, area = 0, low = 1e300, high = -1e300;
+                int ways = 0;
+                for (u32 i = first; i < end; i += 3) {
+                    double c[3][3];
+                    bool own = true;
+                    for (u32 k = 0; k < 3; ++k) {
+                        const Vertex v = vertex_of(m, i + k);
+                        own = own && v.part == mesh.parts[p.part];
+                        for (int j = 0; j < 3; ++j) {
+                            const float* const row = at.at[j == 2 ? 3 : j];
+                            c[k][j] = double{row[0]} * v.at[0] + double{row[1]} * v.at[1] + double{row[2]} * v.at[2] + row[3];
+                        }
+                    }
+                    if (!own) continue;
+                    const double det = c[0][0] * (c[1][1] * c[2][2] - c[2][1] * c[1][2]) - c[1][0] * (c[0][1] * c[2][2] - c[2][1] * c[0][2]) +
+                                       c[2][0] * (c[0][1] * c[1][2] - c[1][1] * c[0][2]);
+                    sum += det;
+                    double x[3], y[3];
+                    for (u32 k = 0; k < 3; ++k) {
+                        low = std::min(low, c[k][2]), high = std::max(high, c[k][2]);
+                        x[k] = screen.width / 2.0 * (c[k][0] / c[k][2]), y[k] = screen.height / 2.0 * (c[k][1] / c[k][2]);
+                    }
+                    double a = 0;  // the specification's: -1/2 of the sum of x y' - x' y over its sides
+                    for (u32 k = 0; k < 3; ++k) a -= (x[k] * y[(k + 1) % 3] - x[(k + 1) % 3] * y[k]) / 2;
+                    area += a;
+                    ways |= a > 0 ? 1 : a < 0 ? 2 : 0;
+                }
+                double w = at.at[3][3], reach = 0, terms = std::fabs(double{s.cross[3]} * p.off), sizes = std::fabs(w);
+                for (int a = 0; a < 3; ++a) {
+                    w += double{at.at[3][a]} * p.middle[a];
+                    sizes += std::fabs(double{at.at[3][a]} * p.middle[a]);
+                    reach += std::fabs(double{at.at[3][a]}) * p.half[a];
+                    terms += std::fabs(double{s.cross[a]} * p.cross[a]);
+                }
+                w = std::max(w, reach);
+                if (w < 1e-3) continue;
+                const double by = -double{screen.width} * screen.height / 8, cube = w * w * w, off = 1e-4 * terms / cube;
+                const bool shown = by * sum > 0 ? screen.positive : screen.negative;
+                const double loose = 1e-5 + 3e-6 * sizes / w;  // (what the floats of w^3 may be off by)
+                if (std::fabs(by * sum) > 1e-4 * terms) CHECK(std::fabs(said - (shown ? std::fabs(by * sum) / cube : 0)) <= off + loose * said);
+                if (low < 0.01 || ways == 3 || !ways || high > 4 * low) continue;  // (areas of both kinds, or one that passes the eye)
+                ++t.measured;
+                if (!(ways == 1 ? screen.positive : screen.negative)) {
+                    ++t.turned;
+                    CHECK(said <= off);
+                    continue;
+                }
+                const double least_w = low / w, most_w = high / w;
+                CHECK(said >= std::fabs(area) * least_w * least_w * least_w * (1 - loose) - off &&
+                      said <= std::fabs(area) * most_w * most_w * most_w * (1 + loose) + off);
+            }
+            wanted[run] = filled * 3 >= least * static_cast<float>(end - first);
+            ++t.asked;
+            t.walls += wanted[run];
+        }
+    }
+    const Range there = {3, (kept.empty() ? 0 : kept[0].first) - 3, m.s.base, instance};  // (it ends where the first may begin)
+    std::vector<Range> out = {there};
+    walls(mesh, surfaces.data(), least, kept.data(), kept.size(), out);
+    CHECK(!std::memcmp(&out[0], &there, sizeof there));
+    u32 after = 0;
+    for (std::size_t r = 1; r < out.size(); ++r) {
+        CHECK(out[r].base == m.s.base && out[r].instance == instance && out[r].count && out[r].first % (3 * kRun) == 0 && (r == 1 || out[r].first > after));
+        after = out[r].first + out[r].count;
+        CHECK(after % (3 * kRun) == 0 || after == m.s.count / 3 * 3);
+        for (u32 first = out[r].first; first < after; first += 3 * kRun) {
+            CHECK(wanted[first / (3 * kRun)]);
+            wanted[first / (3 * kRun)] = false;
+        }
+    }
+    CHECK(std::count(wanted.begin(), wanted.end(), true) == 0);
+    // (What stood in the first list is not asked about for walls.)
+    std::vector<Range> seen = {{0, m.s.count / 3 * 3, m.s.base, instance}}, front = {there};
+    choose(mesh, planes.data(), surfaces.data(), least, m.s.base, instance, seen, &front);
+    CHECK(seen[0].first == 0 && seen[0].count == m.s.count / 3 * 3);
+    seen.erase(seen.begin());
+    CHECK(same(seen, kept) && same(front, out));
 }
 
 void views(Rng& g, const Made& m, const Mesh& mesh, int rounds, Total& t) {
@@ -249,6 +356,9 @@ void views(Rng& g, const Made& m, const Mesh& mesh, int rounds, Total& t) {
         keep(mesh, planes.data(), m.s.base, instance, more);
         CHECK(more.size() == kept.size() + 1 && !std::memcmp(&more[0], &there, sizeof there) &&
               (kept.empty() || !std::memcmp(&more[1], kept.data(), kept.size() * sizeof there)));
+        std::vector<Range> alone = {there};
+        choose(mesh, planes.data(), nullptr, 0, m.s.base, instance, alone, nullptr);
+        CHECK(same(alone, more));
         const u32 end = m.s.count / 3 * 3;
         std::vector<bool> drawn(end / 3);
         u32 after = 0;
@@ -259,6 +369,7 @@ void views(Rng& g, const Made& m, const Mesh& mesh, int rounds, Total& t) {
             after = kept[r].first + kept[r].count;
             for (u32 i = kept[r].first / 3; i < after / 3 && i < end / 3; ++i) drawn[i] = true;
         }
+        if (k % 4 == 0) fronts(g, m, mesh, matrices, planes, kept, instance, t);
         t.whole += kept.size() == 1 && kept[0].count == end;
         t.nothing += kept.empty();
         for (u32 first = 0; first < end / 3; first += kRun) {
@@ -373,6 +484,86 @@ void meshes() {
     std::printf("mesh_runs_test: %llu meshes, %llu draws: %llu of %llu runs left out (%llu triangles, each looked at), %llu whole, %llu not at all\n",
                 ull(t.meshes), ull(t.draws), ull(t.out), ull(t.runs), ull(t.triangles), ull(t.whole), ull(t.nothing));
     CHECK(t.out > t.runs / 5 && t.out < t.runs * 9 / 10 && t.whole > t.draws / 100 && t.nothing > t.draws / 20 && t.whole + t.nothing < t.draws * 3 / 4);
+    std::printf("mesh_runs_test: walls: %llu of %llu runs asked about; %llu pieces measured triangle by triangle, %llu of them facing away\n", ull(t.walls),
+                ull(t.asked), ull(t.measured), ull(t.turned));
+    CHECK(t.walls > t.asked / 10 && t.walls < t.asked * 9 / 10 && t.measured > 1000 && t.turned > t.measured / 10 && t.turned < t.measured * 9 / 10);
+}
+
+// ---- a mesh of one part, asked about eight runs at a time
+
+void choices() {
+    Rng g;
+    std::uint64_t runs = 0, kept_runs = 0, chosen_runs = 0, whole = 0, nothing = 0, ranges = 0, draws = 0;
+    for (int k = 0; k < 400; ++k) {
+        Made m;
+        build(g, m, 1, 1 + g.below(k % 4 ? 5000 : 120), g.below(2), g.below(2), k % 3 == 1);
+        if (k % 3 == 2) {  // its runs in a loose order: what is kept comes in many ranges
+            const std::size_t run = 3 * kRun * (m.s.wide ? 4 : 2), n = m.s.count / 3 / kRun;
+            for (std::size_t r = n; r-- > 1;) {
+                const std::size_t o = g.below(static_cast<u32>(r + 1));
+                if (o != r) std::swap_ranges(m.indices.begin() + static_cast<std::ptrdiff_t>(r * run), m.indices.begin() + static_cast<std::ptrdiff_t>((r + 1) * run), m.indices.begin() + static_cast<std::ptrdiff_t>(o * run));
+            }
+        }
+        Mesh mesh;
+        CHECK(!make(m.s, mesh));
+        CHECK(mesh.parts.size() == 1 && mesh.eights.size() == (mesh.pieces.size() + 7) / 8 && mesh.pieces.size() == (mesh.triangles + kRun - 1) / kRun);
+        if (mesh.eights.empty()) continue;
+        for (std::size_t r = 0; r < 8 * mesh.eights.size(); ++r) {
+            const Eight& e = mesh.eights[r / 8];
+            const Piece none = {}, &p = r < mesh.pieces.size() ? mesh.pieces[r] : none;
+            CHECK(r >= mesh.pieces.size() || p.run == r);
+            for (int a = 0; a < 3; ++a) CHECK(e.middle[a][r % 8] == p.middle[a] && e.half[a][r % 8] == p.half[a] && e.cross[a][r % 8] == p.cross[a]);
+            CHECK(e.off[r % 8] == p.off);
+        }
+        const vertex_affine::Box& box = mesh.whole[0];
+        for (int v = 0; v < 48; ++v) {
+            // A camera that looks at a place in the mesh, or about it, from near or far, with a lens that is wide or long.
+            const double yaw = g.in(-3.1f, 3.1f), pitch = g.in(-1.2f, 1.2f), wide = 1 / std::tan(g.in(0.05f, 0.9f)), aspect = g.in(1, 3.6f), back = g.in(-2, 60);
+            const double cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+            const double axes[3][3] = {{cy, 0, -sy}, {sy * sp, cp, cy * sp}, {sy * cp, -sp, cy * cp}};
+            double cam[3], vp[4][4];
+            for (int a = 0; a < 3; ++a) cam[a] = box.middle[a] + g.in(-1.2f, 1.2f) * box.half[a] - back * axes[2][a];
+            for (int c = 0; c < 4; ++c)
+                for (int r = 0; r < 4; ++r) {
+                    const double* const n = axes[r < 2 ? r : 2];
+                    const double by = r == 0 ? wide / aspect : r == 1 ? wide : 1;
+                    vp[r][c] = by * (c < 3 ? n[c] : -(n[0] * cam[0] + n[1] * cam[1] + n[2] * cam[2]));
+                }
+            const double here[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+            const vertex_affine::Matrix at = product(vp, here);
+            vertex_affine::Planes planes;
+            CHECK(vertex_affine::planes(at, mesh.reach, planes));
+            Screen screen;
+            screen.width = g.in(640, 3840), screen.height = g.in(480, 2160) * (g.below(2) ? 1.0f : -1.0f);
+            const u32 sides = g.below(8), instance = g.below(9);
+            screen.positive = sides == 0 || (sides & 1), screen.negative = sides == 0 || (sides & 2);
+            Surface surfaces = surface(at, screen);
+            if (v % 16 == 15) std::fill(surfaces.w, surfaces.w + 4, 0.0f);  // (nothing has a size on that screen)
+            const float least = std::exp(g.in(-3, 6));
+            // What stood in the lists stays, and is not joined to, though it ends where the first range begins.
+            std::vector<Range> kept, front;
+            keep(mesh, &planes, m.s.base, instance, kept);
+            walls(mesh, &surfaces, least, kept.data(), kept.size(), front);
+            for (std::vector<Range>* l : {&kept, &front})
+                l->insert(l->begin(), {5, (l->empty() ? 0 : l->front().first) - 5, m.s.base, instance});
+            std::vector<Range> out = {kept[0]}, chosen = {front[0]}, alone = {kept[0]};
+            choose(mesh, &planes, &surfaces, least, m.s.base, instance, out, &chosen);
+            choose(mesh, &planes, nullptr, 0, m.s.base, instance, alone, nullptr);
+            CHECK(same(out, kept) && same(chosen, front) && same(alone, kept));
+            ++draws;
+            runs += mesh.pieces.size();
+            for (std::size_t r = 1; r < kept.size(); ++r) kept_runs += (kept[r].count + 3 * kRun - 1) / (3 * kRun);
+            for (std::size_t r = 1; r < front.size(); ++r) chosen_runs += (front[r].count + 3 * kRun - 1) / (3 * kRun);
+            whole += kept.size() == 2 && kept[1].count == mesh.triangles * 3;
+            nothing += kept.size() == 1;
+            ranges += kept.size() - 1;
+        }
+    }
+    const auto ull = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+    std::printf("mesh_runs_test: eight at a time: %llu draws of one part, %llu runs, %llu kept in %llu ranges, %llu of them walls; %llu whole, %llu not at all\n",
+                ull(draws), ull(runs), ull(kept_runs), ull(ranges), ull(chosen_runs), ull(whole), ull(nothing));
+    CHECK(kept_runs > runs / 5 && kept_runs < runs * 4 / 5 && chosen_runs > kept_runs / 10 && chosen_runs < kept_runs * 9 / 10 && ranges > draws &&
+          whole > draws / 50 && nothing > draws / 50 && whole + nothing < draws * 3 / 4);
 }
 
 // ---- what is refused
@@ -487,17 +678,54 @@ void cost() {
         keep(mesh, planes.data(), 0, 0, kept);
         best = std::min(best, ns(t2, clock::now()));
     }
-    std::printf("mesh_runs_test: %.1f ns a triangle to make, %.1f ns a piece to ask about (%zu pieces, %zu ranges)\n", ns(t0, t1) / mesh.triangles,
-                best / static_cast<double>(mesh.pieces.size()), mesh.pieces.size(), kept.size());
+    Screen screen;
+    screen.width = 1280, screen.height = -800;
+    screen.positive = screen.negative = true;
+    const std::vector<Surface> surfaces(mesh.parts.size(), surface(one, screen));
+    std::vector<Range> front;
+    double choice = 1e30;
+    for (int k = 0; k < 400; ++k) {
+        front.clear();
+        const auto t2 = clock::now();
+        walls(mesh, surfaces.data(), 4, kept.data(), kept.size(), front);
+        choice = std::min(choice, ns(t2, clock::now()));
+    }
+    std::printf("mesh_runs_test: %.1f ns a triangle to make, %.1f ns a piece to ask about (%zu pieces, %zu ranges), %.1f ns more to choose the walls\n",
+                ns(t0, t1) / mesh.triangles, best / static_cast<double>(mesh.pieces.size()), mesh.pieces.size(), kept.size(),
+                choice / static_cast<double>(mesh.pieces.size()));
     CHECK(!kept.empty() && kept[0].count < mesh.triangles * 3);  // (a side cuts it: the pieces were asked)
+
+    build(g, m, 1, 40000, true, false, false);
+    CHECK(!make(m.s, mesh));
+    low = mesh.whole[0].middle[1] - mesh.whole[0].half[1], high = mesh.whole[0].middle[1] + mesh.whole[0].half[1];
+    one.at[1][1] = one.sum[1][1] = 2 / (high - low);
+    one.at[1][3] = -2 * low / (high - low);
+    one.sum[1][3] = std::fabs(one.at[1][3]);
+    CHECK(vertex_affine::planes(one, mesh.reach, planes[0]));
+    const Surface face = surface(one, screen);
+    double each = 1e30, both = 1e30;
+    for (int k = 0; k < 400; ++k) {
+        kept.clear(), front.clear();
+        const auto t2 = clock::now();
+        keep(mesh, planes.data(), 0, 0, kept);
+        walls(mesh, &face, 4, kept.data(), kept.size(), front);
+        const auto t3 = clock::now();
+        kept.clear(), front.clear();
+        const auto t4 = clock::now();
+        choose(mesh, planes.data(), &face, 4, 0, 0, kept, &front);
+        both = std::min(both, ns(t4, clock::now())), each = std::min(each, ns(t2, t3));
+    }
+    std::printf("mesh_runs_test: a mesh of one part (%zu pieces): %.1f ns a piece for both, one after another, %.1f ns eight at a time\n", mesh.pieces.size(),
+                each / static_cast<double>(mesh.pieces.size()), both / static_cast<double>(mesh.pieces.size()));
 }
 
 }  // namespace
 
 int main() {
-    static_assert(sizeof(Piece) == 32 && sizeof(Range) == 16);
+    static_assert(sizeof(Piece) == 48 && sizeof(Range) == 16 && sizeof(Eight) == 320 && alignof(Eight) == 64);
     fields();
     meshes();
+    choices();
     refusals();
     cost();
     if (g_failures) std::fprintf(stderr, "mesh_runs_test: %d failures\n", g_failures);

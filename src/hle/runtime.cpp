@@ -10,6 +10,8 @@
 #include "core/config.h"
 #include "engine/addr.h"
 #include "engine/key_prompts.h"
+#include "engine/light_angles.h"
+#include "engine/nav_faces.h"
 #include "engine/menu_pointer.h"
 #include "engine/menu_close.h"
 #include "engine/matching_region.h"
@@ -415,6 +417,12 @@ void hle_patch_guest(ElfImage* image) {
     // GX's blend, depth-stencil and rasterizer states as host objects
     // (engine/gx_state.h).
     gx_state_install(image);
+    // An area's lights keep their directions, those straight up or down on
+    // every processor (engine/light_angles.h).
+    light_angles_install(image);
+    // The navigation meshes' changed faces keep the block they outgrew until
+    // no character reads it (engine/nav_faces.h).
+    nav_faces_install(image);
     params_install(image);
     lua_events_install(image);
     event_flags_install(image);
@@ -446,9 +454,8 @@ void hle_patch_guest(ElfImage* image) {
     // A fresh block of the draw tables a 0-byte request took is held, not free
     // (decomp/gx/pool_check.h); BBHOST_GX_POOL_HELD=0 leaves it reading 0.
     decomp_gx_pool_held_install(image);
-    // After the list: with the frame clock on, the frame rate's values a decomp
-    // converts every frame keep the game's only where that decomp is in place
-    // (engine/frame_rate.h).
+    // After the list: the frame rate's values a decomp converts every frame
+    // keep the game's only where that decomp is in place (engine/frame_rate.h).
     frame_rate_install_late(image);
     // After the list: GX's CreateBuffer tells the registry itself when it is
     // ours, else it is hooked (engine/gx_resources.h).

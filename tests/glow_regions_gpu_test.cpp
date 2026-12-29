@@ -9,6 +9,11 @@
 // regions the addition leaves out are given theirs
 // (shaders/glow_regions_alpha.frag). All cases go through the one buffer in
 // one submission, as a game's frames do. Exit 77 without a device.
+//
+// A software driver draws a plain quad as one rectangle and one that names its
+// viewport as two triangles: the texture coordinates come out a rounding apart,
+// which the linear filter shows in a texel now and then. There the whole passes
+// are drawn by the regions' vertex shader too, with every region lit.
 #include "glow_regions_reference.h"
 #include "host/shaders/glow_regions.spv.h"
 #include "host/shaders/glow_regions_alpha_frag.spv.h"
@@ -41,6 +46,7 @@ VkPhysicalDevice g_physical;
 VkDevice g_device;
 VkQueue g_queue;
 std::uint32_t g_family;
+bool g_software;
 
 std::uint32_t memory_type(std::uint32_t bits, VkMemoryPropertyFlags want) {
     VkPhysicalDeviceMemoryProperties mp{};
@@ -160,6 +166,7 @@ struct Case {
     std::vector<Image> pictures;  // the picture before the glow
     float spread = 3.0f, scale[2] = {5.0f, 3.0f};
     bool opaque = true;  // the picture's alpha is 1 all over
+    int ground = 0;      // the first image's where nothing shines
     Target t[kWays][kImages];
     Buffer in, constants, out, regions;
     VkDeviceSize in_bytes = 0, out_bytes = 0;
@@ -197,6 +204,7 @@ bool init() {
             if ((qs[k].queueFlags & want) != want) continue;
             g_physical = p;
             g_family = k;
+            g_software = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
             std::printf("device: %s\n", props.deviceName);
         }
     }
@@ -243,9 +251,11 @@ int main() {
             c->size[k][1] = half ? std::max(1, h / part) : h;
         }
         c->opaque = cases.size() % 2 == 0;
+        c->ground = static_cast<int>(cases.size() / 2 % 2);
+        c->name += ", a ground of alpha " + std::to_string(c->ground);
         for (int f = 0; f < kFrames; ++f) {
-            c->lights.push_back(shining(w, h, lights, next_seed()));
-            c->pictures.push_back(shining(w, h, 200, next_seed()));
+            c->lights.push_back(shining(w, h, lights, next_seed(), c->ground));
+            c->pictures.push_back(shining(w, h, 200, next_seed(), 1));
             if (c->opaque) continue;
             for (Texel& t : c->pictures.back().t) t[3] = static_cast<std::uint8_t>(r());
         }
@@ -265,9 +275,11 @@ int main() {
         add("a corner's texel " + std::to_string(corner), 517, 283, 2, 4.0f, 0);
         for (Image& a : cases.back()->lights) a.at(corner & 1 ? a.w - 1 : 0, corner & 2 ? a.h - 1 : 0)[static_cast<std::size_t>(corner % 3)] = 1;
     }
-    // Texels black in colour with another alpha than 1 are not black.
-    add("an alpha", 300, 200, 2, 3.0f, 0);
-    for (Image& a : cases.back()->lights) a.at(200, 100)[3] = 254;
+    // Texels black in colour with another alpha than the ground's are not black.
+    for (int n = 0; n < 4; ++n) {
+        add("an alpha", 300, 200, 2, 3.0f, 0);
+        for (Image& a : cases.back()->lights) a.at(200, 100)[3] = cases.back()->ground ? 254 : 1;
+    }
 
     const VkDescriptorSetLayoutBinding sort_binds[2] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                                                         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
@@ -389,17 +401,19 @@ int main() {
     // The one buffer of regions, and a draw's parameters (gcn::StageParams: its address in the second eight bytes).
     Buffer regions_buffer = make_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
-    Buffer params = make_buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
-    std::memset(params.map, 0, 256);
-    const std::uint64_t at = regions_buffer.address;
-    std::memcpy(params.map + 8, &at, 8);
+    Buffer every_region = make_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true);
+    std::memset(every_region.map, 0xff, 16);
+    Buffer params = make_buffer(2 * kStride, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
+    std::memset(params.map, 0, 2 * kStride);
+    std::memcpy(params.map + 8, &regions_buffer.address, 8);
+    std::memcpy(params.map + kStride + 8, &every_region.address, 8);
 
     const auto n = static_cast<std::uint32_t>(cases.size());
     constexpr std::uint32_t kReads = kWays * kImages;
     const VkDescriptorPoolSize sizes[5] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, (kReads + 1) * n}, {VK_DESCRIPTOR_TYPE_SAMPLER, kReads * n}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n},
-                                           {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kReads * n}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
+                                           {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kReads * n}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = (kReads + 1) * n + 1;
+    dpi.maxSets = (kReads + 1) * n + 2;
     dpi.poolSizeCount = 5;
     dpi.pPoolSizes = sizes;
     VkDescriptorPool pool{};
@@ -423,9 +437,11 @@ int main() {
         w.pBufferInfo = buffer;
         vkUpdateDescriptorSets(g_device, 1, &w, 0, nullptr);
     };
-    const VkDescriptorSet vertex = set_of(vertex_set);
-    const VkDescriptorBufferInfo params_info{params.buffer, 0, 256};
-    write(vertex, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &params_info);
+    const VkDescriptorSet vertex[2] = {set_of(vertex_set), set_of(vertex_set)};  // the regions found, every region
+    for (int k = 0; k < 2; ++k) {
+        const VkDescriptorBufferInfo params_info{params.buffer, kStride * static_cast<VkDeviceSize>(k), kStride};
+        write(vertex[k], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &params_info);
+    }
 
     for (auto& cp : cases) {
         Case& c = *cp;
@@ -494,6 +510,7 @@ int main() {
     };
     const auto draw = [&](Case& c, int way, const Step& s, bool by_regions, bool alpha) {
         const auto w = static_cast<std::uint32_t>(c.size[s.to][0]), h = static_cast<std::uint32_t>(c.size[s.to][1]);
+        const bool every = !by_regions && g_software && s.kind != Pass::kCopy;
         VkRenderingAttachmentInfo ai{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         ai.imageView = c.t[way][s.to].view;
         ai.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -505,13 +522,13 @@ int main() {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &ai;
         vkCmdBeginRendering(cmd, &ri);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[by_regions][s.kind - Pass::kCopy]);
-        const VkDescriptorSet sets[2] = {vertex, c.reads[way][s.from]};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[by_regions || every][s.kind - Pass::kCopy]);
+        const VkDescriptorSet sets[2] = {vertex[every], c.reads[way][s.from]};
         const std::uint32_t offset = s.constants < 0 ? 0 : static_cast<std::uint32_t>(kStride) * static_cast<std::uint32_t>(s.constants);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_layout, 0, 2, sets, 1, &offset);
         VkViewport vp[kViewports];
         for (VkViewport& v : vp) v = {0, static_cast<float>(h), static_cast<float>(w), -static_cast<float>(h), 0, 1};
-        if (by_regions) {
+        if (by_regions || every) {
             vkCmdSetViewport(cmd, 0, kViewports, vp);
             for (std::uint32_t d = 0; d < (alpha ? 2 : 1) * kDraws; ++d) {
                 if (d == kDraws) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, alpha_pipeline);
@@ -571,6 +588,14 @@ int main() {
             opaque.plain = c.opaque;
             opaque.to = first_name + kPicture;
             chain.next(opaque, false);
+            Pass light;  // the scene's glow, taken into the first image
+            light.plain = true;
+            light.eight = false;
+            light.with_alpha = !c.ground;
+            light.to = first_name + kLight;
+            light.from_w = light.to_w = static_cast<std::uint32_t>(c.size[kLight][0]);
+            light.from_h = light.to_h = static_cast<std::uint32_t>(c.size[kLight][1]);
+            chain.next(light, true);
             for (const Step& s : kSteps) {
                 Pass p;
                 p.kind = s.kind;
@@ -586,7 +611,8 @@ int main() {
                     const Taps t = taps_of(k.taps.data(), k.filter.data());
                     p.x = t.x;
                     p.y = t.y;
-                    p.plain = t.known && (s.kind == Pass::kAdd ? adds_nothing(c.scale[0]) : alpha_stays(t, c.scale[1]));
+                    for (const int g : {0, 1}) p.keeps[g] = s.kind == Pass::kAdd ? adds_nothing(c.scale[0]) : alpha_stays(t, c.scale[1], g);
+                    p.plain = t.known && (p.keeps[0] || p.keeps[1]);
                 }
                 const Chain::Answer a = chain.next(p, true);
                 if (a.sort) {
@@ -596,7 +622,7 @@ int main() {
                     const std::uint32_t none[2] = {};
                     vkCmdUpdateBuffer(cmd, regions_buffer.buffer, 0, sizeof(none), none);
                     barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-                    const Sort push = sort_of(p.from_w, p.from_h, a.reach);
+                    const Sort push = sort_of(p.from_w, p.from_h, a.reach, a.ground);
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sort_pipeline);
                     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sort_layout, 0, 1, &c.sorted, 0, nullptr);
                     vkCmdPushConstants(cmd, sort_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
@@ -605,7 +631,7 @@ int main() {
                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
                     const VkBufferCopy words{0, static_cast<VkDeviceSize>(f) * 8, 8};
                     vkCmdCopyBuffer(cmd, regions_buffer.buffer, c.regions.buffer, 1, &words);
-                    c.want[f] = regions(c.lights[static_cast<std::size_t>(f)], a.reach);
+                    c.want[f] = regions(c.lights[static_cast<std::size_t>(f)], a.reach, c.ground);
                 }
                 const bool by_regions = s.constants >= 0 && a.why == kByRegions;
                 c.by_regions[f] += by_regions;
@@ -659,8 +685,18 @@ int main() {
             for (int k = 0; k < kImages; ++k) {
                 const auto texels = static_cast<std::size_t>(bytes_of(c, k) / 4);
                 std::size_t differ = 0;
-                for (std::size_t t = 0; t < texels; ++t) differ += std::memcmp(a + 4 * t, a + c.out_bytes + 4 * t, 4) != 0;
-                if (differ) wrong += " " + std::to_string(differ) + " texels of " + kNames[k] + " in frame " + std::to_string(f);
+                std::string first;
+                for (std::size_t t = 0; t < texels; ++t) {
+                    const std::uint8_t *one = a + 4 * t, *whole = one + c.out_bytes;
+                    if (std::memcmp(one, whole, 4) == 0) continue;
+                    if (differ++ >= 4) continue;
+                    const int x = static_cast<int>(t) % c.size[k][0], y = static_cast<int>(t) / c.size[k][0];
+                    char b[128];
+                    std::snprintf(b, sizeof(b), " (%d, %d) in region %u: %d %d %d %d, whole %d %d %d %d;", x, y, region_of(x, y, c.size[k][0], c.size[k][1]), one[0], one[1],
+                                  one[2], one[3], whole[0], whole[1], whole[2], whole[3]);
+                    first += b;
+                }
+                if (differ) wrong += " " + std::to_string(differ) + " texels of " + kNames[k] + " in frame " + std::to_string(f) + first;
                 a += bytes_of(c, k);
             }
         }
@@ -682,8 +718,7 @@ int main() {
         }
         for (Buffer* b : {&cp->in, &cp->constants, &cp->out, &cp->regions}) free_buffer(*b);
     }
-    free_buffer(regions_buffer);
-    free_buffer(params);
+    for (Buffer* b : {&regions_buffer, &every_region, &params}) free_buffer(*b);
     vkDestroyCommandPool(g_device, commands, nullptr);
     vkDestroyDescriptorPool(g_device, pool, nullptr);
     vkDestroySampler(g_device, sampler, nullptr);

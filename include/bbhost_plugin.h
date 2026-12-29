@@ -355,7 +355,8 @@ typedef struct BbRenderCall {
     const BbFrameInfo* frame;      /* this frame's (this call only) */
     const BbRenderDevice* device;  /* the run's (valid for the whole run) */
     BbRenderImage scene;           /* the lit 3D at the render size in linear light, before the post-processing:
-                                      RGBA16F, or B10G11R11 with the Performance patch. Written before the upscale
+                                      RGBA16F, or B10G11R11 with Colour precision at Reduced (the default on
+                                      integrated graphics) and up to v0.3.1. Written before the upscale
                                       (BB_IMAGE_WRITE), read after it. A render target: sampled and transfer, never
                                       storage - a hook copies or blits its result in */
     BbRenderImage depth;           /* the G-buffer's depth at the render size, jittered as the scene (read) */

@@ -22,6 +22,7 @@
 #include "engine/hud_layout.h"
 #include "engine/font_handle_set.h"
 #include "engine/live_resolution.h"
+#include "engine/renderer_switches.h"
 #include "engine/unread_maps.h"
 #include "engine/scene_copy.h"
 #include "engine/loading.h"
@@ -96,8 +97,13 @@ namespace {
 //     a jump to a stub that does the same copy with the amount ANDed with a
 //     mask the host owns: all ones for on, 0 for off. The code is written
 //     once, at load; turning it on or off is one store to the mask.
-//   - Motion blur and depth of field are YEBIS's own switches, cleared in the
-//     block each view (kBlurOn and kDofEnable below).
+//   - Motion blur, depth of field and the light shafts are YEBIS's own
+//     switches, cleared in the block each view (kBlurOn, kDofEnable and
+//     kLightShaftOn below).
+//   - Skin lighting, screen space reflections and the dynamic lights'
+//     shadows are switches of the renderer's again
+//     (engine/renderer_switches.h), and so is the water interaction, which
+//     is held off.
 //   - Bloom and vignette are two of the area's draw parameters, changed in the
 //     block the game hands YEBIS each frame - "Draw parameters" below.
 constexpr std::uint64_t kRenderView = 0x269e990;
@@ -123,19 +129,9 @@ constexpr std::size_t kVelocityFlag = 0x2969, kCameraBlur = 0x2a10;
 // The resource setup makes the velocity map under either bit (`test ax, 0x420`
 // at 0x26c3d8f); the scene's main renderer has 0x400 alone.
 constexpr std::uint64_t kBlurCapability = 0x420;
-// Screen space reflections' switch (+0x2974): the patched resource setup sets
-// it as it makes the reflections' targets (engine/patch_manifest.cpp ssr), and
-// the scene renderer runs the pass each frame it is on. With the setting off
-// it is cleared every view - the targets stay until the next start.
-constexpr std::size_t kSsrFlag = 0x2974;
-std::atomic<bool> g_ssr_off{false};
-// The dynamic lights' shadows (+0x296e, the constructor's first flag; Kyo's
-// Disable Dynamic Light Shadows patch zeroed its immediate): with Dynamic
-// light shadows off cleared every view, on given back to the renderers it
-// was cleared on (the render thread alone).
-constexpr std::size_t kDynamicShadowFlag = 0x296e;
-std::atomic<bool> g_dyn_shadows_off{false};
-std::uint8_t* g_dyn_cleared[16] = {};
+// Skin lighting, screen space reflections, the dynamic lights' shadows and the
+// water interaction (engine/renderer_switches.h).
+renderer_switches::Switches g_switches;
 // Bumped when the SSAO, AA or HD motion blur settings change: each renderer
 // is given the values once a generation (render_view_hook). 0: never
 // changed - the game's.
@@ -254,9 +250,14 @@ constexpr std::size_t kDofEnable = 0x1ac;
 // build. Until 2026-12-22 the setting's Off patched the first and the last of
 // the three to pass every pixel through, and the 4-sample one blurred on.
 constexpr std::size_t kBlurOn = 0x1dc;
+// The light shafts' switch: the block's +0x130, the area's "Yebis-LightShaft
+// Enable", which the flip pass hands to YEBIS for its one light (0x25d75c6,
+// ppfx_set_light_shaft_source_enable). The Research Hall with the Astral
+// Clocktower and some of the cutscenes have it on.
+constexpr std::size_t kLightShaftOn = 0x130;
 std::uint8_t* g_post_block = nullptr;
 std::atomic<float> g_bloom{1.0f}, g_saturation{1.0f};
-std::atomic<bool> g_vignette{true}, g_dof{true};
+std::atomic<bool> g_vignette{true}, g_dof{true}, g_light_shafts{true};
 
 // A plugin's look (plugin API 29's post_look, graphics_look_set): the fields
 // it writes in the block, each a 4-byte cell, as YEBIS's apply (sub_25d5f80)
@@ -863,9 +864,31 @@ void settings_changed(const HostSettings& hs) {
         g_camera_blur.store(hs.hd_motion_blur);
         g_flags_gen.fetch_add(1, std::memory_order_release);
     }
-    g_ssr_off.store(!hs.ssr, std::memory_order_relaxed);
+    // The effects Performance mode takes off with the rest.
+    const bool shafts = hs.light_shafts && !hs.performance_mode, skin = hs.skin_lighting && !hs.performance_mode,
+               light_shadows = hs.dynamic_shadows && !hs.performance_mode;
+    g_light_shafts.store(shafts);
+    // The water interaction, of which nothing ever shows (docs/rendering.md):
+    // BBHOST_WATER_INTERACTION=1 has it run as the game does.
+    static const bool water = [] {
+        const char* e = std::getenv("BBHOST_WATER_INTERACTION");
+        return e && e[0] == '1';
+    }();
+    bool on[renderer_switches::kSwitches] = {};
+    on[renderer_switches::kSkinLighting] = skin;
+    on[renderer_switches::kReflections] = hs.ssr;
+    on[renderer_switches::kLightShadows] = light_shadows;
+    on[renderer_switches::kWaterInteraction] = water;
+    g_switches.want(on);
+    static int said = -1;
+    const int now = shafts | skin << 1 | hs.ssr << 2 | light_shadows << 3;
+    if (now != said) {
+        said = now;
+        const auto word = [](bool b) { return b ? "on" : "off"; };
+        host_log("graphics: light shafts %s, skin lighting %s, screen space reflections %s, dynamic light shadows %s, water interaction %s",
+                 word(shafts), word(skin), word(hs.ssr), word(light_shadows), word(water));
+    }
     text_scale_set(hs.text_scale);
-    g_dyn_shadows_off.store(!hs.dynamic_shadows || hs.performance_mode, std::memory_order_relaxed);
     set_chromatic_aberration(hs.chromatic_aberration && !hs.performance_mode);
     g_bloom.store(hs.bloom);
     g_saturation.store(hs.saturation);
@@ -1373,10 +1396,12 @@ GUEST_ABI std::int64_t yebis_record_hook(std::uint64_t, const std::uint64_t* sav
         power = 0.0f;
         std::memcpy(g_post_block + kVignettePower, &power, 4);
     }
-    // Depth of field and motion blur off: YEBIS's own switches, every view (kDofEnable, kBlurOn).
+    // Depth of field, motion blur and the light shafts off: YEBIS's own switches, every view
+    // (kDofEnable, kBlurOn, kLightShaftOn).
     const std::int32_t off = 0;
     if (!g_dof.load(std::memory_order_relaxed)) std::memcpy(g_post_block + kDofEnable, &off, 4);
     if (!g_blur_setting.load(std::memory_order_relaxed)) std::memcpy(g_post_block + kBlurOn, &off, 4);
+    if (!g_light_shafts.load(std::memory_order_relaxed)) std::memcpy(g_post_block + kLightShaftOn, &off, 4);
     for (int i = 0; i < g_post_poke.n; ++i) {
         std::memcpy(g_post_block + g_post_poke.off[i], &g_post_poke.value[i], 4);
     }
@@ -1844,7 +1869,6 @@ constexpr std::uint8_t kTileCtorWas[2][10] = {{0xc7, 0x83, 0xa8, 0x78, 0x00, 0x0
 GuestMemory g_tile_mem{};
 std::uint64_t g_tile_ctor[2] = {0, 0};  // the immediates' addresses, slid (0: not ours to write)
 std::mutex g_tile_mu;
-bool g_task_steal = false;                          // BBHOST_TASK_TUNE=s (task_tune_install, task_steal_tick, below)
 
 // The tile for a frame of fw x fh (the window, the display in fullscreen, or
 // the render size headless): the frame over the tiles a side, or a fixed
@@ -2013,32 +2037,41 @@ void lod_bias_install(ElfImage* image) {
     }
 }
 
-// BBHOST_TASK_TUNE (experiment, from the community "Performance Patch v3"):
-// "g" sets the render job granularities in .data - EntityDrawTask 4 -> 1
-// (0x5522750), InstanceTask 2 -> 1 (0x553acd4), Matrix 5 -> 30 (0x553ac90) -
-// and "s" turns on the graphics manager's render task stealing (+0x78bd).
-void task_tune_install(ElfImage* image) {
-    const char* e = std::getenv("BBHOST_TASK_TUNE");
-    if (!e || !*e) return;
-    const auto at = [&](std::uint64_t bn) { return image->mem.slide + (bn - kPreferredGuestSlide); };
-    if (std::strchr(e, 'g')) {
-        struct W { std::uint64_t bn; std::uint32_t was, now; } const ws[] = {{0x5522750, 4, 1}, {0x553acd4, 2, 1}, {0x553ac90, 5, 30}};
-        for (const W& w : ws) {
-            auto* p = static_cast<std::uint32_t*>(guest_ptr(image->mem, at(w.bn)));
-            if (*p != w.was || !guest_protect_rw(&image->mem, at(w.bn) & ~0xfffull, 0x1000)) continue;
-            *p = w.now;
-            host_log("graphics: task granularity 0x%llx %u -> %u (BBHOST_TASK_TUNE)", static_cast<unsigned long long>(w.bn), w.was, w.now);
-        }
+// ---- The render jobs' task stealing ---------------------------------------------
+//
+// "Enable Task Stealing" is the game's own, in its debug menu, and off: the
+// GraphicsManager's +0x78bd, which its constructor clears (sub_26958d0: mov
+// byte [rbx+0x78bd], 0 at 0x2695cfe), nothing else writes, and each render
+// queue is given (0x26b0e1c). Off, a run of draws long enough to be cut becomes
+// equal parts, each fixed beforehand to one of the threads that record it. On,
+// it is one job in about as many parts, and a thread done early takes half of
+// what another still has (src/decomp/gx/render_queue.cpp): the same draws in
+// the same order in the frame. What bbhost's own queue does above 60 fps is
+// built on it, and it was on in the Performance patch bbhost had built in from
+// v0.2.27 to v0.3.1. BBHOST_TASK_STEALING=0: off, as the game has it.
+constexpr std::uint64_t kTaskStealingCtor = 0x2695cfe;
+void task_stealing_install(ElfImage* image) {
+    if (const char* e = std::getenv("BBHOST_TASK_STEALING"); e && e[0] == '0') {
+        host_log("graphics: the render jobs' task stealing off, as the game has it (BBHOST_TASK_STEALING=0)");
+        return;
     }
-    g_task_steal = std::strchr(e, 's') != nullptr;
-}
-
-// BBHOST_TASK_TUNE=s: the render task stealing held on in the live manager
-// each view (the experiment's switch rode on the light grid's per-frame
-// write, which is gone now that the grid is set at its source).
-void task_steal_tick() {
-    const std::uint64_t gm = g_graphics_manager ? *g_graphics_manager : 0;
-    if (gm) *reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(gm + 0x78bd)) = 1;
+    static constexpr std::uint8_t kClears[6] = {0xc6, 0x83, 0xbd, 0x78, 0x00, 0x00};  // and the byte it writes
+    const std::uint64_t at = image->mem.slide + (kTaskStealingCtor - kPreferredGuestSlide);
+    auto* p = static_cast<std::uint8_t*>(guest_ptr(image->mem, at));
+    if (std::memcmp(p, kClears, sizeof kClears) != 0) {
+        host_log("graphics: refused, 0x%llx is not where the GraphicsManager's constructor clears its task stealing",
+                 static_cast<unsigned long long>(kTaskStealingCtor));
+        return;
+    }
+    if (p[6] == 0) {  // (a player's patch file may have set it)
+        if (!guest_protect_rwx(&image->mem, at & ~0xfffull, 0x1000)) {
+            host_log("graphics: cannot unprotect the GraphicsManager's constructor; the render jobs' task stealing stays off");
+            return;
+        }
+        p[6] = 1;
+        guest_protect_rx(&image->mem, at & ~0xfffull, 0x1000);
+    }
+    host_log("graphics: the render jobs' task stealing on (the game's own option; BBHOST_TASK_STEALING=0: off)");
 }
 
 void light_grid_install(ElfImage* image) {
@@ -2056,9 +2089,8 @@ void light_grid_install(ElfImage* image) {
         g_tile_fixed[1] = static_cast<std::uint32_t>(std::atoi(std::strchr(e, 'x') + 1));
     }
     const auto at = [&](std::uint64_t bn) { return image->mem.slide + (bn - kPreferredGuestSlide); };
-    // The game's 3x3, or 1x1 already: a patch list's (Performance Patch v3
-    // writes the split and a 1920x1080 tile, and with it applied this
-    // refused, so the tile never followed the window - Kyo's log, 2026-10-14).
+    // The game's 3x3, or 1x1 already: a player's patch file may write the
+    // split and a tile of its own, which would not follow the window.
     auto* div = static_cast<std::uint32_t*>(guest_ptr(image->mem, at(kLightGridDiv)));
     const bool patched = div[0] == 1 && div[1] == 1;
     if (!patched && (div[0] != 3 || div[1] != 3)) {
@@ -2108,7 +2140,6 @@ GUEST_ABI std::int64_t render_view_hook(std::uint64_t, const std::uint64_t* save
     camera_tick();
     lod_bias_tick();
     onepass_probe_tick();
-    if (g_task_steal) task_steal_tick();
     if (g_graphics_manager) light_grid_render_size_tick();
     drawparam_probe(reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(saved[5])),
                     reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(saved[0])));
@@ -2145,26 +2176,13 @@ GUEST_ABI std::int64_t render_view_hook(std::uint64_t, const std::uint64_t* save
             for (GivenRenderer& e : g_given) {
                 if (reinterpret_cast<std::uint64_t>(e.renderer) == c) e = GivenRenderer{};
             }
+            g_switches.made(reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(c)));
         }
         g_made.clear();
         g_made_any.store(false, std::memory_order_relaxed);
     }
     auto* r = reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(saved[0]));
-    // Screen space reflections off: every view, as a rebuild of the targets
-    // (a Resolution change) sets the switch again.
-    if (r && g_ssr_off.load(std::memory_order_relaxed)) r[kSsrFlag] = 0;
-    if (r) {
-        const bool off = g_dyn_shadows_off.load(std::memory_order_relaxed);
-        std::uint8_t** slot = nullptr;
-        for (std::uint8_t*& c : g_dyn_cleared) slot = c == r ? &c : !slot && !c ? &c : slot;
-        if (off) {
-            r[kDynamicShadowFlag] = 0;
-            if (slot && !*slot) *slot = r;
-        } else if (slot && *slot == r) {
-            r[kDynamicShadowFlag] = 1;
-            *slot = nullptr;
-        }
-    }
+    if (r) g_switches.view(r);
     // The velocity map, while an upscaler or frame generation takes motion
     // from it: on every view, whatever turned it off in between - the debug
     // menu's sgScene motion blur switch is the same byte. The upscaler learns
@@ -2311,7 +2329,7 @@ GUEST_ABI std::int64_t small_depths_hook(std::uint64_t, const std::uint64_t* sav
     std::memcpy(&water, r + kWaterView, sizeof(water));
     unread_maps::Readers who;
     who.velocity = r[kVelocityFlag] && (mode == unread_maps::kLeftOut || g_map_read.load(std::memory_order_relaxed));
-    who.reflections = r[kSsrFlag] != 0;
+    who.reflections = r[renderer_switches::kPlaces[renderer_switches::kReflections].at] != 0;
     who.old_blurs = r[kOldFocusFlag] || r[kOldBlurFlag];
     who.water = water && !live_resolution_water_wave_full() && reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(water))[kViewAsked] &&
                 r[kWaterFlag];
@@ -2597,7 +2615,7 @@ void live_install(ElfImage* image) {
     g_slide = image->mem.slide;
     light_grid_install(image);
     lod_bias_install(image);
-    task_tune_install(image);
+    task_stealing_install(image);
     const auto at = [&](std::uint64_t bn) { return image->mem.slide + (bn - kPreferredGuestSlide); };
     const std::uint64_t ca = at(kCaCopy);
     {

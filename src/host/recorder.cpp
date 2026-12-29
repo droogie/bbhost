@@ -44,6 +44,7 @@
 // recorded in place (R3); and the recorder again before a command buffer goes
 // to bb-submit (R4).
 
+#include "host/front_compare.h"
 #include "host/gpu_internal.h"
 #include "core/profile.h"
 #include "host/gpu_markers.h"
@@ -65,6 +66,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -89,7 +91,7 @@ const char* stream::op_name(stream::Op op) {
                                         "copy queries",   "timestamp",    "bind pipeline",  "bind sets",     "push constants", "update sets",
                                         "dispatch",       "clear depth",  "copy image",     "dispatch indirect", "marker",
                                         "push buffers",   "list draw",    "list run",       "update buffer",
-                                        "marker window",  "held draw",    "host draw"};
+                                        "marker window",  "held draw",    "host draw",      "cut"};
     static_assert(sizeof(names) / sizeof(names[0]) == static_cast<std::size_t>(stream::Op::kCount), "a name for every op");
     const auto k = static_cast<std::size_t>(op);
     return k < static_cast<std::size_t>(stream::Op::kCount) ? names[k] : "?";
@@ -265,6 +267,10 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     // draws on the recorder.
     bool marker = false;
     std::uint32_t marker_value = 0;
+    // What it does to a pass whose walls go first, and its own of them (DrawCmds::front).
+    bool fronted = false;
+    DrawFront front{};
+    std::vector<mesh_runs::Range> front_ranges;  // DrawFront::ranges
     // Pass changes, replayed after the descriptor writes and before the binds.
     bool end_pass = false, begin_pass = false;
     bool end_pass_barrier = true;  // the end's barrier with it
@@ -300,7 +306,7 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
         write_image.clear();
         pipeline = VK_NULL_HANDLE;
         raster_discard = false;
-        library = bind_sets = viewport = scissor = bounds = stencil = blend = index = draw = marker = false;
+        library = bind_sets = viewport = scissor = bounds = stencil = blend = index = draw = marker = fronted = false;
         second = second_restore = VK_NULL_HANDLE;
         stage_set_bound = false;
         end_pass = begin_pass = false;
@@ -314,6 +320,7 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
         vb_strides = false;
         // (There are 16 thousand list packets: each keeps room for a short list, a long one's goes back.)
         if (ranges.capacity() > 32) std::vector<mesh_runs::Range>().swap(ranges);
+        if (front_ranges.capacity() > 32) std::vector<mesh_runs::Range>().swap(front_ranges);
     }
 };
 
@@ -604,8 +611,8 @@ void trace_mark(std::uint32_t value) {  // a draw or dispatch with its marker, r
     }
 }
 // Which ops between draws get the front end's word (host/gpu_markers.h): those where the front end stops or the pass
-// changes - barriers, pass ends and begins, the host's own dispatches, the presenter's command
-// buffer. Every op is noted all the same. The front end runs on past the others until such an op, so the word it
+// changes - barriers, pass ends and begins, the host's own dispatches. (The presenter's command buffer has a word of its
+// own.) Every op is noted all the same. The front end runs on past the others until such an op, so the word it
 // leaves at a loss is one of these as a rule, and the loss report lists the ops after it that had none. What that
 // gives up: where the front end itself was held between two of them (a full queue ahead of it), which a word on every
 // op would show. BBHOST_GPU_MARKER_OPS=all writes it before every op, for that, at a cost: on NVIDIA's GPUs a word
@@ -625,7 +632,6 @@ bool word_on(Op kind) {
     case Op::kBeginRendering:
     case Op::kDispatch:
     case Op::kDispatchIndirect:
-    case Op::kForeignSubmit:
     case Op::kMarkerWindow: return true;
     default: return false;
     }
@@ -683,16 +689,169 @@ void record_marker_window(VkCommandBuffer cmd, std::uint32_t value) {
 }
 std::uint64_t extent_word(const VkRect2D& r) { return static_cast<std::uint64_t>(r.extent.width) << 32 | r.extent.height; }
 
-// A draw packet replayed into `cmd`. A segment's (stage 4b.2, kListRun): `dyn`
-// and `prev_dyn` the dynamic offsets of this packet and the one before, its
-// params blocks' places in the pool's region (the packets keep their block
-// indices: one that falls back is spliced as before). Nothing in the packet is
-// written: it may be replayed again.
-// `whole`: its draw is drawn whole, cut or not.
-void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = nullptr, const std::uint32_t* dyn = nullptr,
-                   const std::uint32_t* prev_dyn = nullptr, bool whole = false) {
-    const std::uint32_t* const p_dyn = dyn ? dyn : p.dynamic;
-    const std::uint32_t* const q_dyn = prev ? (prev_dyn ? prev_dyn : prev->dynamic) : nullptr;
+// A packet's constant buffers, pushed into set 2.
+void push_packet_buffers(VkCommandBuffer cmd, const DrawPacket& p) {
+    if (!p.pushes) return;
+    VkWriteDescriptorSet writes[2 * gcn::kMaxBuffers];
+    for (std::uint32_t k = 0; k < p.pushes; ++k) {
+        writes[k] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[k].dstBinding = p.push_binding[k];
+        writes[k].descriptorCount = 1;
+        writes[k].descriptorType = (p.push_uniform >> k) & 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[k].pBufferInfo = &p.push_infos[k];
+    }
+    g.cmd_push_descriptor_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 2, p.pushes, writes);
+}
+void bind_packet_vertices(VkCommandBuffer cmd, const DrawPacket& p) {
+    if (p.vb_strides) vkCmdBindVertexBuffers2(cmd, 0, p.vertex_buffers, p.vb, p.vb_offset, nullptr, p.vb_stride);
+    else vkCmdBindVertexBuffers(cmd, 0, p.vertex_buffers, p.vb, p.vb_offset);
+}
+
+// ---- the walls of a pass first (BBHOST_DEPTH_FIRST, host/depth_first.h) ----
+//
+// Where such a pass begins the recording is cut (Op::kCut): its command buffer is ended, and the pass and all behind it goes
+// into another, with a third to come between the two for the depth of the walls. A render pass may go on from one command
+// buffer of a submission in the next (VK_RENDERING_SUSPENDING_BIT, VK_RENDERING_RESUMING_BIT). So the walls' is the beginning of
+// the pass itself, with its attachments and what they are loaded with, and between the two nothing is flushed or waited for.
+// The pass's draws are replayed as they come, and as each is, the walls it has go into the walls' command buffer, which will
+// run ahead of all of them: as long as the draws up to it allow that, which depth_first::Pass says.
+//
+// All of it is the replaying thread's; whoever records in place has drained the recorder, and may touch it then (in_place).
+struct Front {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;    // the walls'; null: no pass that is cut
+    VkCommandBuffer whole = VK_NULL_HANDLE;  // to compare: the pass's as it comes, into the images of `job`; null: not compared
+    front_compare::Job* job = nullptr;
+    bool compared = false;                   // ... and nothing came in it that cannot be drawn twice
+    bool begun = false;                      // the pass, in all of them
+    depth_first::Pass pass;
+    // What is bound in the walls'.
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkViewport viewport{};
+    VkRect2D scissor{};
+    VkCullModeFlags cull = ~0u;
+    VkFrontFace face = VK_FRONT_FACE_MAX_ENUM;
+    VkBool32 depth_clamp = ~0u;
+};
+Front g_front;
+struct FrontCounts {  // the replaying thread's, read by the report
+    std::atomic<std::uint64_t> passes{0}, draws{0}, walled{0}, ranges{0}, triangles{0};
+    std::atomic<std::uint64_t> ended[depth_first::kWhys] = {};
+    std::atomic<std::uint64_t> not_compared{0};
+} g_front_counts;
+std::mutex g_front_enders_mu;
+std::map<std::string, std::uint64_t> g_front_enders;  // under it: the draws after which no wall may go first, by their pipelines
+
+// The pass is not compared after all.
+void front_not_compared() {
+    if (std::exchange(g_front.compared, false)) add_relaxed(g_front_counts.not_compared, 1);
+}
+// Something else than a draw in the pass.
+void front_other() {
+    if (!g_front.begun) return;
+    g_front.pass.other();
+    front_not_compared();
+}
+// The pass is over, or the recording is.
+void front_end() {
+    Front& f = g_front;
+    if (!f.cmd) return;
+    if (f.begun) {
+        vkCmdEndRendering(f.cmd);
+        add_relaxed(g_front_counts.passes, 1);
+        add_relaxed(g_front_counts.ended[f.pass.why], 1);
+    }
+    vkEndCommandBuffer(f.cmd);
+    if (f.whole) {
+        if (f.begun) vkCmdEndRendering(f.whole);
+        vkEndCommandBuffer(f.whole);
+    }
+    f = Front{};
+}
+void begin_rendering(VkCommandBuffer cmd, const VkRenderingInfo& ri) {
+    Front& f = g_front;
+    if (!f.cmd || f.begun) {
+        vkCmdBeginRendering(cmd, &ri);
+        return;
+    }
+    f.begun = true;
+    if (f.whole) front_compare::begin(f.whole, *f.job, ri);
+    VkRenderingInfo part = ri;
+    part.flags = ri.flags | VK_RENDERING_SUSPENDING_BIT;
+    vkCmdBeginRendering(f.cmd, &part);
+    part.flags = ri.flags | VK_RENDERING_RESUMING_BIT;
+    vkCmdBeginRendering(cmd, &part);
+}
+// The pass's end, in the command buffer that goes on.
+void end_rendering(VkCommandBuffer cmd, bool barrier) {
+    front_compare::Job* const job = g_front.begun && g_front.compared ? g_front.job : nullptr;
+    front_end();
+    record_end_rendering(cmd, barrier);
+    if (job) front_compare::compare(cmd, *job);
+}
+// The records that leave a pass's draws as they are: the draws, and what goes on beside them.
+bool front_passes_over(Op kind) {
+    switch (kind) {
+    case Op::kDrawState:
+    case Op::kListDraw:
+    case Op::kListRun:
+    case Op::kUpdateSets:
+    case Op::kTimestamp:
+    case Op::kMarker:
+    case Op::kMarkerWindow:
+    case Op::kEndRendering:
+    case Op::kEndSubmit: return true;
+    default: return false;
+    }
+}
+// A draw of the pass: its walls, where they may go first. `dyn`: as replay_packet has it.
+void front_draw(const DrawPacket& p, const std::uint32_t* dyn) {
+    Front& f = g_front;
+    if (f.pass.why != depth_first::kOpen || !p.draw) return;
+    add_relaxed(g_front_counts.draws, 1);
+    const bool plain = p.fronted && !p.second && !p.call.query_pool && !p.call.query_pipeline;
+    if (!plain) f.pass.other();
+    else f.pass.draw(p.front.effect);
+    if (f.pass.why != depth_first::kOpen) {
+        static constexpr const char* kHow[depth_first::kWhys] = {"", ", its tests", ", what it leaves", ", more than a draw"};
+        std::lock_guard<std::mutex> lk(g_front_enders_mu);
+        ++g_front_enders[(p.fronted && p.front.who ? *p.front.who : std::string("a draw that says nothing of itself")) + kHow[f.pass.why]];
+        return;
+    }
+    const DrawFront& w = p.front;
+    if (!w.pipeline) return;
+    if (f.pipeline != w.pipeline) vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, f.pipeline = w.pipeline);
+    if (std::memcmp(&f.viewport, &w.viewport, sizeof(f.viewport)) != 0) {
+        f.viewport = w.viewport;
+        vkCmdSetViewport(f.cmd, 0, 1, &f.viewport);
+    }
+    if (std::memcmp(&f.scissor, &w.scissor, sizeof(f.scissor)) != 0) {
+        f.scissor = w.scissor;
+        vkCmdSetScissor(f.cmd, 0, 1, &f.scissor);
+    }
+    if (f.cull != w.cull) vkCmdSetCullMode(f.cmd, f.cull = w.cull);
+    if (f.face != w.face) vkCmdSetFrontFace(f.cmd, f.face = w.face);
+    if (g.dynamic_depth_clamp && f.depth_clamp != w.depth_clamp) g.cmd_set_depth_clamp_enable(f.cmd, f.depth_clamp = w.depth_clamp);
+    vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, 2, p.sets, p.dynamic_count, dyn);
+    if (p.bindless) vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 3, 1, &g.bindless_set, 0, nullptr);
+    push_packet_buffers(f.cmd, p);
+    vkCmdBindIndexBuffer(f.cmd, w.indices, w.at, w.type);
+    bind_packet_vertices(f.cmd, p);
+    DrawCall walls;
+    walls.kind = DrawCall::kIndexed;
+    walls.instances = p.call.instances;
+    walls.cut = true;
+    walls.ranges = p.front_ranges.data();
+    walls.nranges = static_cast<std::uint32_t>(p.front_ranges.size());
+    record_draw_call(f.cmd, walls);
+    std::uint64_t indices = 0;
+    for (const mesh_runs::Range& r : p.front_ranges) indices += r.count;
+    add_relaxed(g_front_counts.walled, 1);
+    add_relaxed(g_front_counts.ranges, p.front_ranges.size());
+    add_relaxed(g_front_counts.triangles, indices / 3);
+}
+
+// What a packet has before its draw: the descriptor writes, and the pass changes and copies.
+void replay_packet_head(DrawPacket& p, VkCommandBuffer cmd) {
     if (!p.taken_writes.empty()) {
         vkUpdateDescriptorSets(g.device, static_cast<std::uint32_t>(p.taken_writes.size()), p.taken_writes.data(), 0, nullptr);
     }
@@ -706,7 +865,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = 
     }
     if (p.end_pass) {
         op_marker(cmd, Op::kEndRendering, p.end_pass_barrier);
-        record_end_rendering(cmd, p.end_pass_barrier);
+        end_rendering(cmd, p.end_pass_barrier);
     }
     if (p.xfer_begin) {
         op_marker(cmd, Op::kTransferBarrier, 1);
@@ -736,8 +895,12 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = 
         p.rendering.pDepthAttachment = p.has_depth ? &p.depth_att : nullptr;
         p.rendering.pStencilAttachment = p.has_stencil ? &p.stencil_att : nullptr;
         op_marker(cmd, Op::kBeginRendering, p.rendering.colorAttachmentCount, p.has_depth, extent_word(p.rendering.renderArea));
-        vkCmdBeginRendering(cmd, &p.rendering);
+        begin_rendering(cmd, p.rendering);
     }
+}
+// Its binds and its draw, as replay_packet has them.
+void replay_packet_draw(const DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, const std::uint32_t* p_dyn, const std::uint32_t* q_dyn,
+                        bool whole) {
     // (A packet with a pass change, copies or a transfer is never chained: its own work comes between.)
     const bool same_pl = prev && p.pipeline && prev->pipeline == p.pipeline && prev->raster_discard == p.raster_discard && !p.end_pass &&
                          !p.begin_pass && !p.xfer_begin && !p.ncopies && !p.nregions;
@@ -765,17 +928,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = 
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.stage_set_layout, p.stage_set_index, 1, &p.stage_set,
                                 p.stage_set_dynamic_count, p.stage_set_dynamic);
     }
-    if (p.pushes) {
-        VkWriteDescriptorSet writes[2 * gcn::kMaxBuffers];
-        for (std::uint32_t k = 0; k < p.pushes; ++k) {
-            writes[k] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            writes[k].dstBinding = p.push_binding[k];
-            writes[k].descriptorCount = 1;
-            writes[k].descriptorType = (p.push_uniform >> k) & 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[k].pBufferInfo = &p.push_infos[k];
-        }
-        g.cmd_push_descriptor_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 2, p.pushes, writes);
-    }
+    push_packet_buffers(cmd, p);
     const auto same_dyn = [&](bool mine, bool theirs, const void* a, const void* b, std::size_t n) {
         const bool same = same_pl && mine && theirs && std::memcmp(a, b, n) == 0;
         if (same) ++skipped;
@@ -798,10 +951,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = 
                          std::memcmp(prev->vb, p.vb, sizeof(VkBuffer) * p.vertex_buffers) == 0 &&
                          std::memcmp(prev->vb_offset, p.vb_offset, sizeof(VkDeviceSize) * p.vertex_buffers) == 0 && prev->vb_strides == p.vb_strides &&
                          (!p.vb_strides || std::memcmp(prev->vb_stride, p.vb_stride, sizeof(VkDeviceSize) * p.vertex_buffers) == 0);
-    if (p.vertex_buffers && !same_vb) {
-        if (p.vb_strides) vkCmdBindVertexBuffers2(cmd, 0, p.vertex_buffers, p.vb, p.vb_offset, nullptr, p.vb_stride);
-        else vkCmdBindVertexBuffers(cmd, 0, p.vertex_buffers, p.vb, p.vb_offset);
-    }
+    if (p.vertex_buffers && !same_vb) bind_packet_vertices(cmd, p);
     else if (p.vertex_buffers) ++skipped;
     if (prev) {
         g_list_chained.fetch_add(1, std::memory_order_relaxed);
@@ -823,6 +973,25 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = 
         t_after = p.marker_value;
         trace_mark(p.marker_value);
     }
+}
+// A draw packet replayed into `cmd`. A segment's (stage 4b.2, kListRun): `dyn`
+// and `prev_dyn` the dynamic offsets of this packet and the one before, its
+// params blocks' places in the pool's region (the packets keep their block
+// indices: one that falls back is spliced as before). Nothing in the packet is
+// written: it may be replayed again.
+// `whole`: its draw is drawn whole, cut or not.
+void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = nullptr, const std::uint32_t* dyn = nullptr,
+                   const std::uint32_t* prev_dyn = nullptr, bool whole = false) {
+    const std::uint32_t* const p_dyn = dyn ? dyn : p.dynamic;
+    const std::uint32_t* const q_dyn = prev ? (prev_dyn ? prev_dyn : prev->dynamic) : nullptr;
+    replay_packet_head(p, cmd);
+    if (g_front.begun) {
+        front_draw(p, p_dyn);
+        // (What a draw counts, or writes beside its pass, happens once.)
+        if (p.call.query_pool || p.call.query_pipeline || p.marker) front_not_compared();
+        if (g_front.compared) replay_packet_draw(p, g_front.whole, prev, p_dyn, q_dyn, whole);
+    }
+    replay_packet_draw(p, cmd, prev, p_dyn, q_dyn, whole);
 }
 
 // ---- reading records ----
@@ -874,6 +1043,7 @@ void replay_block(const Block& b) {
                 }
             }
         } list_prev_end;
+        if (g_front.begun && !front_passes_over(h->kind)) front_other();
         switch (h->kind) {
         case Op::kBegin: {
             const auto* r = reinterpret_cast<const stream::Begin*>(p);
@@ -888,6 +1058,7 @@ void replay_block(const Block& b) {
         case Op::kEndSubmit: {
             const auto* r = reinterpret_cast<const stream::EndSubmit*>(p);
             slow_calls::Scope timed(kEndSite, 0, true);  // its clock reads the figure's too
+            front_end();                                  // (a recording cut and its pass not ended, or never begun)
             vkEndCommandBuffer(r->cmds[r->ncmds - 1]);
             add_relaxed(g_stream_stats.endbegin_ns, timed.end());
             add_relaxed(g_stream_stats.endbegin_n, 1);
@@ -962,7 +1133,7 @@ void replay_block(const Block& b) {
         case Op::kEndRendering: {
             const bool barrier = reinterpret_cast<const stream::Flag*>(p)->value != 0;
             op_marker(cmd, Op::kEndRendering, barrier);
-            record_end_rendering(cmd, barrier);
+            end_rendering(cmd, barrier);
             break;
         }
         case Op::kBeginRendering: {
@@ -980,7 +1151,25 @@ void replay_block(const Block& b) {
             ri.pDepthAttachment = r->has_depth ? att + r->ncolor : nullptr;
             ri.pStencilAttachment = r->has_stencil ? att + r->ncolor + r->has_depth : nullptr;
             op_marker(cmd, Op::kBeginRendering, r->ncolor, r->has_depth, extent_word(r->area));
-            vkCmdBeginRendering(cmd, &ri);
+            begin_rendering(cmd, ri);
+            break;
+        }
+        case Op::kCut: {
+            const auto* r = reinterpret_cast<const stream::Cut*>(p);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            slow_calls::Scope timed(kBeginSite, 0, true);  // its clock reads the figure's too
+            vkEndCommandBuffer(r->head);
+            vkBeginCommandBuffer(r->front, &bi);
+            vkBeginCommandBuffer(r->rest, &bi);
+            if (r->whole) vkBeginCommandBuffer(r->whole, &bi);
+            add_relaxed(g_stream_stats.endbegin_ns, timed.end());
+            g_front = Front{};
+            g_front.cmd = r->front;
+            g_front.whole = r->whole;
+            g_front.compared = r->whole != VK_NULL_HANDLE;
+            g_front.job = reinterpret_cast<front_compare::Job*>(r->job);
             break;
         }
         case Op::kFill: {
@@ -1420,6 +1609,7 @@ VkCommandBuffer in_place(void* site) {
         if (g_held.on) release_held(Op::kCount);
         publish_block(false);
         recorder_drain();
+        front_other();  // (the recorder rests)
         if (g_mode == kModeThread) g_inplace_dirty = true;
     }
     ++g_inplace_seq;
@@ -1716,14 +1906,15 @@ int recorder_note_buffers(const gpu_markers::Note& n, NoteBuffer (&out)[2]) {
     }
 }
 
-// The last op number given to an op with the front end's word (host/gpu_markers.h, word_on), 0 before any.
+// The last op number given to an op of the stream with the front end's word (host/gpu_markers.h, word_on), 0 before any.
 std::uint32_t recorder_last_op_note() {
     std::lock_guard<std::mutex> lk(g_op_notes_mu);
     std::uint32_t seq = g_op_notes.last;
     for (std::uint32_t steps = 0; seq && steps < 4096; --seq, ++steps) {
         const gpu_markers::Note* n = g_op_notes.find(seq);
         if (!n) break;
-        if (word_on(static_cast<Op>(n->kind))) return seq;
+        const Op kind = static_cast<Op>(n->kind);
+        if (kind != Op::kForeignSubmit && word_on(kind)) return seq;
     }
     return 0;
 }
@@ -2009,6 +2200,33 @@ void host_gpu_recorder_paced(std::uint64_t wait_ns, float cap_fps, bool loading)
 
 namespace gpu {
 
+std::string walls_first_report() {
+    const FrontCounts& c = g_front_counts;
+    const auto n = [](const std::atomic<std::uint64_t>& v) { return static_cast<unsigned long long>(v.load(std::memory_order_relaxed)); };
+    const double passes = static_cast<double>(c.passes.load(std::memory_order_relaxed));
+    if (passes <= 0) return {};
+    char b[512];
+    std::snprintf(b, sizeof(b),
+                  "%llu passes begun with the depth of their walls (BBHOST_DEPTH_FIRST): %.1f of the first %.1f draws of each had some, %.1f ranges of %.0f "
+                  "triangles in all; no more after a draw whose tests are not plain in %llu, one that may leave something standing in %llu, something else than a "
+                  "draw in %llu, open to the end in %llu",
+                  n(c.passes), static_cast<double>(n(c.walled)) / passes, static_cast<double>(n(c.draws)) / passes, static_cast<double>(n(c.ranges)) / passes,
+                  static_cast<double>(n(c.triangles)) / passes, n(c.ended[depth_first::kTests]), n(c.ended[depth_first::kLeft]), n(c.ended[depth_first::kOther]),
+                  n(c.ended[depth_first::kOpen]));
+    std::string out = b;
+    std::vector<std::pair<std::string, std::uint64_t>> enders;
+    {
+        std::lock_guard<std::mutex> lk(g_front_enders_mu);
+        enders.assign(g_front_enders.begin(), g_front_enders.end());
+    }
+    std::sort(enders.begin(), enders.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
+    for (std::size_t k = 0; k < enders.size() && k < 6; ++k) {
+        out += (k ? ", " : "; the draws that ended it: ") + enders[k].first + " " + std::to_string(enders[k].second);
+    }
+    if (n(c.not_compared)) out += "; " + std::to_string(n(c.not_compared)) + " not compared: something in them that cannot be drawn twice";
+    return out;
+}
+
 std::string recorder_report() {
     if (!g_blocks) return std::string();
     struct Last {
@@ -2118,6 +2336,14 @@ void Rec::end_submit(const stream::EndSubmit& s) {
     std::uint8_t* at = append_record(Op::kEndSubmit, sizeof(stream::EndSubmit));
     *put_struct<stream::EndSubmit>(at) = s;
     publish_block(true);
+}
+
+void Rec::cut(const stream::Cut& cut) {
+    before_op(REC_SITE);
+    std::uint8_t* at = append_record(Op::kCut, sizeof(stream::Cut));
+    *put_struct<stream::Cut>(at) = cut;
+    publish_block(false);  // (a block is one command buffer's)
+    g.cmd_ = cut.rest;
 }
 
 std::uint64_t Rec::foreign_submit(VkCommandBuffer cmd, VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore signal, VkFence fence,
@@ -2576,6 +2802,8 @@ bool DrawCmds::holds_commands() const {
     return !before_binds(p) || p.end_pass || p.begin_pass || p.xfer_begin || p.xfer_end || p.ncopies || p.nregions;
 }
 
+bool DrawCmds::goes_on() const { return packet_ && !part_ && (!holds_commands() || (fresh_ && stream_split_on())); }
+
 DrawCmds::~DrawCmds() { publish(); }
 
 void DrawCmds::publish() {
@@ -2865,6 +3093,15 @@ void DrawCmds::vertex_buffers(std::uint32_t n, const VkBuffer* buffers, const Vk
     std::memcpy(p.vb_offset, offsets, n * sizeof(VkDeviceSize));
     p.vb_strides = strides != nullptr;
     if (strides) std::memcpy(p.vb_stride, strides, n * sizeof(VkDeviceSize));
+}
+
+void DrawCmds::front(const DrawFront& f) {
+    if (!packet_) return;
+    DrawPacket& p = *static_cast<DrawPacket*>(packet_);
+    p.fronted = true;
+    p.front = f;
+    p.front.ranges = nullptr;
+    p.front_ranges.assign(f.ranges, f.ranges + f.nranges);
 }
 
 void DrawCmds::draw(const DrawCall& call) {

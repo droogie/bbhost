@@ -65,7 +65,7 @@ std::atomic<Read> g_read{&host_read_safe};
 
 std::size_t bytes_of(const Node& n) {
     return sizeof n + n.mesh.parts.capacity() * sizeof n.mesh.parts[0] + n.mesh.whole.capacity() * sizeof n.mesh.whole[0] +
-           n.mesh.pieces.capacity() * sizeof n.mesh.pieces[0];
+           n.mesh.pieces.capacity() * sizeof n.mesh.pieces[0] + n.mesh.eights.capacity() * sizeof n.mesh.eights[0];
 }
 
 void let_go(Node* n) {

@@ -53,6 +53,8 @@ int main() {
     // The slots: distinct words of the 256-byte marker buffer, the old two where they were.
     check(kStarted == 0 && kFinishedBefore == 4, "the draw markers' words stay at 0 and 4");
     check(kOpReached % 4 == 0 && kOpReached >= 8 && kOpReached + 4 <= 256, "the op word is a dword of its own inside it");
+    check(kPresentReached % 4 == 0 && kPresentReached >= 8 && kPresentReached != kOpReached && kPresentReached + 4 <= 256,
+          "and the presenter's another: its queue may not be the stream's");
 
     // The ring: numbers from 1, each note found while the ring holds it.
     static Ring<16> ring;

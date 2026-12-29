@@ -63,6 +63,12 @@ EXCLUDE = [
     (0x187305d, 0x1873061, 'duration'), (0x187458d, 0x1874591, 'duration'), (0x18b254d, 0x18b2551, 'duration'),
     (0x18b382d, 0x18b3831, 'duration'), (0x187afec, 0x187aff0, 'duration'), (0x187b0ad, 0x187b0b1, 'duration'),
     (0x1880cfd, 0x1880d01, 'duration'), (0x1880e1a, 0x1880e1e, 'duration'), (0x21bb004, 0x21bb008, 'physical'),
+    # Values nothing in the game uses (frame_rate.cpp, at its tables, says why each): two physics worlds'
+    # expected steps, the rate a part of the lens blur would use that never runs, the tone map's step (twice)
+    # and the speed limits of a ragdoll set-up without a caller (twice).
+    (0xa3fc3f, 0xa3fc43, 'unused'), (0xf383ca, 0xf383ce, 'unused'), (0x4c9f358, 0x4c9f35c, 'unused'),
+    (0x12b5458, 0x12b545c, 'unused'), (0x12b55b6, 0x12b55ba, 'unused'),
+    (0x13ef51c, 0x13ef520, 'unused'), (0x13ef6ec, 0x13ef6f0, 'unused'),
 ]
 # Left out of the 90 file (Kyo's 1.3 package drops them): the damping exponent's load, the integrator's
 # dt * dt scale (its hook and cave), the fixed 0.0125 turn step, and the scalars (frame_rate.cpp writes them).

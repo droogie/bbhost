@@ -21,6 +21,7 @@
 #include "decomp/gx/dma.h"
 #include "decomp/gx/draw.h"
 #include "decomp/gx/draw_tags.h"
+#include "decomp/gx/present.h"
 #include "host/cb_capture.h"
 #include "host/draw_hooks.h"
 #include "host/cb_proof.h"
@@ -34,6 +35,7 @@
 #include "host/gnm_usage.h"
 #include "host/gxvk_lists.h"
 #include "host/mw_native.h"
+#include "host/screen_copy.h"
 #include "host/screen_pass.h"
 #include "host/vertex_recorded.h"
 #include "engine/gx_resources.h"
@@ -5545,6 +5547,27 @@ void hold_to_picture(GpuDrawInputs& in) {
     screen_pass::hold(in.vport_scissor, in.sc_mode_cntl_0, w, h);
 }
 
+// Whether the last pass, recorded now, copies the picture as it is (host/screen_copy.h): by the brightness's table of the swap
+// chain that is presenting (decomp/gx/present.h; 0 with that rewrite off). A table is judged when it is another than before.
+bool last_pass_copies() {
+    if (!g_gx_present_table || host_gpu_screen_copy_mode() == screen_copy::kDraw) return false;
+    static screen_copy::Judged judged;  // the presents are recorded on one thread
+    static int said = 0;
+    bool changed = false;
+    const screen_copy::Verdict& v = judged.of(reinterpret_cast<const void*>(g_gx_present_table), changed);
+    if (changed && said++ < 12) {
+        if (v.copies) {
+            host_log("gx-wrapper: the brightness leaves every value as it is: the last pass copies the picture (flip %llu)",
+                     static_cast<ull>(hle_video_flip_count()));
+        } else {
+            static const char* const kChannel[] = {"red", "green", "blue"};
+            host_log("gx-wrapper: the brightness changes the picture (%s %d of 255 becomes %.2f): the last pass is drawn (flip %llu)",
+                     kChannel[v.channel], v.step, static_cast<double>(v.becomes), static_cast<ull>(hle_video_flip_count()));
+        }
+    }
+    return v.copies;
+}
+
 // An emitter hook for a draw from a caller that is not a GX draw method (the
 // gamma pass, the present draw, whatever else emits through the wrapper): 0
 // not taken, 2 the token replaces the packet.
@@ -5598,13 +5621,20 @@ int wrapper_draw(Kind kind, const std::uint64_t* f, std::uint64_t caller) {
     d.stage[1].named = w->set[1];
     wrapper_fill_state(*w, in);
     wrapper_name_targets(in);
-    if (caller == kGammaPassDraw) hold_to_picture(in);
+    const bool copies = caller == kGammaPassDraw && last_pass_copies();
+    if (copies && host_gpu_screen_copy_mode() == screen_copy::kCompare) {
+        // Compared with the picture's image, all of it: drawn over all of the buffer, as the game does.
+        if (host_gpu_screen_copy_mutant() == 1) screen_pass::hold(in.vport_scissor, in.sc_mode_cntl_0, 624, 4096);
+    } else if (caller == kGammaPassDraw) {
+        hold_to_picture(in);
+    }
     in.complete = true;
     d.obj = GxDrawObjects{};
     d.obj.geometry = true;
     d.obj.count = static_cast<std::uint32_t>(kind == kEmitOffset2 ? f[3] : f[4]);
     d.obj.instances = w->instances ? w->instances : 1;
     d.obj.caller = caller;
+    d.obj.screen_copy = copies;
     d.obj.call_flip = hle_video_flip_count();
     d.obj.call_frame = hle_gnm_call_frame();
     d.obj.vtx_ud = 0xff;

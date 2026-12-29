@@ -1,10 +1,16 @@
 #include "guest_abi.h"
 #include "engine/loading.h"
 #include "core/elf.h"
+#include "core/memory.h"
+#include "decomp/files/unpack.h"
+#include "decomp/tasks/runner.h"
 #include "engine/graphics_patch.h"
 
 #include "engine/addr.h"
+#include "engine/area_wait.h"
 #include "engine/frame_rate.h"
+#include "engine/map_parts.h"
+#include "hle/fs.h"
 #include "hle/modules.h"
 #include "hle/np.h"
 #include "host/gpu.h"
@@ -16,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 
 namespace {
 
@@ -162,10 +169,100 @@ GUEST_ABI std::int64_t last_state_hook(std::uint64_t, const std::uint64_t* saved
     return 0;  // the state runs as ever
 }
 
+// ---- all the unpacking threads on a loading screen ----
+// What the file loaders read is unpacked and built by the resource system's
+// post-processors (Core.Res.PostProcessor_0 to _2; decomp/files/unpack.cpp),
+// and SprjFileRepository::ApplyWorkerMode (sub_1827e50) lets two of the three
+// work: _0 and _1 in play, _0 and _2 on a loading screen. The third is held,
+// by a 0 in its state word. Here _1 goes on working on a loading screen: the
+// 0 becomes the 2 it starts with and play leaves there, so it needs no waking.
+// (All three in play: patches/ingame-post-processors.toml.)
+// BBHOST_LOADING_UNPACKERS=2: two, as the game has it.
+constexpr std::uint64_t kHoldsPostProcessor1 = 0x182804f;
+void loading_unpackers_install(ElfImage* image) {
+    if (const char* e = std::getenv("BBHOST_LOADING_UNPACKERS"); e && e[0] == '2') {
+        host_log("loading: two of the three unpacking threads work on a loading screen, as the game has it (BBHOST_LOADING_UNPACKERS=2)");
+        return;
+    }
+    static constexpr std::uint8_t kStores[8] = {0x41, 0xc7, 0x84, 0x24, 0x88, 0x09, 0x00, 0x00};  // mov dword [r12+0x988], and the 4 bytes it writes
+    const std::uint64_t at = image->mem.slide + (kHoldsPostProcessor1 - kPreferredGuestSlide);
+    auto* p = static_cast<std::uint8_t*>(guest_ptr(image->mem, at));
+    if (std::memcmp(p, kStores, sizeof kStores) != 0) {
+        host_log("loading: refused, 0x%llx is not where the second unpacking thread is held; two work on a loading screen",
+                 static_cast<unsigned long long>(kHoldsPostProcessor1));
+        return;
+    }
+    if (p[8] == 0) {  // (a player's patch file may have set it)
+        if (!guest_protect_rwx(&image->mem, at & ~0xfffull, 0x1000)) {
+            host_log("loading: cannot unprotect the unpacking threads' switch; two work on a loading screen");
+            return;
+        }
+        p[8] = 2;
+        guest_protect_rx(&image->mem, at & ~0xfffull, 0x1000);
+    }
+    host_log("loading: all three unpacking threads work on a loading screen (BBHOST_LOADING_UNPACKERS=2: two, as the game has it)");
+}
+
+// ---- all of a map block's parts in a frame on a loading screen (engine/map_parts.h) ----
+std::atomic<std::int32_t> g_parts_a_frame{map_parts::kInPlay};  // what the game's walk of them reads (loading_tick)
+void loading_parts_install(ElfImage* image) {
+    using namespace map_parts;
+    if (const char* e = std::getenv("BBHOST_LOADING_PARTS"); e && std::atoi(e) == kInPlay) {
+        host_log("loading: a loading screen goes through a map block's parts 20 a frame, as the game has it (BBHOST_LOADING_PARTS=20)");
+        return;
+    }
+    static_assert(sizeof(g_parts_a_frame) == 4 && decltype(g_parts_a_frame)::is_always_lock_free);
+    const std::uint64_t slide = image->mem.slide - kPreferredGuestSlide, budget = slide + kBudget;
+    auto* p = static_cast<std::uint8_t*>(guest_ptr(image->mem, budget));
+    const bool ours = std::memcmp(p, kBudgetBytes, sizeof(kBudgetBytes)) == 0 && std::memcmp(p + (kBudgetOn - kBudget), kOnBytes, sizeof(kOnBytes)) == 0;
+    auto* c = ours ? static_cast<std::uint8_t*>(engine_exec_page_near(budget)) : nullptr;
+    const std::uint64_t at = reinterpret_cast<std::uint64_t>(c);
+    const std::uint64_t lo = budget & ~0xfffull, hi = (slide + kAgain + sizeof(kNop) + 0xfff) & ~0xfffull;
+    std::uint8_t to_stub[sizeof(kBudgetBytes)];
+    if (!c || stub(c, at, slide, &g_parts_a_frame) != kStubBytes || !jump(to_stub, slide, at) || !guest_protect_rwx(&image->mem, lo, hi - lo)) {
+        host_log("loading: refused, 0x%llx is not where a map block's parts are counted; a loading screen goes through them 20 a frame",
+                 static_cast<unsigned long long>(kBudget));
+        return;
+    }
+    std::memcpy(p + (kAgain - kBudget), kNop, sizeof(kNop));
+    std::memcpy(p, to_stub, sizeof(to_stub));
+    guest_protect_rx(&image->mem, lo, hi - lo);
+    host_log("loading: a loading screen goes through all of a map block's parts in a frame (BBHOST_LOADING_PARTS=20: 20, as the game has it)");
+}
+
+// ---- the wait between two areas, counted in frames on a loading screen (engine/area_wait.h) ----
+std::atomic<float> g_frame_counts{area_wait::kInPlay};  // the least a frame takes off the game's countdown (loading_tick)
+void loading_wait_install(ElfImage* image) {
+    using namespace area_wait;
+    if (const char* e = std::getenv("BBHOST_LOADING_WAIT"); e && std::atoi(e) == 100) {
+        host_log("loading: a loading screen waits 100 ms between two areas, as the game has it (BBHOST_LOADING_WAIT=100)");
+        return;
+    }
+    static_assert(sizeof(g_frame_counts) == 4 && decltype(g_frame_counts)::is_always_lock_free);
+    const std::uint64_t slide = image->mem.slide - kPreferredGuestSlide, read = slide + kRead;
+    auto* p = static_cast<std::uint8_t*>(guest_ptr(image->mem, read));
+    const bool ours = std::memcmp(p, kReadBytes, sizeof(kReadBytes)) == 0 && std::memcmp(p + (kReadOn - kRead), kOnBytes, sizeof(kOnBytes)) == 0;
+    auto* c = ours ? static_cast<std::uint8_t*>(engine_exec_page_near(read)) : nullptr;
+    const std::uint64_t at = reinterpret_cast<std::uint64_t>(c);
+    const std::uint64_t lo = read & ~0xfffull, hi = (read + sizeof(kReadBytes) + 0xfff) & ~0xfffull;
+    std::uint8_t to_stub[sizeof(kReadBytes)];
+    if (!c || stub(c, at, slide, &g_frame_counts) != kStubBytes || !jump(to_stub, slide, at) || !guest_protect_rwx(&image->mem, lo, hi - lo)) {
+        host_log("loading: refused, 0x%llx is not where the wait between two areas is counted; a loading screen waits 100 ms there",
+                 static_cast<unsigned long long>(kRead));
+        return;
+    }
+    std::memcpy(p, to_stub, sizeof(to_stub));
+    guest_protect_rx(&image->mem, lo, hi - lo);
+    host_log("loading: a loading screen waits three frames between two areas (BBHOST_LOADING_WAIT=100: 100 ms, as the game has it)");
+}
+
 }  // namespace
 
 void loading_install(ElfImage* image) {
     if (!image || image->sha256 != kEboot109Sha256) return;
+    loading_unpackers_install(image);
+    loading_parts_install(image);
+    loading_wait_install(image);
     if (!g_hold_enabled) {
         host_log("loading: the loading screen does not wait for the shaders (BBHOST_LOAD_HOLD=0)");
         return;
@@ -194,6 +291,9 @@ void loading_tick(std::uint64_t flip) {
     static bool seen_world = false;
     static std::chrono::steady_clock::time_point began;
     static std::uint64_t began_flip = 0, began_unshown = 0;
+    static UnpackTotals began_unpacked;
+    static FsTotals began_files;
+    static std::uint64_t broken_files = 0;
     const bool requested = at<std::uint8_t>(guest(kNowLoadingRequested)) != 0;
     const std::uint64_t helper = at<std::uint64_t>(guest(kNowLoadingHelper));
     const bool in_game = helper && (at<std::uint8_t>(helper + 0x50) || at<std::uint8_t>(helper + 0x51));
@@ -210,6 +310,9 @@ void loading_tick(std::uint64_t flip) {
     }
     if (g_cutscene.exchange(cutscene, std::memory_order_relaxed) != cutscene)
         host_log("cutscene: %s, flip %llu", cutscene ? "begins" : "ends", static_cast<unsigned long long>(flip));
+    // (While a cutscene plays or is queued the frames count, as below.)
+    g_parts_a_frame.store(loading && !cutscene ? map_parts::kAll : map_parts::kInPlay, std::memory_order_relaxed);
+    g_frame_counts.store(loading && !cutscene ? area_wait::kOnLoadingScreens : area_wait::kInPlay, std::memory_order_relaxed);
     const bool fast = g_fast_enabled && loading && !cutscene && frame_rate_converted();  // every converted rate
     if (g_fast.exchange(fast, std::memory_order_relaxed) != fast) hle_video_set_loading_uncapped(fast);
     if (loading && !was) {
@@ -217,13 +320,31 @@ void loading_tick(std::uint64_t flip) {
         began = now;
         began_flip = flip;
         began_unshown = hle_video_loading_unshown();
+        began_unpacked = unpack_totals();
+        began_files = hle_fs_totals();
         if (seen_world) host_log("loading: begins, flip %llu", static_cast<unsigned long long>(flip));  // a death or a warp
     } else if (!loading && was) {
         hle_np_load_ended();  // an arrival's load is over: the next load is judged as any other
         if (host_gpu_load_hold_active()) host_gpu_set_load_hold(false);  // its step ended while held: no later call ends the wait
-        host_log("loading: %.2f s (flips %llu-%llu, %llu of them not shown)", std::chrono::duration<double>(now - began).count(),
-                 static_cast<unsigned long long>(began_flip), static_cast<unsigned long long>(flip),
-                 static_cast<unsigned long long>(hle_video_loading_unshown() - began_unshown));
+        const UnpackTotals u = unpack_totals();
+        const FsTotals f = hle_fs_totals();
+        const std::uint64_t behind = f.behind - began_files.behind;
+        char each[64] = "";
+        if (behind) std::snprintf(each, sizeof(each), " (behind it, %.2f ms each)", static_cast<double>(f.behind_ns - began_files.behind_ns) / 1e6 / static_cast<double>(behind));
+        host_log("loading: %.2f s (flips %llu-%llu, %llu of them not shown); %llu files opened in %.2f s%s, %.0f MiB read in %.2f; %llu packed files, "
+                 "%.0f MiB to %.0f in %.2f s of their threads",
+                 std::chrono::duration<double>(now - began).count(), static_cast<unsigned long long>(began_flip),
+                 static_cast<unsigned long long>(flip), static_cast<unsigned long long>(hle_video_loading_unshown() - began_unshown),
+                 static_cast<unsigned long long>(f.opens - began_files.opens), static_cast<double>(f.open_ns - began_files.open_ns) / 1e9, each,
+                 static_cast<double>(f.read_bytes - began_files.read_bytes) / 1048576.0, static_cast<double>(f.read_ns - began_files.read_ns) / 1e9,
+                 static_cast<unsigned long long>(u.files - began_unpacked.files), static_cast<double>(u.packed - began_unpacked.packed) / 1048576.0,
+                 static_cast<double>(u.unpacked - began_unpacked.unpacked) / 1048576.0,
+                 static_cast<double>(u.ticks - began_unpacked.ticks) / task_loop_ticks_per_ms() / 1000.0);
+    }
+    if (const std::uint64_t broken = unpack_totals().broken; broken != broken_files) {
+        broken_files = broken;
+        host_log("loading: %llu packed files (.dcx) broken so far. The game waits for such a file for ever: a mod's, or a damaged copy of the game's",
+                 static_cast<unsigned long long>(broken));
     }
     if (in_game && !seen_world) {
         seen_world = true;

@@ -85,6 +85,7 @@ struct ub_context {
     NVSDK_NGX_Logging_Level ngx_log_level = NVSDK_NGX_LOGGING_LEVEL_OFF;
     std::string last_error;
     std::string reason;  // why DLSS cannot run; "" while it still may
+    bool no_card = false;  // ... for want of an NVIDIA card in the list, which the next instance may have (prepare_instance)
     // NGX's common information: the feature path (the vendor folder), the data path and the log callback.
     std::wstring vendor_w, data_w;
     const wchar_t* paths[1] = {nullptr};
@@ -375,6 +376,9 @@ ub_result UB_CALL prepare_instance(ub_context* c, PFN_vkGetInstanceProcAddr gipa
         c->gipa = gipa;
         c->instance_prepared = c->instance_pending = true;
         c->instance_copied = c->instance_has_ngx = false;
+        // The host makes another instance where the card was not listed for the moment (bbhost's host/gpu_search.h).
+        if (c->no_card) c->reason.clear();
+        c->no_card = false;
         if (!c->reason.empty()) return UB_OK;  // DLSS is off already: the instance as the host asks
         if (!nvidia_driver_loaded()) {
             dlss_off(c, "DLSS needs an NVIDIA RTX card and NVIDIA's driver, which is not loaded");
@@ -383,6 +387,7 @@ ub_result UB_CALL prepare_instance(ub_context* c, PFN_vkGetInstanceProcAddr gipa
         std::string seen;
         const int nv = probe_nvidia(gipa, in, &seen);
         if (nv <= 0) {
+            c->no_card = true;
             dlss_off(c, nv < 0 ? std::string("DLSS needs an NVIDIA RTX card (the Vulkan devices could not be listed)")
                                : "DLSS needs an NVIDIA RTX card (" + seen + ")");
             return UB_OK;

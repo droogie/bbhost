@@ -75,6 +75,9 @@
 //     every whole step bit-equal, untouched between, the base motion once a
 //     frame by the frame's step, and 0x570e690's follow between whole steps
 //     every byte the game's update with its count held;
+//   - the wobble motions in a creation's pre-roll on a held frame, in the
+//     game's node update and ours: every byte and every call the game's, and
+//     the call after it held;
 //   - the wind sources' registry step, 0x1314660, with the game's own wind
 //     sources (0x56ec140, stepped by 0x2d552d0) and default objects: the
 //     smooth steps off, the game's own still frame or a step not the effect
@@ -1162,7 +1165,7 @@ GUEST_ABI void catch_wobble_b(u64 motion, u64 node, const float* step, u64 local
     g_caught.motion = motion, g_caught.node = node, g_caught.step = step, g_caught.local = local;
     ++g_caught.n;
 }
-u8 g_wobble_b_entry[14];
+u8 g_wobble_b_entry[14], g_node_update_entry[14];
 void put_code(u64 bn, const u8* bytes, std::size_t n) {
     const u64 page = bn & ~0xfffull, end = (bn + n + 0xfff) & ~0xfffull;
     mprotect(reinterpret_cast<void*>(page), end - page, PROT_READ | PROT_WRITE | PROT_EXEC);
@@ -1361,6 +1364,89 @@ int check_smooth_wobbles(int cases, u64 sfx) {
         decomp_sfx_gate_frame(false);
         if (why && ++bad <= 6 && !g_quiet)
             std::printf("smooth wobble case %d (%s, period %u, rate kind %d): %s differs at frame %d\n", c, K.name, per, rate_kind, why, at);
+    }
+    return bad;
+}
+
+// --- the wobble motions in a creation's pre-roll ------------------------------------------
+
+// The game runs a new effect's first updates at once, each a whole step, on whatever frame it is made (sub_2c500e0). On a
+// frame between whole steps, the gate on, a staged node's updates with the pre-roll's stand-in context: the game's node
+// update (0x2c4df80) running the game's motion against ours running ours - every byte of the motion, its node and its
+// parent, the FX RNG and every call. Another node's motion, and this one's once the pre-roll is over, are held as ever.
+constexpr u64 kNodeUpdate = 0x2c4df80;
+struct SeenPW {
+    long updates = 0, rerolls = 0;
+} g_seen_pw;
+int check_preroll_wobbles(int cases, u64 sfx, u64 preroll_ctx) {
+    store<u32>(sfx + 0x8c, 0);
+    int bad = 0;
+    for (int c = 0; c < cases; ++c) {
+        g_blocks.clear();
+        const WobbleKind& K = kWobbleKinds[g_rng.range(0, 3)];
+        const u64 inst = block(0x98);
+        store<u64>(inst + 0x78, block(8));  // not this node: no root-node stop
+        const u64 def = definition(4);
+        const u64 n = node(inst, 9u, 3);  // staged, in state 3: one container call an update
+        store<u64>(n + 0xc8, controller(0, 4));
+        store<u64>(n + 0xd0, def);
+        store<u64>(n + 0xd8, 0);
+        const u64 motion = block(0x100), parent = block(0x100), local = block(0x40);
+        for (int k = 0; k < 0x100; k += 4) store<float>(motion + k, value(-2, 2));
+        for (int k = 0; k < 0x40; k += 4) store<float>(local + k, value(-2, 2));
+        for (int k = 0x20; k < 0x50; k += 4) store<float>(n + k, value(-50, 50)), store<float>(parent + k, value(-50, 50));
+        const u32 per = static_cast<u32>(g_rng.range(1, 6));
+        store<u32>(motion + K.period, per);
+        store<u32>(motion + K.count, static_cast<u32>(g_rng.range(0, static_cast<int>(per) - 1)));
+        store<u64>(motion + K.curve, g_rng.chance(0.85) ? curve() : 0);
+        if (K.rows) {
+            store<u64>(n + 0x60, parent);
+            store<u64>(motion + K.seen, g_rng.chance(0.7) ? parent : 0);
+            store<u64>(motion + K.share, !K.fixed || g_rng.chance(0.5) ? curve() : 0);
+            if (K.fixed) store<float>(motion + K.fixed, value(0, 1));
+        }
+        for (int k = 0; k < 0x20; k += 4) store<u32>(reinterpret_cast<u64>(g_rng_state) + k, g_rng.u32() | 1);
+        const std::vector<std::pair<u64, std::size_t>> parts = {{motion, 0x100}, {n, 0x100}, {parent, 0x100}, {reinterpret_cast<u64>(g_rng_state), 0x20}};
+        auto snap = [&]() {
+            std::vector<u8> v;
+            for (const auto& [at, size] : parts) v.insert(v.end(), reinterpret_cast<u8*>(at), reinterpret_cast<u8*>(at) + size);
+            return v;
+        };
+        const std::vector<u8> before = snap();
+        const int updates = g_rng.range(1, 12);
+        const float h = g_rng.chance(0.8) ? 1.0f / 30 : 1.0f / 60;
+        decomp_sfx_gate_frame(true);
+        g_wobble_node = n;
+        g_wobble_motion = motion;
+        g_wobble_local = local;
+        auto run = [&](bool ours) {
+            g_calls.clear();
+            for (int u = 0; u < updates; ++u) {
+                float s = h;
+                const u32 count = load<u32>(motion + K.count);
+                g_wobble_fn = ours ? K.ours : eboot_kit::fn<MotionUpdate>(K.game);
+                const u8 keep = ours ? sfx_node_update(n, &s, def, preroll_ctx)
+                                     : eboot_kit::fn<NodeUpdate>(kNodeUpdate)(n, &s, def, preroll_ctx);
+                rec(20, keep, 0, 0, 0, s);
+                if (!ours) ++g_seen_pw.updates, g_seen_pw.rerolls += load<u32>(motion + K.count) != count + 1;
+            }
+            g_wobble_motion = ours ? 0 : motion;
+            return snap();
+        };
+        const std::vector<u8> want = run(false);
+        const std::vector<Call> calls = g_calls;
+        std::size_t o = 0;
+        for (const auto& [at, size] : parts) std::memcpy(reinterpret_cast<void*>(at), before.data() + o, size), o += size;
+        const std::vector<u8> got = run(true);
+        const char* why = got != want ? "a byte" : !same_calls(calls, g_calls) ? "a call" : nullptr;
+        // the pre-roll is over: a call of this frame is held again
+        const u32 count = load<u32>(motion + K.count);
+        float still = 0.0f;
+        K.ours(motion, n, &still, local);
+        if (!why && (load<u32>(motion + K.count) != count || std::memcmp(g_rng_state, got.data() + 0x300, 0x20) != 0)) why = "the held call after it";
+        decomp_sfx_gate_frame(false);
+        if (why && ++bad <= 6 && !g_quiet)
+            std::printf("pre-roll wobble case %d (%s, period %u, %d updates): %s differs\n", c, K.name, per, updates, why);
     }
     return bad;
 }
@@ -2741,6 +2827,7 @@ int main() {
     g_game_wobble_a = eboot_kit::at(kWobbleA);
     g_game_wobble_b = eboot_kit::at(kWobbleB);
     std::memcpy(g_wobble_b_entry, eboot_kit::at(kWobbleB), sizeof g_wobble_b_entry);  // follow_b_patched puts it back
+    std::memcpy(g_node_update_entry, eboot_kit::at(kNodeUpdate), sizeof g_node_update_entry);  // the pre-roll's cases want the game's
     g_game_wobble_follow = eboot_kit::at(kWobbleFollow);
     g_game_gx_record = eboot_kit::at(kGxRecordUpdate);
 
@@ -2890,6 +2977,21 @@ int main() {
         }
     }
     g_sfx_gate_mutant = 0;
+    // The wobble motions in a creation's pre-roll on a frame between whole steps, the game's own node update in its place again.
+    put_code(kNodeUpdate, g_node_update_entry, sizeof g_node_update_entry);
+    g_quiet = false;
+    const int pwbad = check_preroll_wobbles(kCases / 2, sfx, preroll_ctx);
+    std::printf("decomp_sfx_step_gate: %d pre-rolls of a wobble motion between whole steps (%ld updates, %ld re-rolls), %d differ\n", kCases / 2,
+                g_seen_pw.updates, g_seen_pw.rerolls, pwbad);
+    if (pwbad) return 1;
+    g_quiet = true;
+    g_sfx_gate_mutant = 64;
+    if (!check_preroll_wobbles(2000, sfx, preroll_ctx)) {
+        std::printf("decomp_sfx_step_gate: mutant 64 not caught by the pre-roll's wobble motions\n");
+        ++missed;
+    }
+    g_sfx_gate_mutant = 0;
+    eboot_kit::stub(kNodeUpdate, reinterpret_cast<const void*>(&node_held_as_game));
     // The GPU particle type 0x2713's record last: the scratch allocator the record update brackets its work with
     // stubbed, the type's curves the test's.
     store<u64>(reinterpret_cast<u64>(g_curve_2713_vt) + 0x58, reinterpret_cast<u64>(&curve_2713));

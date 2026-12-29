@@ -1655,6 +1655,7 @@ namespace {
 struct PadTap {
     std::uint32_t button;
     std::chrono::steady_clock::time_point from, until;
+    int wait = 0, reads = 0;  // reads > 0: held for so many reads of the pad after `wait` of them, not by the clock
 };
 std::mutex g_taps_mu;
 std::vector<PadTap> g_taps;  // under g_taps_mu
@@ -2042,11 +2043,12 @@ GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
         std::lock_guard<std::mutex> lk(g_taps_mu);
         const auto now = std::chrono::steady_clock::now();
         for (auto it = g_taps.begin(); it != g_taps.end();) {
-            if (now >= it->until) {
+            const bool counted = it->reads > 0;
+            if (!counted && now >= it->until) {
                 it = g_taps.erase(it);
                 continue;
             }
-            if (now >= it->from) {
+            if (counted ? it->wait-- <= 0 : now >= it->from) {
                 // A stick name (lup .. rright, bits above the pad's) deflects that stick fully
                 // for the hold, as BBHOST_AUTOPRESS's do: a test request's walk.
                 if (it->button & 0x3ef0000u) {
@@ -2063,6 +2065,10 @@ GUEST_ABI int hle_pad_read(int handle, std::uint8_t* st) {
                     p.buttons |= it->button;
                 }
                 g_tap_pad.store(true, std::memory_order_relaxed);
+                if (counted && --it->reads == 0) {
+                    it = g_taps.erase(it);
+                    continue;
+                }
             }
             ++it;
         }
@@ -2479,6 +2485,13 @@ void hle_pad_tap(std::uint32_t button, int delay_ms, int hold_ms) {
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(g_taps_mu);
     g_taps.push_back(PadTap{button, now + std::chrono::milliseconds(delay_ms), now + std::chrono::milliseconds(delay_ms + hold_ms)});
+}
+
+void hle_pad_press(const PadPress* presses, std::size_t n) {
+    std::lock_guard<std::mutex> lk(g_taps_mu);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (presses[i].reads > 0) g_taps.push_back(PadTap{presses[i].button, {}, {}, presses[i].wait, presses[i].reads});
+    }
 }
 
 // Saves mounted for writing now: a run that has to end waits for none (a

@@ -2350,6 +2350,8 @@ void hle_gnm_exec_histogram() {
     if (const std::string r = host_gpu_merge_draws_report(); !r.empty()) host_log("render: %s", r.c_str());
     if (const std::string r = host_gpu_grading_table_report(); !r.empty()) host_log("render: %s", r.c_str());
     if (const std::string r = host_gpu_motion_tiles_report(true); !r.empty()) host_log("render: %s", r.c_str());
+    if (const std::string r = host_gpu_screen_copy_report(); !r.empty()) host_log("render: %s", r.c_str());
+    if (const std::string r = host_gpu_walls_first_report(); !r.empty()) host_log("render: %s", r.c_str());
     slow_calls::final_report();
     list_resolve::report(true);
     gxvk_lists::report(true);

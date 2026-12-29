@@ -106,7 +106,13 @@
 //    rest 8% slower than the pool's windows before it after
 //    three windows, or an ask's work 8% faster, decides at once (Old Yharnam's
 //    probes ran 7-23% slower), and the next experiment comes four times as far
-//    instead of twice. A rest an experiment decided asks again at once
+//    instead of twice. Two windows in a row 20% slower decide it even sooner,
+//    the switch's own among them: on an RTX 4070 at 2560x1440 the places ran 28
+//    to 47% slower resting, three seconds of 95 frames a second in the middle of
+//    166. Of 384 probes on record none that found the rest to cost less than 8%
+//    had a second under 0.86 of the frame rate before it, with 45 frames a second
+//    or more. And the place behind the next loading screen is first asked after
+//    40 s then, not 10. A rest an experiment decided asks again at once
 //    when the game is held back 20% or more of the time (the median of six
 //    windows) with the frame 5% slower than the experiment found it resting
 //    (the place grew heavier); an ask that comes due while the rest holds the
@@ -220,6 +226,7 @@ constexpr double kWorkHeld = 0.20;   // the main loop held back by the command p
 constexpr double kFar = 0.85;        // a frame under this share of its cap: no cap holds it, however the limiter waits
 constexpr double kCost = 0.005;      // resting no more than this much slower than working costs nothing: the pool rests
 constexpr double kClear = 0.08;      // an experiment's other state this much slower (a probe) or faster (an ask): decided at once
+constexpr double kPlain = 0.20;      // a probe's (or a GPU trial's) rest this much slower in two windows in a row, the switch's too: at once
 constexpr double kHeavier = 0.05;    // a rest an experiment decided, held back 20%: this much slower than it found it asks again
 constexpr double kQuiet = 0.10;      // resting holds the game back under this share (the median of an experiment's resting windows): the pool cannot shorten the frame
 constexpr double kGpuBound = 0.90;   // the GPU busy this share of a window: the frame is the GPU's
@@ -342,6 +349,8 @@ struct State {
     double cur[kPhase] = {};          // ... and its counted windows' frame rates
     double cur_held[kPhase] = {};     // ... and held-back shares
     int cur_n = 0;
+    int plain = 0;                    // ... and the windows in a row so far under `before` that no more are needed (kPlain)
+    bool clear = false;               // the last experiment's answer was that the pool works, clearly: the next place's first comes later
     double before = 0, middle = 0, after = 0;  // the experiment's phases' frame rates (the medians; 0: not measured)
     double rest_held = -1;            // the game held back while it rested in the experiment (the median; -1: not measured)
     double rest_ref = 0;              // a rest an experiment decided: the frame rate it found resting
@@ -539,6 +548,7 @@ inline void phase(State& s, Phase p) {
     s.phase = p;
     s.skip = kSkip;
     s.cur_n = 0;
+    s.plain = 0;
     s.cur_tops = Tops{};
 }
 inline void no_experiment(State& s) {
@@ -568,6 +578,7 @@ inline Step work(State& s) {
 // at Old Yharnam, where a probe's rest costs the frame 15-20%, the next probe 20 s after one fell inside the harness's
 // 20-s window).
 inline void judged(State& s, std::uint64_t now, bool clear = false) {
+    s.clear = clear;
     for (int k = clear ? 2 : 1; k > 0; --k) s.interval_ns = s.interval_ns * 2 < kProbeMostNs ? s.interval_ns * 2 : kProbeMostNs;
     s.next_at = now + s.interval_ns;
     no_experiment(s);
@@ -629,6 +640,15 @@ inline bool count(State& s, const Window& w) {
         s.cur_tops.add(w.top_ms, w.frames, w.late);
     }
     return s.cur_n == kPhase;
+}
+// A resting phase's window, counted or not: whether the rest costs so much that the phase is over (kPlain), or clearly enough
+// by its first counted windows (kClear). `s.middle` is then the frame rate it ran.
+inline bool rest_costs(State& s, const Window& w) {
+    s.plain = w.fps > 0 && w.fps <= s.before * (1.0 - kPlain) ? s.plain + 1 : 0;
+    const double counted = median(s.cur, s.cur_n);
+    if (s.plain < 2 && !(s.cur_n == kEarly && counted <= s.before * (1.0 - kClear))) return false;
+    s.middle = s.cur_n ? counted : w.fps;
+    return true;
 }
 // The chance that `k` or more of `all` late frames fall in a phase holding `share` of two phases' frames, each frame
 // late or not alike (the binomial tail).
@@ -735,7 +755,7 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
         s.own_n = 0;
         s.settle = kSkip;
         s.rest_ref = 0;
-        s.interval_ns = kProbeFirstNs;
+        s.interval_ns = s.clear ? 4 * kProbeFirstNs : kProbeFirstNs;
         s.next_at = 0;
         s.gpu_allowed_at = s.rule ? now + kGpuFirstNs : 0;  // (rule 1: no trial in the next place's first seconds)
         s.gpu_work_n = 0;
@@ -976,14 +996,7 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
             no_experiment(s);
             s.gpu_ref = 0;
         } else {
-            if (!count(s, w)) {
-                if (s.cur_n == kEarly && median(s.cur, s.cur_n) <= s.before * (1.0 - kClear)) {
-                    s.middle = median(s.cur, s.cur_n);
-                    s.after = 0;
-                    return gpu_cost(s, now, s.middle, s.before);
-                }
-                return kStay;
-            }
+            if (!count(s, w)) return rest_costs(s, w) ? gpu_cost(s, now, s.middle, s.before) : kStay;
             s.middle = median(s.cur, s.cur_n);
             s.after = 0;
             if (s.middle <= s.before * (1.0 - kClear)) return gpu_cost(s, now, s.middle, s.before);
@@ -1055,9 +1068,7 @@ inline Step step(State& s, const Window& in, std::uint64_t now) {
                                       // hovering at the line is one at the cap, and its windows at the cap still make three)
     if (s.phase == kProbeRest) {  // a probe's middle phase: the frame resting
         if (!count(s, w)) {
-            if (s.cur_n == kEarly && s.before > 0 && median(s.cur, s.cur_n) <= s.before * (1.0 - kClear)) {
-                s.middle = median(s.cur, s.cur_n);
-                s.after = 0;
+            if (rest_costs(s, w)) {
                 judged(s, now, true);
                 // Rule 1: nor a GPU trial to ask it again before the next experiment - the Hunter's Dream's probe ran 18%
                 // slower resting at the arrival, and a GPU-bound rest 4 s later rested 3 s more of the window.

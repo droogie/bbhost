@@ -14,9 +14,15 @@
 #include <cctype>
 #include <cstring>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -179,15 +185,197 @@ bool overlay_key(const std::string& rest, std::string* key) {
 }
 std::atomic<int> g_mod_hits{0};
 
+// A file the game has open. The table's lock (g_fs_mu) is held to look it up
+// and never over a disk access: a read can take 20 ms on a hard disk, and while
+// it held the table every other thread's open, read and close waited for it.
+// A call that works on the file holds a share of it, so a close beside it does
+// not take the host's file away, and the file's own lock keeps its place to one
+// call at a time.
 struct HostFile {
+    std::mutex mu;
     int host_fd = -1;
     std::string host_path;
     bool is_dir = false;
     std::vector<std::pair<std::string, uint8_t>> dents;
     std::size_t dent_pos = 0;
+    // A file opened only to be read: its size and time as they were then, and
+    // its place, which is kept here and not by the host. So all of a file but
+    // its bytes is known while it is still being opened (Openers, below).
+    bool only_read = false;
+    std::int64_t size = 0, mtime = 0, place = 0;
+    bool opening = false;
+    int open_error = 0;
+    std::condition_variable opened;
+
+    HostFile() = default;
+    HostFile(const HostFile&) = delete;
+    HostFile& operator=(const HostFile&) = delete;
+    ~HostFile() {
+        if (host_fd < 0) return;
+#if defined(_WIN32)
+        _close(host_fd);
+#else
+        ::close(host_fd);
+#endif
+    }
 };
-std::unordered_map<int, HostFile> g_files;
+std::unordered_map<int, std::shared_ptr<HostFile>> g_files;
 int g_fd_next = 3;
+
+// What the game's file calls cost, over all of its threads (hle_fs_totals).
+std::atomic<std::uint64_t> g_opens{0}, g_open_ns{0}, g_read_bytes{0}, g_read_ns{0}, g_behind{0}, g_behind_ns{0};
+class Timed {
+public:
+    explicit Timed(std::atomic<std::uint64_t>& to) : to_(to), t0_(std::chrono::steady_clock::now()) {}
+    ~Timed() {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0_).count();
+        to_.fetch_add(static_cast<std::uint64_t>(ns), std::memory_order_relaxed);
+    }
+    Timed(const Timed&) = delete;
+    Timed& operator=(const Timed&) = delete;
+
+private:
+    std::atomic<std::uint64_t>& to_;
+    std::chrono::steady_clock::time_point t0_;
+};
+
+// The host's open. BBHOST_TEST_OPEN_MS=N holds each one that long: a virus
+// scanner that has not seen the file yet, wherever a test runs.
+int open_host(const std::string& path, int flags, int mode) {
+    static const int hold = [] {
+        const char* e = std::getenv("BBHOST_TEST_OPEN_MS");
+        return e ? std::atoi(e) : 0;
+    }();
+    if (hold > 0) std::this_thread::sleep_for(std::chrono::milliseconds(hold));
+#if defined(_WIN32)
+    return _open(path.c_str(), flags, mode);
+#else
+    return ::open(path.c_str(), flags, mode);
+#endif
+}
+
+// Up to n bytes of a file from a place in it; 0 at its end, -1 with errno.
+std::int64_t read_at(int fd, void* to, std::size_t n, std::int64_t at) {
+#if defined(_WIN32)
+    OVERLAPPED where{};
+    where.Offset = static_cast<DWORD>(at);
+    where.OffsetHigh = static_cast<DWORD>(at >> 32);
+    DWORD got = 0;
+    const DWORD ask = static_cast<DWORD>(std::min<std::size_t>(n, 0x40000000));
+    if (ReadFile(reinterpret_cast<HANDLE>(_get_osfhandle(fd)), to, ask, &got, &where)) return got;
+    const DWORD e = GetLastError();
+    if (e == ERROR_HANDLE_EOF) return 0;
+    errno = e == ERROR_NOACCESS ? EFAULT : e == ERROR_ACCESS_DENIED ? EACCES : EIO;
+    return -1;
+#else
+    return ::pread(fd, to, n, static_cast<off_t>(at));
+#endif
+}
+
+// Files opened behind the game's call, several at a time.
+//
+// Windows' virus scanner looks through a file as it is opened, and each time
+// its signatures are updated, several times a day, it does so anew: 5 to 10 ms
+// a file then, against 0.08. The game opens the thousands of files of an area on
+// one thread, one after another, and the first visit to each after such an
+// update took 4 to 8 s instead of 1.5. But it opens some 70 of them before it
+// reads the first. So a file opened only to be read is opened here, and read
+// once into the system's cache; the game's thread has its size from a look at
+// its path, goes on to the next, and waits for the one file it reads. On a laptop
+// 934 files (223 MiB) took it 8.5 s before they had been scanned, 0.65 once they
+// had and 0.24 out of the cache; behind the call 0.7, 0.1 and 0.09.
+class Openers {
+public:
+    static Openers& get() {
+        static Openers& o = *new Openers;  // never taken down: its threads wait in it until the process ends
+        return o;
+    }
+
+    void add(std::shared_ptr<HostFile> f) {
+        bool one_more = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            todo_.push_back(std::move(f));
+            if (todo_.size() > idle_ && threads_ < most_) {
+                ++threads_;
+                one_more = true;
+            }
+        }
+        if (one_more) std::thread([this] { work(); }).detach();
+        wake_.notify_one();
+    }
+
+private:
+    static constexpr std::int64_t kAheadMost = 32 << 20;     // a larger file is read in parts, or is seldom read whole
+    static constexpr std::size_t kAheadAtATime = 256 << 10;  // the game's own read of the file waits for one of these at most
+
+    void work() {
+        host_thread_set_name("bb-open");
+        std::vector<char> scratch(kAheadAtATime);
+        for (;;) {
+            std::shared_ptr<HostFile> f;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                ++idle_;
+                wake_.wait(lock, [&] { return !todo_.empty(); });
+                --idle_;
+                f = std::move(todo_.front());
+                todo_.pop_front();
+            }
+            if (f.use_count() == 1) continue;  // closed again before its turn
+            const auto t0 = std::chrono::steady_clock::now();
+            const int fd = open_host(f->host_path, host_flags_, 0);
+            const int error = fd < 0 ? errno : 0;
+            g_behind.fetch_add(1, std::memory_order_relaxed);
+            g_behind_ns.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                                  std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lock(f->mu);
+                f->host_fd = fd;
+                f->open_error = error;
+                f->opening = false;
+            }
+            f->opened.notify_all();
+            const std::string& p = f->host_path;
+            const bool archive = p.size() > 3 && p.compare(p.size() - 3, 3, "bdt") == 0;  // of many files, few of them wanted
+            if (fd < 0 || f->size > kAheadMost || archive) continue;
+            for (std::int64_t at = 0, n; at < f->size && f.use_count() > 1 && (n = read_at(fd, scratch.data(), scratch.size(), at)) > 0;) at += n;
+        }
+    }
+
+#if defined(_WIN32)
+    const int host_flags_ = _O_BINARY | _O_RDONLY;
+#else
+    const int host_flags_ = O_RDONLY;
+#endif
+    // Each scan takes 8 ms whether eight files are looked through at a time or
+    // sixteen (more than that wait for each other), and holds no processor here.
+    const unsigned most_ = std::clamp(host_cpu_threads(), 4u, 16u);
+    std::mutex mu_;
+    std::condition_variable wake_;
+    std::deque<std::shared_ptr<HostFile>> todo_;
+    std::size_t idle_ = 0;
+    unsigned threads_ = 0;
+};
+
+// BBHOST_OPEN_AHEAD: 1, a file of the game opened only to be read is opened
+// and read ahead by the threads above (the default on Windows); 0, each is
+// opened by the call that asks for it and read as the game reads it. Without
+// it, on Linux, where an open takes some microseconds, the call opens the file
+// and asks the system to read it ahead.
+enum class Ahead { kNo, kAsk, kOpen };
+Ahead open_ahead() {
+    static const Ahead how = [] {
+        const char* e = std::getenv("BBHOST_OPEN_AHEAD");
+        if (e && *e) return *e == '0' ? Ahead::kNo : Ahead::kOpen;
+#if defined(_WIN32)
+        return Ahead::kOpen;
+#else
+        return Ahead::kAsk;
+#endif
+    }();
+    return how;
+}
 
 bool is_dir_path(const char* p) {
 #if defined(_WIN32)
@@ -347,14 +535,19 @@ std::string lex_normalize(std::string p) {
     return out.size() == drive.size() ? drive + "/" : out;
 }
 
+// Whether this is one of the first `most` times: for lines the log has enough of.
+bool one_of(std::atomic<int>& said, int most) {
+    return said.load(std::memory_order_relaxed) < most && said.fetch_add(1, std::memory_order_relaxed) < most;
+}
+
 void log_reject(const std::string& path) {
-    static int logs;
-    if (logs < 16) {
+    static std::atomic<int> logs{0};
+    if (one_of(logs, 16)) {
         host_log("FS reject %s", path.c_str());
-        ++logs;
     }
 }
 
+#if !defined(_WIN32)
 std::vector<std::string> split_parts(const std::string& n) {
     std::vector<std::string> parts;
     std::string cur;
@@ -373,6 +566,7 @@ std::vector<std::string> split_parts(const std::string& n) {
     }
     return parts;
 }
+#endif
 
 const char* allowed_root_of(const std::string& n) {
     for (const auto& r : g_allowed_roots) {
@@ -388,17 +582,43 @@ const char* allowed_root_of(const std::string& n) {
     return nullptr;
 }
 
-std::string resolve_confined(const std::string& n) {
+// The folders of the game and of its update as the walk below found them, by
+// their names as asked for. Nothing writes there while the game runs, so a
+// folder is followed once, and the next file in it costs one look instead of
+// one for every folder above it as well.
+std::shared_mutex g_folders_mu;
+std::unordered_map<std::string, std::string> g_folders;
+
+// A normalized path with its links followed, a folder at a time; empty when a
+// link leads out of the folders the game may touch. What is missing keeps its
+// name. `there` (if given): whether the file is there.
+std::string resolve_confined(const std::string& n, bool* there = nullptr) {
     const char* root = allowed_root_of(n);
     if (!root) {
         log_reject(n);
         return {};
     }
+#if defined(_WIN32)
+    if (there) *there = path_exists(n.c_str());
+    return n;  // no link is followed here, so the walk would end at the path it began with
+#else
+    if (there) *there = false;
     const std::size_t root_len = std::strlen(root);
-    const auto parts = split_parts(n.size() == root_len ? std::string() : n.substr(root_len));
-    std::string acc = root;
-#if !defined(_WIN32)
-    {
+    const std::size_t cut = n.rfind('/');
+    const bool kept = cut != std::string::npos && cut >= root_len &&
+                      ((!g_app0.empty() && prefix_dir(n, g_app0.c_str())) || (!g_update.empty() && prefix_dir(n, g_update.c_str())));
+    std::string acc;
+    std::vector<std::string> parts;
+    if (kept) {
+        std::shared_lock<std::shared_mutex> lock(g_folders_mu);
+        if (const auto it = g_folders.find(n.substr(0, cut)); it != g_folders.end()) acc = it->second;
+    }
+    const bool known = !acc.empty();
+    if (known) {
+        parts.push_back(n.substr(cut + 1));
+    } else {
+        parts = split_parts(n.size() == root_len ? std::string() : n.substr(root_len));
+        acc = root;
         struct stat rst{};
         if (lstat(acc.c_str(), &rst) == 0 && S_ISLNK(rst.st_mode)) {
             char t[PATH_MAX];
@@ -418,23 +638,17 @@ std::string resolve_confined(const std::string& n) {
             acc = resolved;
         }
     }
-#endif
+    bool link = false;
     for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (kept && !known && i + 1 == parts.size()) {  // its folder is there, links followed
+            std::unique_lock<std::shared_mutex> lock(g_folders_mu);
+            g_folders.emplace(n.substr(0, cut), acc);
+        }
         std::string next = lex_normalize(join_path(acc, parts[i]));
         if (!under_allowed(next)) {
             log_reject(next);
             return {};
         }
-#if defined(_WIN32)
-        struct _stat64 st{};
-        if (_stat64(next.c_str(), &st) != 0) {
-            for (std::size_t j = i + 1; j < parts.size(); ++j) {
-                next = join_path(next, parts[j]);
-            }
-            return lex_normalize(next);
-        }
-        acc = next;
-#else
         struct stat st{};
         if (lstat(next.c_str(), &st) != 0) {
             for (std::size_t j = i + 1; j < parts.size(); ++j) {
@@ -442,7 +656,8 @@ std::string resolve_confined(const std::string& n) {
             }
             return lex_normalize(next);
         }
-        if (S_ISLNK(st.st_mode)) {
+        link = S_ISLNK(st.st_mode);
+        if (link) {
             char t[PATH_MAX];
             const ssize_t k = ::readlink(next.c_str(), t, sizeof(t) - 1);
             if (k < 0) {
@@ -462,18 +677,20 @@ std::string resolve_confined(const std::string& n) {
         } else {
             acc = next;
         }
-#endif
     }
+    if (there) *there = !link || path_exists(acc.c_str());
     return acc;
+#endif
 }
 
-std::string confine(const std::string& path) {
+std::string confine(const std::string& path, bool* there = nullptr) {
+    if (there) *there = false;
     const std::string n = lex_normalize(path);
     if (n.empty() || !under_allowed(n)) {
         log_reject(path);
         return {};
     }
-    return resolve_confined(n);
+    return resolve_confined(n, there);
 }
 
 // The PS4's file systems ignore case, and the game lowercases what it asks for
@@ -530,7 +747,21 @@ std::string resolve_nocase(const std::string& root, const std::string& rest) {
 #endif
 }
 
-std::atomic<int> g_nocase_hits{0};
+[[maybe_unused]] std::atomic<int> g_nocase_hits{0};
+
+// The file a folder laid over the game's has at a path, looked for as it is
+// written and then ignoring case; empty when it has none, which one look says
+// for nearly every file (resolve_nocase keeps its answers).
+std::string find_in(const std::string& dir, const std::string& rel) {
+    std::string at = join_path(dir, rel);
+    if (!path_exists(at.c_str())) {
+        at = resolve_nocase(dir, rel);
+        if (at.empty()) return {};
+    }
+    bool there = false;
+    at = confine(at, &there);
+    return there ? at : std::string();
+}
 
 // Dynamic mounts (save data): guest prefix -> host directory under g_data.
 std::vector<std::pair<std::string, std::string>> g_mounts;
@@ -643,13 +874,8 @@ std::string guest_to_host(const char* guest) {
         if (layer_of.index) g_overlay_probes.fetch_add(1, std::memory_order_relaxed);
         std::string bare_path;
         if (layer_of.bare && !bare_rest(rest, &bare_path)) continue;
-        const std::string& in_layer = layer_of.bare ? bare_path : rest;
-        std::string over = confine(join_path(*layer, in_layer));
-        if (!over.empty() && !path_exists(over.c_str())) {
-            const std::string ci = resolve_nocase(*layer, in_layer);
-            over = ci.empty() ? std::string() : confine(ci);
-        }
-        if (!over.empty() && path_exists(over.c_str())) {
+        const std::string over = find_in(*layer, layer_of.bare ? bare_path : rest);
+        if (!over.empty()) {
             const int n = g_mod_hits.fetch_add(1);
             static const char* traced = std::getenv("BBHOST_FS_TRACE");
             if (n < 32 || (traced && *traced && g.find(traced) != std::string::npos)) {
@@ -664,29 +890,27 @@ std::string guest_to_host(const char* guest) {
     // look identical in the log, which cost a run.
     static const char* trace = std::getenv("BBHOST_FS_TRACE");
     if (trace && *trace && g.find(trace) != std::string::npos) {
-        static int logs = 0;
-        if (logs < 40) {
-            ++logs;
-            host_log("FS trace: %s (no overlay file)", g.c_str());
-        }
+        static std::atomic<int> logs{0};
+        if (one_of(logs, 40)) host_log("FS trace: %s (no overlay file)", g.c_str());
     }
     // Then the update's file, in place of the game folder's. A directory the
     // game folder has as well stays the game folder's: a listing of it is
     // the game's, and the files in it still come from the update one by one.
     if (!mounted && root == g_app0 && !rest.empty() && !g_update.empty()) {
-        std::string up = confine(join_path(g_update, rest));
-        if (!up.empty() && !path_exists(up.c_str())) {
-            const std::string ci = resolve_nocase(g_update, rest);
-            up = ci.empty() ? std::string() : confine(ci);
-        }
-        if (!up.empty() && path_exists(up.c_str()) &&
-            !(is_dir_path(up.c_str()) && is_dir_path(join_path(g_app0, rest).c_str()))) {
+        const std::string up = find_in(g_update, rest);
+        if (!up.empty() && !(is_dir_path(up.c_str()) && is_dir_path(join_path(g_app0, rest).c_str()))) {
             if (g_update_hits.fetch_add(1) < 8) host_log("FS update: %s -> %s", g.c_str(), up.c_str());
             return up;
         }
     }
-    std::string host = confine(join_path(root, rest));
-    if (!mounted && root == g_app0 && !rest.empty() && !host.empty() && !path_exists(host.c_str())) {
+#if defined(_WIN32)
+    // The game's own file, whether it is there or not: the call that asked for
+    // it finds out (names are the same in any case here).
+    return confine(join_path(root, rest));
+#else
+    bool there = false;
+    std::string host = confine(join_path(root, rest), &there);
+    if (!mounted && root == g_app0 && !rest.empty() && !host.empty() && !there) {
         const std::string ci = resolve_nocase(root, rest);
         if (!ci.empty()) {
             const std::string confined = confine(ci);
@@ -699,6 +923,7 @@ std::string guest_to_host(const char* guest) {
         }
     }
     return host;
+#endif
 }
 
 std::string dirname_of(const char* path) {
@@ -767,6 +992,10 @@ void set_roots(const char* app0, const char* data, const char* tmp, const char* 
         if (!c.empty()) {
             g_allowed_roots.push_back(c);
         }
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(g_folders_mu);
+        g_folders.clear();
     }
     g_app0 = canonical_dir(game.base);
     g_update = canonical_dir(game.update);
@@ -941,29 +1170,31 @@ void note_problem(const char* guest, const std::string& host, const char* what) 
 // The last opens, for crash reports (hle_fs_log_recent_opens): fixed slots,
 // written without a lock and read at a crash without one - a torn line in a
 // report beats a deadlock in it.
-constexpr unsigned kRecentOpens = 16;
-char g_recent[kRecentOpens][240];
+constexpr unsigned kRecentOpens = 16, kRecentWords = 30;
+std::atomic<std::uint64_t> g_recent[kRecentOpens][kRecentWords];
 std::atomic<unsigned> g_recent_next{0};
 
 void note_open(const char* guest, int result, long long size) {
-    const unsigned i = g_recent_next.fetch_add(1) % kRecentOpens;
+    char line[kRecentWords * 8]{};
     if (result < 0) {
-        std::snprintf(g_recent[i], sizeof(g_recent[i]), "%s -> error 0x%08x", guest ? guest : "?",
-                      static_cast<unsigned>(result));
+        std::snprintf(line, sizeof(line), "%s -> error 0x%08x", guest ? guest : "?", static_cast<unsigned>(result));
     } else if (size >= 0) {
-        std::snprintf(g_recent[i], sizeof(g_recent[i]), "%s -> %lld bytes", guest ? guest : "?", size);
+        std::snprintf(line, sizeof(line), "%s -> %lld bytes", guest ? guest : "?", size);
     } else {
-        std::snprintf(g_recent[i], sizeof(g_recent[i]), "%s -> opened", guest ? guest : "?");
+        std::snprintf(line, sizeof(line), "%s -> opened", guest ? guest : "?");
     }
+    std::uint64_t words[kRecentWords];
+    std::memcpy(words, line, sizeof(words));
+    auto& slot = g_recent[g_recent_next.fetch_add(1) % kRecentOpens];
+    for (unsigned k = 0; k < kRecentWords; ++k) slot[k].store(words[k], std::memory_order_relaxed);
 }
 
 int log_open(const char* path, const std::string& host, int flags, int result, long long size = -1) {
     note_open(path, result, size);
-    static int logs;
-    if (logs < 24 || fs_trace()) {
+    static std::atomic<int> logs{0};
+    if (one_of(logs, 24) || fs_trace()) {
         host_log("sceKernelOpen %s -> %s flags=0x%x -> %d", path ? path : "", host.c_str(), flags,
                  result);
-        ++logs;
     }
     if (result < 0) note_problem(path, host, "is not in the game folder");
     return result;
@@ -971,83 +1202,106 @@ int log_open(const char* path, const std::string& host, int flags, int result, l
 
 GUEST_ABI int hle_kernel_open(const char* path, int flags, int mode) {
     MainThreadWait timed(2);  // the main loop's file I/O, for frame stats
+    Timed cost(g_open_ns);
+    g_opens.fetch_add(1, std::memory_order_relaxed);
     std::string host = guest_to_host(path);
     if (host.empty()) {
         return log_open(path, host, flags, sce_err(ENOENT));
     }
-    const bool want_dir = (flags & kOrbisODir) != 0;
+    const auto f = std::make_shared<HostFile>();
+    f->host_path = host;
+    f->only_read = !(flags & (3 | kOrbisOCreat | kOrbisOTrunc | kOrbisODir));
+    int error = ENOTDIR;
 #if defined(_WIN32)
     struct _stat64 st{};
-    const int st_ok = _stat64(host.c_str(), &st);
-    const bool is_dir = st_ok == 0 && (st.st_mode & _S_IFDIR) != 0;
 #else
     struct stat st{};
-    const int st_ok = ::stat(host.c_str(), &st);
-    const bool is_dir = st_ok == 0 && S_ISDIR(st.st_mode);
 #endif
-    if (want_dir) {
-        if (st_ok != 0) {
-            return log_open(path, host, flags, sce_err(errno));
-        }
-        if (!is_dir) {
-            return log_open(path, host, flags, sce_err(ENOTDIR));
-        }
-    }
-    HostFile hf{};
-    hf.host_path = host;
-    hf.is_dir = is_dir;
-    if (hf.is_dir) {
-        snapshot_dir(hf);
-    } else {
+    if (f->only_read && open_ahead() == Ahead::kOpen && guest_prefix(path, "/app0")) {
 #if defined(_WIN32)
-        int fd = _open(host.c_str(), host_open_flags(flags), mode ? mode : 0666);
+        if (_stat64(host.c_str(), &st) != 0) return log_open(path, host, flags, sce_err(errno));
+        f->is_dir = (st.st_mode & _S_IFDIR) != 0;
+        f->opening = (st.st_mode & _S_IFREG) != 0;
 #else
-        int fd = ::open(host.c_str(), host_open_flags(flags), mode ? mode : 0666);
+        if (::stat(host.c_str(), &st) != 0) return log_open(path, host, flags, sce_err(errno));
+        f->is_dir = S_ISDIR(st.st_mode);
+        f->opening = S_ISREG(st.st_mode);
 #endif
-        if (fd < 0) {
-            return log_open(path, host, flags, sce_err(errno));
-        }
-        hf.host_fd = fd;
-        // No file of a PS4 game is empty: a dump with one is incomplete.
-        if (st_ok == 0 && st.st_size == 0) note_problem(path, host, "is empty (0 bytes)");
     }
-    const long long size = st_ok == 0 && !is_dir ? static_cast<long long>(st.st_size) : -1;
-    std::lock_guard<std::mutex> lock(g_fs_mu);
-    int id = g_fd_next++;
-    g_files[id] = std::move(hf);
+    // Else a file is opened first and looked at through its handle: a look by
+    // its path is one more way past the virus scanner.
+    if (!f->is_dir && !f->opening && !(flags & kOrbisODir)) {
+        f->host_fd = open_host(host, host_open_flags(flags), mode ? mode : 0666);
+        if (f->host_fd < 0) error = errno;
+    }
+    if (f->host_fd >= 0) {
+#if defined(_WIN32)
+        f->only_read = _fstat64(f->host_fd, &st) == 0 && f->only_read;
+#else
+        const bool known = ::fstat(f->host_fd, &st) == 0;
+        if (known && S_ISDIR(st.st_mode)) {  // (Windows opens no folder)
+            f->is_dir = true;
+            ::close(f->host_fd);
+            f->host_fd = -1;
+        } else {
+            f->only_read = known && S_ISREG(st.st_mode) && f->only_read;
+            if (f->only_read && open_ahead() == Ahead::kAsk && st.st_size <= (64 << 20)) ::posix_fadvise(f->host_fd, 0, 0, POSIX_FADV_WILLNEED);
+        }
+#endif
+    } else if (!f->opening && !f->is_dir) {
+        if (!is_dir_path(host.c_str())) {
+            if ((flags & kOrbisODir) && !path_exists(host.c_str())) error = ENOENT;
+            return log_open(path, host, flags, sce_err(error));
+        }
+        f->is_dir = true;
+    }
+    long long size = -1;
+    if (f->is_dir) {
+        f->only_read = false;
+        snapshot_dir(*f);
+    } else if (f->only_read) {
+        f->size = size = static_cast<long long>(st.st_size);
+        f->mtime = static_cast<std::int64_t>(st.st_mtime);
+        // No file of a PS4 game is empty: a dump with one is incomplete.
+        if (size == 0) note_problem(path, host, "is empty (0 bytes)");
+    }
+    int id;
+    {
+        std::lock_guard<std::mutex> lock(g_fs_mu);
+        id = g_fd_next++;
+        g_files[id] = f;
+    }
+    if (f->opening) Openers::get().add(f);
     return log_open(path, host, flags, id, size);
 }
 
-HostFile* file_get(int fd) {
-    auto it = g_files.find(fd);
-    return it == g_files.end() ? nullptr : &it->second;
+std::shared_ptr<HostFile> file_get(int fd) {
+    std::lock_guard<std::mutex> lock(g_fs_mu);
+    const auto it = g_files.find(fd);
+    return it == g_files.end() ? nullptr : it->second;
 }
 
 GUEST_ABI int hle_kernel_close(int fd) {
     MainThreadWait timed(2);  // the main loop's file I/O, for frame stats
+    std::shared_ptr<HostFile> f;  // closed when the last call that works on it is through, outside the table's lock
     std::lock_guard<std::mutex> lock(g_fs_mu);
-    auto it = g_files.find(fd);
+    const auto it = g_files.find(fd);
     if (it == g_files.end()) {
         return sce_err(EBADF);
     }
-    if (it->second.host_fd >= 0) {
-#if defined(_WIN32)
-        _close(it->second.host_fd);
-#else
-        ::close(it->second.host_fd);
-#endif
-    }
+    f = std::move(it->second);
     g_files.erase(it);
     return 0;
 }
 
 GUEST_ABI std::int64_t hle_kernel_read(int fd, void* buf, std::uint64_t n) {
     MainThreadWait timed(2);  // the main loop's file I/O, for frame stats
-    std::lock_guard<std::mutex> lock(g_fs_mu);
-    HostFile* f = file_get(fd);
+    Timed cost(g_read_ns);
+    const std::shared_ptr<HostFile> f = file_get(fd);
     if (!f) {
         return sce_err(EBADF);
     }
+    std::unique_lock<std::mutex> lock(f->mu);
     if (f->is_dir) {
         return sce_err(EISDIR);
     }
@@ -1056,6 +1310,12 @@ GUEST_ABI std::int64_t hle_kernel_read(int fd, void* buf, std::uint64_t n) {
     }
     if (!n) {
         return 0;
+    }
+    if (f->opening) f->opened.wait(lock, [&] { return !f->opening; });
+    if (f->host_fd < 0) {  // there when it was asked for, and not to be opened
+        static std::atomic<int> said{0};
+        if (one_of(said, 16)) host_log("FS: %s could not be opened: %s", f->host_path.c_str(), std::strerror(f->open_error));
+        return sce_err(f->open_error);
     }
     auto* p = static_cast<unsigned char*>(buf);
     std::uint64_t got = 0;
@@ -1066,12 +1326,17 @@ GUEST_ABI std::int64_t hle_kernel_read(int fd, void* buf, std::uint64_t n) {
     write_watch_release(p, static_cast<std::size_t>(n));
     int efaults = 0;
     while (got < n) {
+        std::int64_t r;
+        if (f->only_read) {
+            r = read_at(f->host_fd, p + got, static_cast<std::size_t>(n - got), f->place);
+            if (r > 0) f->place += r;
+        } else {
 #if defined(_WIN32)
-        unsigned chunk = static_cast<unsigned>(std::min<std::uint64_t>(n - got, 0x7fffffff));
-        int r = _read(f->host_fd, p + got, chunk);
+            r = _read(f->host_fd, p + got, static_cast<unsigned>(std::min<std::uint64_t>(n - got, 0x7fffffff)));
 #else
-        ssize_t r = ::read(f->host_fd, p + got, static_cast<std::size_t>(n - got));
+            r = ::read(f->host_fd, p + got, static_cast<std::size_t>(n - got));
 #endif
+        }
         if (r < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1093,16 +1358,17 @@ GUEST_ABI std::int64_t hle_kernel_read(int fd, void* buf, std::uint64_t n) {
         }
         got += static_cast<std::uint64_t>(r);
     }
+    g_read_bytes.fetch_add(got, std::memory_order_relaxed);
     return static_cast<std::int64_t>(got);
 }
 
 GUEST_ABI std::int64_t hle_kernel_write(int fd, const void* buf, std::uint64_t n) {
     MainThreadWait timed(2);  // the main loop's file I/O, for frame stats
-    std::lock_guard<std::mutex> lock(g_fs_mu);
-    HostFile* f = file_get(fd);
+    const std::shared_ptr<HostFile> f = file_get(fd);
     if (!f) {
         return sce_err(EBADF);
     }
+    std::lock_guard<std::mutex> lock(f->mu);
     if (f->is_dir) {
         return sce_err(EISDIR);
     }
@@ -1133,11 +1399,11 @@ GUEST_ABI std::int64_t hle_kernel_write(int fd, const void* buf, std::uint64_t n
 }
 
 GUEST_ABI std::int64_t hle_kernel_lseek(int fd, std::int64_t off, int whence) {
-    std::lock_guard<std::mutex> lock(g_fs_mu);
-    HostFile* f = file_get(fd);
+    const std::shared_ptr<HostFile> f = file_get(fd);
     if (!f) {
         return sce_err(EBADF);
     }
+    std::lock_guard<std::mutex> lock(f->mu);
     if (f->is_dir) {
         if (whence == 0) {
             f->dent_pos = off < 0 ? 0 : static_cast<std::size_t>(off);
@@ -1147,6 +1413,11 @@ GUEST_ABI std::int64_t hle_kernel_lseek(int fd, std::int64_t off, int whence) {
             f->dent_pos = f->dents.size();
         }
         return static_cast<std::int64_t>(f->dent_pos);
+    }
+    if (f->only_read) {
+        const std::int64_t to = off + (whence == 1 ? f->place : whence == 2 ? f->size : 0);
+        if (whence < 0 || whence > 2 || to < 0) return sce_err(EINVAL);
+        return f->place = to;
     }
 #if defined(_WIN32)
     std::int64_t r = _lseeki64(f->host_fd, off, whence);
@@ -1169,11 +1440,11 @@ struct OrbisDirent {
 
 GUEST_ABI int hle_kernel_getdirentries(int fd, char* buf, int nbytes, std::int64_t* basep) {
     MainThreadWait timed(2);  // the main loop's file I/O, for frame stats
-    std::lock_guard<std::mutex> lock(g_fs_mu);
-    HostFile* f = file_get(fd);
+    const std::shared_ptr<HostFile> f = file_get(fd);
     if (!f) {
         return sce_err(EBADF);
     }
+    std::lock_guard<std::mutex> lock(f->mu);
     if (!f->is_dir) {
         return sce_err(ENOTDIR);
     }
@@ -1207,11 +1478,8 @@ GUEST_ABI int hle_kernel_getdirentries(int fd, char* buf, int nbytes, std::int64
 GUEST_ABI int hle_kernel_stat(const char* path, void* sb) {
     MainThreadWait timed(2);  // the main loop's file I/O, for frame stats
     std::string host = guest_to_host(path);
-    static int logs;
-    if (logs < 16) {
-        host_log("sceKernelStat %s -> %s", path ? path : "", host.c_str());
-        ++logs;
-    }
+    static std::atomic<int> logs{0};
+    if (one_of(logs, 16)) host_log("sceKernelStat %s -> %s", path ? path : "", host.c_str());
     if (host.empty()) {
         return sce_err(ENOENT);
     }
@@ -1220,21 +1488,24 @@ GUEST_ABI int hle_kernel_stat(const char* path, void* sb) {
 
 GUEST_ABI int hle_kernel_fstat(int fd, void* sb) {
     MainThreadWait timed(2);  // the main loop's file I/O, for frame stats
-    std::lock_guard<std::mutex> lock(g_fs_mu);
-    HostFile* f = file_get(fd);
+    const std::shared_ptr<HostFile> f = file_get(fd);
     if (!f) {
         return sce_err(EBADF);
     }
-    int r = stat_host(f->host_path.c_str(), sb);
-    static int logs;
-    if (logs < 12) {
+    int r = 0;
+    if (f->only_read && sb) {
+        fill_orbis_stat(sb, static_cast<std::uint64_t>(f->size), false, f->mtime);
+    } else {
+        r = stat_host(f->host_path.c_str(), sb);
+    }
+    static std::atomic<int> logs{0};
+    if (one_of(logs, 12)) {
         std::uint64_t sz = 0;
         if (r == 0 && sb) {
             std::memcpy(&sz, static_cast<char*>(sb) + 0x48, 8);
         }
         host_log("sceKernelFstat fd=%d %s size=%llu r=%d", fd, f->host_path.c_str(),
                  static_cast<unsigned long long>(sz), r);
-        ++logs;
     }
     return r;
 }
@@ -1306,8 +1577,7 @@ GUEST_ABI int hle_kernel_truncate(const char* path, std::int64_t len) {
 
 GUEST_ABI int hle_kernel_ftruncate(int fd, std::int64_t len) {
     MainThreadWait timed(2);  // the main loop's file I/O, for frame stats
-    std::lock_guard<std::mutex> lock(g_fs_mu);
-    HostFile* f = file_get(fd);
+    const std::shared_ptr<HostFile> f = file_get(fd);
     if (!f || f->host_fd < 0) {
         return sce_err(EBADF);
     }
@@ -1497,7 +1767,11 @@ void hle_fs_log_recent_opens() {
     const unsigned n = g_recent_next.load();
     if (!n || done.exchange(true)) return;
     host_log("files opened last, oldest first:");
-    for (unsigned k = n > kRecentOpens ? n - kRecentOpens : 0; k < n; ++k) host_log("  %s", g_recent[k % kRecentOpens]);
+    for (unsigned k = n > kRecentOpens ? n - kRecentOpens : 0; k < n; ++k) {
+        std::uint64_t words[kRecentWords + 1]{};  // one more: the line's end, whatever a torn one holds
+        for (unsigned w = 0; w < kRecentWords; ++w) words[w] = g_recent[k % kRecentOpens][w].load(std::memory_order_relaxed);
+        host_log("  %s", reinterpret_cast<const char*>(words));
+    }
 }
 
 std::string hle_fs_problem_files() {
@@ -1513,6 +1787,11 @@ std::string hle_fs_map_path_base(const char* guest) {
     std::string out = guest_to_host(guest);
     t_without_plugins = false;
     return out;
+}
+
+FsTotals hle_fs_totals() {
+    return {g_opens.load(std::memory_order_relaxed),      g_open_ns.load(std::memory_order_relaxed), g_read_bytes.load(std::memory_order_relaxed),
+            g_read_ns.load(std::memory_order_relaxed),    g_behind.load(std::memory_order_relaxed),  g_behind_ns.load(std::memory_order_relaxed)};
 }
 
 int hle_fs_stat_path(const char* guest, void* orbis_sb) {

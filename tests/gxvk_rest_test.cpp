@@ -16,7 +16,8 @@
 // rests it when the rest's frame rate is under 0.5% slower than the median of
 // the work on either side - or under 8% slower with the game held back under 10%
 // while it rested - and keeps it working otherwise; 8% slower after three
-// counted windows decides at once. A rest an experiment decided asks
+// counted windows decides at once, and 20% slower in two windows in a row even
+// before. A rest an experiment decided asks
 // anew (work, then rest again) after the interval, twice as far each time (20
 // s to 240 s), and at once with the game held back 20% and the frame 5%
 // slower than it found it resting. GPU-bound (90%, two windows): a rest until
@@ -25,7 +26,8 @@
 // judged: the pool works, and no GPU-bound rest and no probe come for 40 s, then
 // 160, then 240. A loading screen drops an
 // experiment, ends any rest but one at a cap, and starts the place's
-// experiments again 10 s after it.
+// experiments again 10 s after it - 40 s, where the last one's answer was that
+// clear.
 #include "host/gxvk_rest.h"
 
 #include <cstdint>
@@ -535,15 +537,84 @@ int main() {
         n.run(q, 2 * kPhaseWindows);
         check(!n.s.resting && n.s.phase == gxvk_rest::kNoPhase && n.s.event != gxvk_rest::kEvRests, "rested 7% slower", 3);
     }
-    // The switch's windows count for nothing: the first three of a rest at 60% of the frame (the command processor's
+    // The switch's windows count for nothing: the first three of a rest at 85% of the frame (the command processor's
     // caches cold for the lookups the pool made; the sewer pit's first seconds of a rest ran slower), and the place resting
     // as fast as working: the probe rests it.
     {
         Sim m;
         Place p{110.0, 110.0, 0.0, 0.02};
-        p.switch_fps = 66.0;
+        p.switch_fps = 93.5;
         m.run(p, 21 + 2 * kPhaseWindows);
         check(m.s.resting && m.s.why == gxvk_rest::kWhyJudged, "the switch's windows counted", 0);
+    }
+    // Where resting costs so much that nobody could take it for a switch's settling (Old Yharnam at 2560x1440 on an RTX
+    // 4070: 95 frames a second resting, 167 working), two windows in a row decide, the switch's own - the probe rests 1 s,
+    // not 3. One alone is a hitch, and so are two with a window between them; 19% slower waits for the counted ones.
+    {
+        Sim m;
+        const Place p{166.6, 95.1, 0.0, 0.5};
+        m.run(p, 20);
+        check(m.one(p) == kRest, "no probe at 10 s", 1);
+        check(m.one(p) == kStay && m.s.resting, "decided by one window", 1);
+        check(m.one(p) == kWake && m.s.event == gxvk_rest::kEvWorks && m.s.phase == gxvk_rest::kNoPhase && m.s.middle == 95.1 && m.s.after == 0 &&
+                  m.s.next_at == m.t + 4 * gxvk_rest::kProbeFirstNs && m.s.gpu_allowed_at == m.s.next_at,
+              "43% slower not decided after two windows, or the next probe not 40 s on", 2);
+        const double rows[][5] = {{50, 100, 50, 100, 50}, {100, 50, 100, 50, 100}, {81, 81, 81, 100, 100}};
+        for (const auto& row : rows) {
+            State s;
+            for (int k = 0; k < 21; ++k) step(s, openf(0.0, 100.0), t += kWin);
+            check(s.phase == gxvk_rest::kProbeRest, "no probe", 1);
+            for (const double fps : row) check(step(s, openf(0.0, fps), t += kWin) == kStay && s.resting, "decided by windows that are not in a row, or 19%", static_cast<int>(fps));
+        }
+        for (int from = 0; from < 7; ++from) {  // two in a row, wherever in the phase, and what came before it is no part of it
+            State s;
+            for (int k = 0; k < 20; ++k) step(s, openf(0.0, 100.0), t += kWin);
+            check(step(s, openf(0.0, 100.0), t += kWin) == kRest, "no probe", 2);
+            for (int k = 0; k < from; ++k) check(step(s, openf(0.0, 100.0), t += kWin) == kStay && s.resting, "decided too soon", k);
+            check(step(s, openf(0.0, 80.0), t += kWin) == kStay && s.resting, "decided by one window of 20%", from);
+            check(step(s, openf(0.0, 80.0), t += kWin) == kWake && s.event == gxvk_rest::kEvWorks, "two windows of 20% decide nothing", from);
+        }
+        {
+            // Windows no flip came in say nothing about the rest, and the rate told is the counted windows' median.
+            State s;
+            for (int k = 0; k < 21; ++k) step(s, openf(0.0, 100.0), t += kWin);
+            for (int k = 0; k < 3; ++k) check(step(s, openf(0.0, 0.0), t += kWin) == kStay && s.resting, "decided by windows without flips", k);
+            check(step(s, openf(0.0, 90.0), t += kWin) == kStay && step(s, openf(0.0, 91.0), t += kWin) == kStay && step(s, openf(0.0, 89.0), t += kWin) == kWake &&
+                      s.middle == 90.0,
+                  "not the counted windows' median", static_cast<int>(s.middle));
+        }
+        {
+            // One slow window near a rest's end and one at the next rest's beginning are not two in a row.
+            State s;
+            for (int k = 0; k < 21; ++k) step(s, openf(0.0, 100.0), t += kWin);
+            for (int k = 0; k < kPhaseWindows; ++k) step(s, openf(0.3, k == kPhaseWindows - 2 ? 80.0 : 95.0), t += kWin);
+            check(!s.resting && s.phase == gxvk_rest::kProbeWork, "the probe not over", 0);
+            int k = 0;
+            while (!s.resting && ++k < 200) step(s, openf(0.0, 100.0), t += kWin);
+            check(s.phase == gxvk_rest::kProbeRest && step(s, openf(0.3, 80.0), t += kWin) == kStay, "windows of two rests counted as in a row", k);
+        }
+    }
+    // The place behind a loading screen: its first probe 40 s on where the last answer was a clear one, 10 s after any other.
+    {
+        const auto first_probe = [&](State& s, double fps) {  // (how many windows after the loading screen)
+            for (int k = 0; k < 6; ++k) step(s, loading_window(), t += kWin);
+            for (int k = 0; k < 200; ++k) {
+                step(s, openf(0.0, fps), t += kWin);
+                if (s.phase == gxvk_rest::kProbeRest) return k;
+            }
+            return -1;
+        };
+        State s;
+        s.gpu_rests = true;
+        check(first_probe(s, 100.0) == 20, "the first place's probe not at 10 s", 0);
+        for (int k = 0; k < 2; ++k) step(s, openf(0.0, 60.0), t += kWin);
+        check(!s.resting && s.clear, "no clear answer", 0);
+        check(first_probe(s, 100.0) == 80, "the next place's probe not at 40 s", 1);
+        for (int k = 0; k < 2 * kPhaseWindows; ++k) step(s, openf(0.0, 100.0), t += kWin);
+        check(s.resting && s.why == gxvk_rest::kWhyJudged && !s.clear, "no rest where resting costs nothing", 1);
+        check(first_probe(s, 100.0) == 20, "the probe behind a place that rested not at 10 s", 2);
+        for (int k = 0; k < 2 * kPhaseWindows; ++k) step(s, openf(s.resting ? 0.3 : 0.0, s.resting ? 95.0 : 100.0), t += kWin);
+        check(!s.resting && !s.clear, "5% slower is a clear answer", 2);
     }
     // One hitch in a phase (a window at half the frame rate) is one window of eight: the medians do not move.
     {
@@ -911,12 +982,12 @@ int main() {
             g.settle(p);
             g.one(p);
             check(g.s.resting && g.s.phase == gxvk_rest::kGpuRest, "no trial", static_cast<int>(p.work));
-            for (int k = 0; k < gxvk_rest::kSkip; ++k) {  // the switch's: as fast as working, then half
-                const double fps = k ? p.rest * 0.5 : p.work;
+            for (int k = 0; k < gxvk_rest::kSkip; ++k) {  // the switch's: as fast as working, one of them half
+                const double fps = k == 1 ? p.rest * 0.5 : p.work;
                 check(gxvk_rest::step(g.s, openf(p.held_rest, fps, p.gpu_rest), g.t += kWin) == kStay && g.s.resting, "the switch's windows counted",
                       static_cast<int>(p.work));
             }
-            g.run(p, gxvk_rest::kEarly);
+            g.run(p, p.rest <= p.work * (1.0 - gxvk_rest::kPlain) ? 2 : gxvk_rest::kEarly);
             check(!g.s.resting && g.s.event == gxvk_rest::kEvGpuCost && g.s.gpu_cost_rest == p.rest, "a trial 8% slower or more not decided at once",
                   static_cast<int>(p.work));
         }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -58,3 +59,13 @@ std::string hle_fs_map_path_base(const char* guest);
 bool hle_fs_mount(const char* guest_prefix, const char* data_subdir);
 void hle_fs_umount(const char* guest_prefix);
 int hle_fs_stat_path(const char* guest, void* orbis_sb);
+// The game's own file calls since the start and the time in them, over all of
+// its threads, and the files opened behind those calls with the time that took,
+// over all the threads that do it: for the loading screens' lines in the log
+// (engine/loading.cpp).
+struct FsTotals {
+    std::uint64_t opens = 0, open_ns = 0;
+    std::uint64_t read_bytes = 0, read_ns = 0;
+    std::uint64_t behind = 0, behind_ns = 0;
+};
+FsTotals hle_fs_totals();

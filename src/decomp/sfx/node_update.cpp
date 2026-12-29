@@ -104,6 +104,8 @@ void* g_game_node = nullptr;
 // whether the frame has one. Written before the call (the node last) and cleared after it.
 std::atomic<std::uint64_t> g_call_node{0};
 std::atomic<std::uint32_t> g_call_time{0}, g_call_tick{0};
+// The node of the pre-roll's update in progress (sfx_node::preroll_node).
+std::atomic<std::uint64_t> g_preroll_node{0};
 
 // A container call of the smooth steps' frame domain: the frame's step, and the
 // node's time (+0x7c) - and a plain node's definition time (+0xe0) - moved on
@@ -200,6 +202,8 @@ SmoothCall smooth_call() {
     if (g_call_node.load(std::memory_order_acquire) == node) c.node = node;
     return c;
 }
+
+std::uint64_t preroll_node() { return g_preroll_node.load(std::memory_order_relaxed); }
 
 // The node update with its two kinds of step apart (decomp/sfx/node_update.h).
 DECOMP_LEAF u8 update(u64 node, const Steps& st, u64 definition, u64 context) {
@@ -407,7 +411,11 @@ DECOMP_LEAF u8 sfx_node_update(u64 node, float* step, u64 definition, u64 contex
     // game's 1/30 s, one in a whole 1/60 s step); a step of 0 (the game's own still frame) keeps the game's event.
     const int subs = sfx_node::emission_clock();
     if (subs > 0 && s > 0.0f) st.sub = subs == 2 ? s * 0.5f : s;
-    return sfx_node::update(node, st, definition, context);
+    const bool preroll = context && load<u64>(context) == game_address(sfx_node::kPrerollContext);
+    if (preroll) g_preroll_node.store(node, std::memory_order_relaxed);
+    const u8 keep = sfx_node::update(node, st, definition, context);
+    if (preroll) g_preroll_node.store(0, std::memory_order_relaxed);
+    return keep;
 }
 
 namespace {

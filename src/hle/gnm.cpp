@@ -868,6 +868,7 @@ GUEST_ABI int hle_gnm_submit_flip(unsigned count, void** dcb, unsigned* dcb_byte
         if (const std::string r = host_gpu_merge_draws_report(); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = host_gpu_grading_table_report(); !r.empty()) host_log("  %s", r.c_str());
         if (const std::string r = host_gpu_motion_tiles_report(false); !r.empty()) host_log("  %s", r.c_str());
+        if (const std::string r = host_gpu_screen_copy_report(); !r.empty()) host_log("  %s", r.c_str());
         // The sound thread's passes against the frames, while its wake or its
         // census is placed (engine/sound_wake.h).
         if (const std::string r = sound_wake_report(); !r.empty()) host_log("  %s", r.c_str());

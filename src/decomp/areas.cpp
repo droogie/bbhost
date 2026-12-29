@@ -28,7 +28,7 @@ void decomp_gx_command_list_add();     // gx/command_list.cpp: GX's command list
 void decomp_gx_present_add();          // gx/present.cpp: the swap chain's present - the frame's end and its pacing
 void decomp_gx_resources_add();        // gx/resources.cpp: GX's CreateBuffer - a buffer's holder, handed to the host as it is made
 void decomp_water_gate_add();          // gx/water_gate.cpp: the water interaction's wave steps at 30 a game second
-void decomp_gx_blink_add();            // gx/blink.cpp: the GX lights' blink, its cycles begun on whole effect steps
+void decomp_gx_blink_add();            // gx/blink.cpp: the GX lights' blink, its cycles begun on whole 1/30 s of game time
 void decomp_gx_upload_heap_add();      // gx/upload_heap.cpp: the upload heap's pool made over its region - the host's, when it gives one
 void decomp_gx_render_queue_add();     // gx/render_queue.cpp: the scene's render queue cut into GX jobs, and its census (BBHOST_RQ_CENSUS=1)
 void decomp_gx_job_barrier_add();      // gx/job_barrier.cpp: the job barrier's step on the main thread, which keeps stealing
@@ -41,6 +41,7 @@ void decomp_yebis_ppfx_setters_add();  // yebis/ppfx_setters.cpp: PPFX's paramet
 void decomp_yebis_clear_add();         // yebis/clear.cpp: ClearRenderTargetView and its compute clear
 void decomp_game_memcpy_add();         // memory/game_memcpy.cpp: the eboot's memcpy
 void decomp_ez_copy_add();             // memory/ez_copy.cpp: the streamed data's parallel copy
+void decomp_files_unpack_add();        // files/unpack.cpp: the packed files' unpacking, with bbhost's own inflate
 void decomp_sfx_ribbons_add();         // sfx/ribbons.cpp: the effect ribbons' writers
 void decomp_sfx_step_gate_add();       // sfx/step_gate.cpp: the effects' frames between whole steps
 void decomp_sfx_node_update_add();     // sfx/node_update.cpp: the effects' node update
@@ -54,6 +55,7 @@ void decomp_physics_ragdoll_drive_add();  // physics/ragdoll_drive.cpp: the ragd
 void decomp_chr_frame_add();               // chr/chr_frame.cpp: the characters' frame - who is updated in it, and the steps in order
 void decomp_chr_replay_manipulator_add();  // chr/replay_manipulator.cpp: the replay ghosts' update, by game time with the frame clock
 void decomp_chr_sync_add();               // chr/chr_sync.cpp: the local player's character sync, by game time with the frame clock
+void decomp_chr_move_blend_add();         // chr/move_blend.cpp: a move's distance as it fades in, the same at every frame rate
 void decomp_pad_vibration_add();          // input/pad_vibration.cpp: a pad's update - both motors by their own strengths
 
 void decomp_add_areas() {
@@ -94,6 +96,7 @@ void decomp_add_areas() {
     decomp_yebis_clear_add();
     decomp_game_memcpy_add();
     decomp_ez_copy_add();
+    decomp_files_unpack_add();
     decomp_sfx_ribbons_add();
     decomp_sfx_step_gate_add();
     decomp_sfx_node_update_add();
@@ -107,5 +110,6 @@ void decomp_add_areas() {
     decomp_chr_frame_add();
     decomp_chr_replay_manipulator_add();
     decomp_chr_sync_add();
+    decomp_chr_move_blend_add();
     decomp_pad_vibration_add();
 }

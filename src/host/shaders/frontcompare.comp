@@ -1,0 +1,62 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// BBHOST_DEPTH_FIRST=compare (host/front_compare.h): the main geometry pass as
+// it is drawn with its walls first, and drawn again as it comes. Each colour
+// target, the depth and the stencil have to be the same in every pixel: a
+// fetch converts both the same way, so equal texels give equal bits. Counted
+// by target, with the first pixel that differs, and the values of some.
+//
+// Compiled offline (tools/build_shaders.sh) into frontcompare.spv.h.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// The colour targets, then the depth, which also stands for a target the pass has not got.
+layout(set = 0, binding = 0) uniform texture2D real[9];
+layout(set = 0, binding = 1) uniform texture2D again[9];
+layout(set = 0, binding = 2) uniform utexture2D real_stencil;
+layout(set = 0, binding = 3) uniform utexture2D again_stencil;
+struct Texel {
+    uint at;  // target << 28 | y << 14 | x
+    uint real[4], again[4];
+};
+layout(set = 0, binding = 4, std430) buffer Result {  // front_compare.cpp's Result
+    uint differ[10];                                  // texels: by target, the depth at 8, the stencil at 9
+    uint first[10];                                   // the first of them, y << 16 | x
+    uint done;
+    uint listed;    // how many there are in all, of which the first come here:
+    Texel list[48];
+};
+
+void count(uint target, uvec4 is, uvec4 was) {
+    atomicAdd(differ[target], 1u);
+    atomicMin(first[target], gl_GlobalInvocationID.y << 16 | gl_GlobalInvocationID.x);
+    const uint n = atomicAdd(listed, 1u);
+    if (n >= list.length()) return;
+    list[n].at = target << 28 | gl_GlobalInvocationID.y << 14 | gl_GlobalInvocationID.x;
+    for (int c = 0; c < 4; ++c) {
+        list[n].real[c] = is[c];
+        list[n].again[c] = was[c];
+    }
+}
+
+#define TARGET(t)                                                                                                             \
+    {                                                                                                                         \
+        const uvec4 is = floatBitsToUint(texelFetch(real[t], xy, 0)), was = floatBitsToUint(texelFetch(again[t], xy, 0));     \
+        if (is != was) count(t, is, was);                                                                                     \
+    }
+
+void main() {
+    const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(xy, textureSize(again[8], 0)))) return;  // (the images of the second are the pass's size)
+    if (xy == ivec2(0)) done = 1u;
+    TARGET(0)
+    TARGET(1)
+    TARGET(2)
+    TARGET(3)
+    TARGET(4)
+    TARGET(5)
+    TARGET(6)
+    TARGET(7)
+    TARGET(8)
+    const uvec4 is = texelFetch(real_stencil, xy, 0), was = texelFetch(again_stencil, xy, 0);
+    if (is.x != was.x) count(9, is, was);
+}

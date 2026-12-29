@@ -143,6 +143,10 @@ bool patch_manifest_set_live(const std::string& name, bool on, std::string* why)
 // scene's targets want making again: live_resolution_rebuild). False, and
 // why, when it cannot change now or a patch file of its name replaced it.
 bool patch_manifest_refresh_live(const std::string& name, bool on, bool* changed, std::string* why);
+// Colour precision as this device has it: whether the lit scene is kept in the
+// smaller format (scene-colour). Auto: on an integrated GPU, which shares the
+// computer's memory.
+bool patch_scene_colour_reduced();
 // Screen space reflections' ray-march step scale for the ssr manifest's
 // step-scale site: the game's 1.0, or BBHOST_SSR_STEP's.
 float patch_ssr_step();
