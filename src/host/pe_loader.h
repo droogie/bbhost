@@ -2,9 +2,10 @@
 // A minimal loader for AMD's two signed FidelityFX Vulkan DLLs
 // (amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll) inside
 // bbhost on Linux x86-64, for FSR 4 without Wine: the DLLs' own code runs in
-// bbhost's process and calls bbhost's Vulkan device. Experimental and off by
-// default (host/upscaler.cpp: BBHOST_LINUX_FSR4=1 or [upscaler]
-// linux_fsr4 = true); never tested on a Linux machine at the time of writing.
+// bbhost's process and calls bbhost's Vulkan device. Loaded only on an AMD GPU
+// with the DLLs beside bbhost (host/upscaler_ffx.cpp), and not at all with
+// BBHOST_LINUX_FSR4=0 or [upscaler] linux_fsr4 = false. Run on a Steam Deck
+// (RADV, December 2026); on other cards not yet.
 //
 // It is not a general Windows loader. What it does, and what it refuses:
 //   - only the DLL names allowed (pe::allow), only from one folder (pe::set_root),

@@ -1,7 +1,6 @@
 // AMD's FidelityFX Vulkan DLLs in bbhost on Linux (host/pe_loader.h says
-// what this is and what it refuses). Experimental: written without a Linux
-// machine to run it on; tests/pe_loader_test.cpp loads AMD's loader DLL
-// through it on Windows.
+// what this is and what it refuses). tests/pe_loader_test.cpp loads AMD's
+// loader DLL through it on Windows.
 #include "host/pe_loader.h"
 
 #if defined(BBHOST_HAVE_PE_LOADER)

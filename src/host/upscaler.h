@@ -48,6 +48,10 @@ void upscaler_attach(VkInstance instance, VkPhysicalDevice phys, VkDevice device
 // that way: on Linux once bbhost's FidelityFX library is loaded
 // (upscaler_open), host/gpu.cpp asking before it makes the device.
 bool upscaler_wants_compute_derivatives();
+// Whether the device should turn on what FSR 4's networks declare (host/gpu.cpp
+// has the list): on Linux, for an AMD GPU (`vendor` its PCI vendor), with AMD's
+// DLLs beside bbhost. On Windows the bridge adds them itself.
+bool upscaler_wants_fsr4(std::uint32_t vendor);
 
 // What can run here, as the bridge says (attach first).
 struct UpscalerCaps {
@@ -55,6 +59,7 @@ struct UpscalerCaps {
     bool fsr_loaded = false;  // Linux: bbhost's FidelityFX library (FSR 3) is in and attached
     bool dlss = false, fsr = false, fsr4 = false;
     std::string dlss_version, fsr_versions, dlss_reason, fsr_reason;
+    std::string fsr4_reason;  // Linux: why FSR 4 cannot run
 };
 UpscalerCaps upscaler_caps();
 
@@ -66,9 +71,9 @@ int upscaler_method();
 constexpr int kUpscaleTaa = 3;
 // Whether the Upscaling list offers a choice, by the menu's order (0 Off,
 // 1 TAA, 2 FSR 3, 3 FSR 4, 4 DLSS): on Windows each of them (one this machine
-// cannot run says why when chosen); on Linux Off, TAA and DLSS where it can run
-// - the device's answer, or before the device (the setup window) a bridge
-// beside bbhost - and never FSR. The menus show the choice a setting holds
+// cannot run says why when chosen); on Linux Off, TAA, and FSR 3, FSR 4 and DLSS
+// where they can run - the device's answer, or before the device (the setup
+// window) their files beside bbhost. The menus show the choice a setting holds
 // whatever this says.
 bool upscaler_offered(int index);
 // Whether a method draws the 3D smaller and brings it back (DLSS, FSR, TAA):

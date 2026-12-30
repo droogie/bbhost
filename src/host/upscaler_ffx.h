@@ -30,10 +30,11 @@
 
 // The table, or nullptr where there is none (off Linux).
 const ub_api* upscaler_ffx_api();
-// FSR 4 on Linux x86-64 (experimental, off unless asked for: host/upscaler.cpp):
-// the same table over AMD's own Windows DLLs (amd_fidelityfx_loader_vk.dll and
-// amd_fidelityfx_upscaler_vk.dll beside bbhost) through host/pe_loader.h;
-// nullptr elsewhere.
+// FSR 4 on Linux x86-64: the same table over AMD's own Windows DLLs
+// (amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll beside
+// bbhost) through host/pe_loader.h; nullptr elsewhere. They are loaded at
+// attach_device, and only for an AMD GPU: FSR 4 runs on no other, and there
+// nothing of AMD's is mapped.
 const ub_api* upscaler_ffx_pe_api();
 // The library's file name, beside the executable.
 constexpr const char* kFfxLibrary = "libbbhost_fidelityfx_vk.so";

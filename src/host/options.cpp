@@ -660,11 +660,12 @@ Setting g_set[kSettingCount] = {
      "AMD's FidelityFX files beside bbhost.exe, and for DLSS nvngx_dlss.dll; without them they stay off. FSR 4 runs as "
      "FSR 3 where it cannot run. Changes at once.",
 #else
-     // (host/upscaler.h upscaler_offered: FSR 3 and DLSS where they run, never FSR 4.)
-     "TAA (bbhost's own temporal anti-aliasing, any GPU), FSR 3 (AMD's, any GPU: the same FSR 3.1.6 as on Windows) or "
-     "DLSS (an NVIDIA RTX card with NVIDIA's driver) in place of the game's own anti-aliasing. FSR 3 needs "
-     "libbbhost_fidelityfx_vk.so beside bbhost, DLSS libbbhost_ngx_bridge.so and NVIDIA's libnvidia-ngx-dlss.so, as the "
-     "packages have them. FSR 4 and frame generation run on Windows only. Changes at once.",
+     // (host/upscaler.h upscaler_offered: FSR 3, FSR 4 and DLSS where they run.)
+     "TAA (bbhost's own temporal anti-aliasing, any GPU), FSR 4 (AMD's newest, where an AMD GPU can run it, the Steam Deck's "
+     "included), FSR 3 (any GPU) or DLSS (an NVIDIA RTX card with NVIDIA's driver) in place of the game's own anti-aliasing. "
+     "Each needs its files beside bbhost, as the packages have them: FSR 3 libbbhost_fidelityfx_vk.so, FSR 4 AMD's "
+     "amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll, DLSS libbbhost_ngx_bridge.so and NVIDIA's "
+     "libnvidia-ngx-dlss.so. Frame generation runs on Windows only. Changes at once.",
 #endif
      false},
     // TAA's blend (host/upscale_pass.cpp record_taa): how much of each new
@@ -2427,7 +2428,7 @@ const char* const* value_tips(int id, bool dlss) {
 #if defined(_WIN32)
         "AMD FSR 3: any GPU.",
 #else
-        "AMD FSR 3: any GPU, the same FSR 3.1.6 as on Windows. FSR 4 and frame generation run on Windows only.",
+        "AMD FSR 3: any GPU, the same FSR 3.1.6 as on Windows.",
 #endif
         "AMD FSR 4: AMD's newest, where the GPU and driver run it; FSR 3 where they do not.",
         "NVIDIA DLSS: RTX cards only.",
@@ -3103,10 +3104,10 @@ const char* upscaler_note() {
     const UpscalerCaps caps = upscaler_caps();
     const bool dlss = u == 4;
 #if !defined(_WIN32)
-    // Linux: FSR 3 through bbhost's FidelityFX library, DLSS through the NGX bridge; FSR 4 only through AMD's DLLs where
-    // asked for (linux_fsr4, experimental), else a Windows choice kept runs FSR 3.
+    // Linux: FSR 3 through bbhost's FidelityFX library, FSR 4 through AMD's own DLLs, DLSS through the NGX bridge. FSR 4
+    // chosen where it does not run is FSR 3.
     if (!dlss && u == 3 && caps.fsr4) {
-        note = "FSR 4 through AMD's Windows DLLs and bbhost's PE loader: experimental, untested on Linux. FSR 3 is the tested one.";
+        return g_set[kUpscaler].note;
     } else if (!dlss && !caps.fsr_loaded) {
         note = "Not running: libbbhost_fidelityfx_vk.so did not load (it belongs beside bbhost, as the packages have it). The game's "
                "own anti-aliasing runs instead.";
@@ -3114,8 +3115,7 @@ const char* upscaler_note() {
         note = "FSR 3 is not available here" + (caps.fsr_reason.empty() ? std::string() : " (" + caps.fsr_reason + ")") +
                ": the game's own anti-aliasing runs instead.";
     } else if (!dlss && u == 3) {
-        note = "FSR 4 is not running here (on Linux it is experimental: linux_fsr4 = true under [upscaler] in bbhost.toml, with AMD's "
-               "two FidelityFX DLLs from the Windows package beside bbhost): FSR 3 runs instead.";
+        note = "FSR 4 is not running here" + (caps.fsr4_reason.empty() ? std::string() : " (" + caps.fsr4_reason + ")") + ": FSR 3 runs instead.";
     } else if (!dlss) {
         return g_set[kUpscaler].note;
     } else if (!caps.loaded) {

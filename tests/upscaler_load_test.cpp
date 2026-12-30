@@ -27,6 +27,16 @@
 //   upscaler_load_test fsr-noquad FFX    the same on a device without subgroup
 //                                        quad operations in compute shaders:
 //                                        not offered, with the reason
+//   upscaler_load_test fsr4-other FFX    files under the names of AMD's two DLLs
+//                                        beside it too (FSR 4), on a GPU that is
+//                                        not AMD's: offered before the device,
+//                                        never opened, not offered after it, with
+//                                        the reason; FSR 4 chosen runs FSR 3
+//   upscaler_load_test fsr4-broken FFX   the same on AMD's: they are opened and
+//                                        refused (they are no DLLs), with the
+//                                        reason; FSR 4 chosen runs FSR 3
+//   upscaler_load_test fsr4-off FFX      ... and with BBHOST_LINUX_FSR4=0: not
+//                                        offered at all
 // The executable's folder is a temporary one the test fills (config_exe_dir
 // is the test's), and BBHOST_NGX_OFF=1 keeps NVIDIA's code out whatever
 // happens. A plugin's anti-aliasing claim (plugin API 27) is the test's own:
@@ -75,7 +85,7 @@ bool mapped(const char* name) {
 // What upscaler.cpp asks of the rest of bbhost.
 std::string config_exe_dir() { return g_exe_dir; }
 std::string config_user_dir() { return g_user_dir; }
-std::string config_value(const std::string&) { return {}; }  // no bbhost.toml: linux_fsr4 is off
+std::string config_value(const std::string&) { return {}; }  // no bbhost.toml: linux_fsr4 is at its default, on
 const HostSettings& host_settings_ref() { return g_settings; }
 int plugins_aa_claim() { return g_claim; }
 extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance i, const char* name) {
@@ -91,9 +101,11 @@ int main(int argc, char** argv) {
     unsetenv("BBHOST_UPSCALER");
     host_log_decide(true);
     const std::string mode = argc > 1 ? argv[1] : "";
-    const bool fsr_mode = mode == "fsr" || mode == "fsr-noquad";
+    const bool fsr4_mode = mode == "fsr4-other" || mode == "fsr4-broken" || mode == "fsr4-off";
+    const bool fsr_mode = mode == "fsr" || mode == "fsr-noquad" || fsr4_mode;
     if (mode != "none" && (argc < 3 || (mode != "bridge" && mode != "numity" && mode != "order" && !fsr_mode))) {
-        std::fprintf(stderr, "usage: upscaler_load_test none | bridge LIBRARY | numity LIBRARY | order LIBRARY | fsr FFX [BRIDGE] | fsr-noquad FFX\n");
+        std::fprintf(stderr, "usage: upscaler_load_test none | bridge LIBRARY | numity LIBRARY | order LIBRARY | fsr FFX [BRIDGE] | fsr-noquad FFX | "
+                             "fsr4-other FFX | fsr4-broken FFX | fsr4-off FFX\n");
         return 2;
     }
     g_exe_dir = temp_dir("exe");
@@ -121,17 +133,27 @@ int main(int argc, char** argv) {
     }
     if (fsr_lib) copy(argv[2], "libbbhost_fidelityfx_vk.so");
     if (mode == "fsr-noquad") fake_vk::g_quad_compute = false;
+    if (fsr4_mode)
+        for (const char* dll : {"amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll"}) std::ofstream(g_exe_dir + "/" + dll) << "not a DLL";
+    if (mode == "fsr4-other") fake_vk::g_vendor = 0x8086, fake_vk::g_name = "Pretend Intel GPU";
+    if (mode == "fsr4-off")
+        setenv("BBHOST_LINUX_FSR4", "0", 1);
+    else
+        unsetenv("BBHOST_LINUX_FSR4");
+    const bool fsr4_files = fsr4_mode && mode != "fsr4-off";
     // The setup window comes first: no device yet.
     check(upscaler_offered(0) && upscaler_offered(1), "Off and TAA are always offered");
     check(upscaler_offered(2) == fsr_lib, "before the device, FSR 3 is offered where bbhost's FidelityFX library is beside bbhost");
-    check(!upscaler_offered(3), "FSR 4 is never offered on Linux");
+    check(upscaler_offered(3) == fsr4_files, "... and FSR 4 where AMD's two DLLs are, unless it is turned off");
     check(upscaler_offered(4) == bridge, "before the device, DLSS is offered where a bridge is beside bbhost");
 
     const bool opened = upscaler_open();
     check(opened == (bridge || fsr_lib), !bridge && !fsr_lib ? "no bridge or library: nothing opens" : "the bridge or library opens");
     if (bridge) check(mapped(name), "the bridge loaded from the executable's folder under its own name");
     if (fsr_lib) check(mapped("libbbhost_fidelityfx_vk.so"), "the FidelityFX library loaded from the executable's folder");
-    check(upscaler_wants_compute_derivatives() == fsr_lib, "compute derivatives asked of the device only for FSR 3");
+    check(upscaler_wants_compute_derivatives() == fsr_lib, "compute derivatives asked of the device only for FSR");
+    check(upscaler_wants_fsr4(0x1002) == fsr4_files, "FSR 4's features asked of an AMD GPU where AMD's DLLs are");
+    check(!upscaler_wants_fsr4(0x10de) && !upscaler_wants_fsr4(0x8086), "... and never of another");
     if (mode == "numity") check(!mapped("libbbhost_ngx_bridge.so"), "Numity1504's name first: the NGX bridge's not loaded beside it");
     if (mode == "order")
         check(!mapped("libupscaler_bridge.so") && !mapped("libbbhost_ngx_bridge.so"),
@@ -164,7 +186,7 @@ int main(int argc, char** argv) {
     upscaler_attach(fake_vk::instance(), fake_vk::physical_device(), fake_vk::device(), 6);
 
     const UpscalerCaps caps = upscaler_caps();
-    const bool fsr_runs = mode == "fsr";
+    const bool fsr_runs = mode == "fsr" || fsr4_mode;
     check(caps.loaded == bridge, "the caps say whether the bridge runs");
     check(caps.fsr_loaded == fsr_lib, "... and whether the FidelityFX library does");
     check(!caps.dlss && !caps.fsr4, "no DLSS (not NVIDIA's GPU) and no FSR 4 here");
@@ -173,6 +195,11 @@ int main(int argc, char** argv) {
     if (!fsr_lib) check(caps.fsr_reason.find("libbbhost_fidelityfx_vk.so") != std::string::npos, "FSR says what is missing");
     if (fsr_lib) check(caps.fsr_versions == "3.1.6", "the library offers FSR 3.1.6, as AMD's Windows DLL");
     if (mode == "fsr-noquad") check(caps.fsr_reason.find("quad") != std::string::npos, "FSR says what the device lacks");
+    const char* why = mode == "fsr4-other"    ? "needs an AMD graphics card"
+                      : mode == "fsr4-broken" ? "amd_fidelityfx_loader_vk.dll did not load"
+                      : mode == "fsr4-off"    ? "BBHOST_LINUX_FSR4=0"
+                                              : "not beside bbhost";
+    check(caps.fsr4_reason.find(why) != std::string::npos, "FSR 4 says why it does not run");
     check(upscaler_offered(0) && upscaler_offered(1) && upscaler_offered(2) == fsr_runs && !upscaler_offered(3) && !upscaler_offered(4),
           fsr_runs ? "with the device up, the Upscaling list offers Off, TAA and FSR 3" : "with the device up, the Upscaling list offers Off and TAA alone");
 
