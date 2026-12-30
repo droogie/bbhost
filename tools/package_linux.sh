@@ -70,6 +70,17 @@ if [ "${BBHOST_PACKAGE_FSR:-1}" != 0 ] && [ -f "$ffx" ]; then
     fsr=1
 fi
 ffx_tag=$(tools/fetch_fidelityfx.sh --tag)
+# FSR 4 on an AMD GPU: AMD's own signed DLLs, pinned and unmodified
+# (tools/fetch_upscalers.sh), which bbhost's loader runs in its own process
+# (src/host/pe_loader.h), with AMD's licence - never bbhost's GPL. They come
+# with FSR 3, which runs where FSR 4 cannot; BBHOST_PACKAGE_FSR4=0 leaves them
+# out. tools/check_release_bundle.sh fails a release without them; the Steam
+# Deck kit keeps them.
+fsr4=0
+if [ "$fsr" = 1 ] && [ "${BBHOST_PACKAGE_FSR4:-1}" != 0 ]; then
+    tools/fetch_upscalers.sh --fsr4 "$dir"
+    fsr4=1
+fi
 bridge=$(dirname "$bin")/libbbhost_ngx_bridge.so
 dlss=0
 if [ "${BBHOST_PACKAGE_DLSS:-1}" != 0 ] && [ -f "$bridge" ]; then
@@ -145,6 +156,19 @@ if [ "$fsr" = 1 ] || [ "$dlss" = 1 ]; then
 
 "
     fi
+    if [ "$fsr4" = 1 ]; then
+        upscale_text="${upscale_text}  FSR 4, AMD's newest, on the AMD GPUs AMD offers it for, the Steam Deck's
+  included; elsewhere choosing it runs FSR 3.
+    - amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll: AMD's own
+      signed FidelityFX libraries for Windows, from the FidelityFX SDK
+      $ffx_tag, unmodified, Copyright (C) Advanced Micro Devices, Inc.;
+      licence in licenses/fidelityfx. AMD publishes FSR 4 for Vulkan in no
+      other form, so bbhost runs their code itself, without Wine, and loads
+      them on an AMD GPU only (never with linux_fsr4 = false under [upscaler]
+      in bbhost.toml).
+
+"
+    fi
     if [ "$dlss" = 1 ]; then
         upscale_text="${upscale_text}  DLSS, on an NVIDIA RTX card with NVIDIA's own driver, a recent one: its
   quality from Performance to DLAA, and its model (K, J, L or M).
@@ -161,7 +185,7 @@ if [ "$fsr" = 1 ] || [ "$dlss" = 1 ]; then
 "
     fi
     upscale_text="${upscale_text}  Where one cannot run it is not offered, and the log's upscaler: lines say
-  why. FSR 4 and frame generation run on Windows only.
+  why. Frame generation runs on Windows only.
 
 "
 fi

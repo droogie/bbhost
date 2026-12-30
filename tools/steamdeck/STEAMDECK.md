@@ -69,7 +69,14 @@ and keyboard instead, pick the Gamepad layout in its controller settings
   Ambient occlusion, Motion blur and Depth of field (PC Effects) gives a
   little more headroom. 30 fps at 1280x800 is the game's own pace and the
   Deck's default here.
-- **Upscaling** (System, PC Upscaling) offers TAA and AMD's FSR 3 here too.
+- **Upscaling** (System, PC Upscaling) offers TAA and AMD's FSR 3 and FSR 4
+  here too. FSR 4 runs the small network AMD made for the Deck's GPU: cleaner
+  edges and railings than FSR 3's, most of all at Performance, for about 1 ms
+  more of the GPU's frame. At one save's spawn in Yharnam, uncapped at
+  1280x800, the Deck drew 73 frames a second with Upscaling Off, 76 with
+  FSR 3 and 73 with FSR 4 at Quality, 84 and 79 at Performance. The first time
+  it is chosen the picture can stop for a second or two while the driver
+  compiles its shaders; they are kept.
   FSR 3 smooths the edges the 60 fps profile's 960x600 leaves jagged, but it
   costs the Deck's GPU about 6 ms a frame at 1280x800, more than drawing
   fewer pixels saves: at 60 fps only its Performance setting (640x400

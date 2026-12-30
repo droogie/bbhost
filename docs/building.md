@@ -270,7 +270,11 @@ licences in `licenses/dlss`, `licenses/ngx_bridge` and
 `licenses/upscaler_bridge`; the Steam Deck kit leaves them out. The Linux
 package and the Steam Deck kit carry FSR 3: the FidelityFX library the build
 made, from the same SDK tag as the Windows DLLs (so both run FSR 3.1.6), with
-AMD's licence and bbhost's in `licenses/fidelityfx`. None of NVIDIA's or
+AMD's licence and bbhost's in `licenses/fidelityfx` - and FSR 4: AMD's loader
+and upscaler DLLs, the Windows package's own two (`tools/fetch_upscalers.sh
+--fsr4`; `BBHOST_PACKAGE_FSR4=0 tools/package_linux.sh` leaves them out, 32 MB of
+the tarball). A development build finds them beside `build/bbhost` after
+`tools/fetch_upscalers.sh --fsr4 build`. None of NVIDIA's or
 AMD's files is in the repository, and bbhost itself links none of their code.
 `tools/check_release_bundle.sh` fails a release whose Windows or Linux
 package or Steam Deck kit lacks its files, or whose Steam Deck kit has DLSS's.
