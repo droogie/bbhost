@@ -358,7 +358,7 @@ ub_result UB_CALL attach_device(ub_context* cx, const ub_device_desc* desc) {
 #if defined(BBHOST_HAVE_PE_LOADER)
     if (c->pe && c->reason.empty()) {
         // The DLLs' Vulkan calls go to this device; what they offer for it.
-        pe::set_vulkan(desc->get_instance_proc_addr, desc->instance, desc->get_device_proc_addr, desc->device);
+        pe::set_vulkan(desc->get_instance_proc_addr, desc->instance, desc->physical_device, desc->get_device_proc_addr, desc->device);
         VkDeviceContext dc{};
         dc.vkDevice = desc->device;
         dc.vkPhysicalDevice = desc->physical_device;

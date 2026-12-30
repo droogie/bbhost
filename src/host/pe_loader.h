@@ -57,8 +57,9 @@ void* symbol(Module* m, const char* name);
 
 // The Vulkan objects the DLLs' Vulkan calls go to: their imports from
 // vulkan-1.dll and what their vkGetDeviceProcAddr returns are wrappers around
-// these. Before the first call that can reach Vulkan.
-void set_vulkan(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, PFN_vkGetDeviceProcAddr gdpa, VkDevice device);
+// these. `phys` is the GPU whose family and revision the adapter queries give.
+// Before the first call that can reach Vulkan.
+void set_vulkan(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, VkPhysicalDevice phys, PFN_vkGetDeviceProcAddr gdpa, VkDevice device);
 // The Microsoft-ABI vkGetDeviceProcAddr to hand to the DLLs (a backend
 // description's), typed as Vulkan's for the struct it goes into.
 PFN_vkGetDeviceProcAddr device_proc_addr_for_dlls();

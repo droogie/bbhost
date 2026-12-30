@@ -871,6 +871,9 @@ PE_ABI std::int32_t v_VerQueryValueA(const void* block, const char* sub, void** 
 // GPU family and revision where #236 found the upscaler reads them, from the
 // amdgpu kernel driver's AMDGPU_INFO_DEV_INFO (a read-only query).
 constexpr std::uint8_t kLuid[8] = {1, 0, 0, 0, 0, 0, 0, 0};
+// The Vulkan device's own render node (VK_EXT_physical_device_drm, set_vulkan): a computer with two AMD GPUs, a laptop's
+// processor and its card, has two, and the family of the other one picks a network made for other hardware. -1: not known.
+std::atomic<int> g_render_minor{-1};
 struct KmtAdapterInfo {
     std::uint32_t handle;
     std::uint8_t luid[8];
@@ -924,8 +927,9 @@ PE_ABI std::uint32_t g_D3DKMTQueryAdapterInfo(const KmtQueryAdapterInfo* q) {
         std::uint32_t size, query;
         std::uint8_t pad[16];
     };
-    for (const char* node : {"/dev/dri/renderD128", "/dev/dri/renderD129"}) {
-        const int fd = open(node, O_RDONLY | O_CLOEXEC);
+    const int own = g_render_minor.load(std::memory_order_relaxed);
+    for (int minor = own >= 0 ? own : 128; minor <= (own >= 0 ? own : 135); ++minor) {
+        const int fd = open(("/dev/dri/renderD" + std::to_string(minor)).c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
         DevInfo info{};
         InfoReq req{};
@@ -1981,19 +1985,31 @@ void* symbol(Module* m, const char* name) {
     return nullptr;
 }
 
-void set_vulkan(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, PFN_vkGetDeviceProcAddr gdpa, VkDevice device) {
+void set_vulkan(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, VkPhysicalDevice phys, PFN_vkGetDeviceProcAddr gdpa, VkDevice device) {
     g_gipa = gipa;
     g_instance = instance;
     g_gdpa = gdpa;
     g_device = device;
     int found = 0;
     for (int i = 0; i < kVkCount; ++i) {
-        PFN_vkVoidFunction f = gdpa && device ? gdpa(device, kVkNames[i]) : nullptr;
+        // (A physical device's functions are the instance's to give, never the device's.)
+        const bool of_instance = !std::strncmp(kVkNames[i], "vkGetPhysicalDevice", 19) || !std::strcmp(kVkNames[i], "vkEnumerateDeviceExtensionProperties");
+        PFN_vkVoidFunction f = gdpa && device && !of_instance ? gdpa(device, kVkNames[i]) : nullptr;
         if (!f && gipa) f = gipa(instance, kVkNames[i]);
         g_vk_real[i].store(f, std::memory_order_release);
         found += f != nullptr;
     }
-    host_log("pe_loader: %d of %d Vulkan functions the DLLs use are on this device", found, static_cast<int>(kVkCount));
+    // (A driver without the extension leaves the structure as it was: no render node.)
+    VkPhysicalDeviceDrmPropertiesEXT drm{};
+    drm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 p2{};
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &drm;
+    const auto props2 = gipa ? reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(gipa(instance, "vkGetPhysicalDeviceProperties2")) : nullptr;
+    if (props2 && phys) props2(phys, &p2);
+    g_render_minor.store(drm.hasRender ? static_cast<int>(drm.renderMinor) : -1, std::memory_order_relaxed);
+    host_log("pe_loader: %d of %d Vulkan functions the DLLs use are on this device (render node %d)", found, static_cast<int>(kVkCount),
+             g_render_minor.load(std::memory_order_relaxed));
 }
 
 PFN_vkGetDeviceProcAddr device_proc_addr_for_dlls() { return reinterpret_cast<PFN_vkGetDeviceProcAddr>(&vk_GetDeviceProcAddr); }
