@@ -5,7 +5,8 @@
 # them. The game's paths stay in the per-user config, as for every package.
 # Without DLSS: the Deck's GPU is AMD's, so the NGX bridge, NVIDIA's runtime,
 # their licences and the DLSS part of the README's Upscaling section are left
-# out. FSR 3 (bbhost's FidelityFX library, licenses/fidelityfx) stays.
+# out. FSR 3 (bbhost's FidelityFX library, licenses/fidelityfx) and FSR 4
+# (AMD's two DLLs) stay.
 #   tools/package_steamdeck.sh LINUX_TARBALL OUTDIR
 set -eu
 cd "$(dirname "$0")/.."

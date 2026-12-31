@@ -129,6 +129,12 @@ while IFS= read -r exe; do
     done
     cmp -s "$b/licenses/fidelityfx/LICENSE.md" "$amd_licence" || fail "${b#"$work"/}: licenses/fidelityfx/LICENSE.md is not AMD's (third_party/fidelityfx)"
     if nm "$exe" 2> /dev/null | grep -q ffxFsr3UpscalerContextCreate; then fail "${exe#"$work"/}: AMD's FidelityFX code in bbhost itself"; fi
+    # FSR 4: AMD's two signed DLLs, the pinned files (their licence is the one above), and no other DLL.
+    for f in $("$fetch_up" --fsr4-files); do
+        [ -f "$b/$f" ] || fail "${b#"$work"/}: no $f beside bbhost (FSR 4 on Linux: tools/fetch_upscalers.sh --fsr4)"
+        [ "$(sha256sum "$b/$f" | cut -d' ' -f1)" = "$("$fetch_up" --sha256 "$f")" ] || fail "${b#"$work"/}/$f: not the pinned file"
+    done
+    [ "$(find "$b" -iname '*.dll' | wc -l)" = "$("$fetch_up" --fsr4-files | wc -w)" ] || fail "${b#"$work"/}: a DLL that is not FSR 4's"
 done < <(find "$work" -mindepth 3 -maxdepth 3 -type f -name bbhost)
 # What a first start writes (core/config.cpp's template), in each executable.
 for b in "$d"/bbhost "$d"/bbhost.exe; do
@@ -140,4 +146,4 @@ for b in "$d"/bbhost "$d"/bbhost.exe; do
     done
 done
 if [ -n "$list_sha" ]; then listmsg="and the pinned pipeline list (${list_sha:0:12}) beside each executable"; else listmsg="beside each executable (no pipeline list pinned yet)"; fi
-echo "release bundles: $n checked, the live server over https by default, no playtest kit, DXC $(cat "$(dirname "$0")/../third_party/dxc/VERSION") $listmsg; the Windows ones in UTF-8 with FidelityFX, DLSS and the upscaler bridge; the Linux ones with FSR 3 (bbhost's FidelityFX library), DLSS and the NGX bridge, the Steam Deck's with FSR 3 and without DLSS"
+echo "release bundles: $n checked, the live server over https by default, no playtest kit, DXC $(cat "$(dirname "$0")/../third_party/dxc/VERSION") $listmsg; the Windows ones in UTF-8 with FidelityFX, DLSS and the upscaler bridge; the Linux ones with FSR 3 (bbhost's FidelityFX library), FSR 4 (AMD's DLLs), DLSS and the NGX bridge, the Steam Deck's with FSR 3 and 4 and without DLSS"

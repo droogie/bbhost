@@ -466,8 +466,7 @@ if(Vulkan_FOUND)
                                src/host/mesh_thread.cpp src/host/home_bytes.cpp src/host/draw_runs.cpp src/host/draw_runs_check.cpp src/host/card_limit.cpp
                                 src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
   target_link_libraries(bbhost PRIVATE Vulkan::Vulkan gcn replay_common)
-  # FSR 4 on Linux through AMD's own Windows DLLs (host/pe_loader.h; experimental, off unless
-  # linux_fsr4 is on): x86-64 only, the DLLs' architecture.
+  # FSR 4 on Linux through AMD's own Windows DLLs (host/pe_loader.h): x86-64 only, the DLLs' architecture.
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     target_sources(bbhost PRIVATE src/host/pe_loader.cpp)
   endif()
@@ -1009,6 +1008,9 @@ if(UNIX)
       add_dependencies(upscaler_load_test bbhost_fidelityfx_vk)
       add_test(NAME upscaler_load_fsr COMMAND upscaler_load_test fsr $<TARGET_FILE:bbhost_fidelityfx_vk>)
       add_test(NAME upscaler_load_fsr_noquad COMMAND upscaler_load_test fsr-noquad $<TARGET_FILE:bbhost_fidelityfx_vk>)
+      add_test(NAME upscaler_load_fsr4_other COMMAND upscaler_load_test fsr4-other $<TARGET_FILE:bbhost_fidelityfx_vk>)
+      add_test(NAME upscaler_load_fsr4_broken COMMAND upscaler_load_test fsr4-broken $<TARGET_FILE:bbhost_fidelityfx_vk>)
+      add_test(NAME upscaler_load_fsr4_off COMMAND upscaler_load_test fsr4-off $<TARGET_FILE:bbhost_fidelityfx_vk>)
       if(TARGET bbhost_ngx_bridge)
         add_test(NAME upscaler_load_fsr_bridge COMMAND upscaler_load_test fsr $<TARGET_FILE:bbhost_fidelityfx_vk> $<TARGET_FILE:bbhost_ngx_bridge>)
       endif()

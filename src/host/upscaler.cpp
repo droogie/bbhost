@@ -81,9 +81,9 @@ bool g_attached = false;
 const ub_api* g_fsr = nullptr;
 ub_context* g_fsr_ctx = nullptr;
 bool g_fsr_attached = false;
-// FSR 4 on Linux, experimental and off unless asked for (linux_fsr4_wanted): AMD's own Windows DLLs behind the same
-// API through bbhost's PE loader (host/upscaler_ffx.h upscaler_ffx_pe_api). Used for FSR when FSR 4 is chosen and
-// the DLLs offer it here; FSR 3 (and FSR 4 where it is not offered) stays bbhost's own library.
+// FSR 4 on Linux: AMD's own Windows DLLs behind the same API through bbhost's PE loader (host/upscaler_ffx.h
+// upscaler_ffx_pe_api). Used for FSR when FSR 4 is chosen and the DLLs offer it here; FSR 3 (and FSR 4 where it is not
+// offered) stays bbhost's own library.
 const ub_api* g_fsr4 = nullptr;
 ub_context* g_fsr4_ctx = nullptr;
 bool g_fsr4_attached = false;
@@ -168,12 +168,13 @@ bool open_fsr(const std::string& dir) {
     return true;
 }
 
-// FSR 4 through AMD's DLLs: BBHOST_LINUX_FSR4=1, or [upscaler] linux_fsr4 = true in bbhost.toml.
+// FSR 4 through AMD's DLLs, unless BBHOST_LINUX_FSR4=0 or [upscaler] linux_fsr4 = false in bbhost.toml: then they are
+// never loaded.
 bool linux_fsr4_wanted() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_LINUX_FSR4");
-        if (e && *e) return e[0] == '1';
-        return config_value("upscaler.linux_fsr4") == "true";
+        if (e && *e) return e[0] != '0';
+        return config_value("upscaler.linux_fsr4") != "false";
     }();
     return on;
 }
@@ -186,27 +187,27 @@ bool fsr4_dlls_beside_exe() {
     }();
     return beside;
 }
+// What keeps FSR 4 off before there is a device, "" for nothing (upscaler_open, before any other thread).
+std::string g_fsr4_off;
 void open_fsr4(const std::string& dir) {
-    if (!linux_fsr4_wanted()) return;
     const ub_api* api = upscaler_ffx_pe_api();
-    if (!api) {
-        host_log("upscaler: FSR 4 (linux_fsr4) asked for, but this build has no PE loader (x86-64 Linux only)");
+    g_fsr4_off = !linux_fsr4_wanted() ? "turned off: linux_fsr4 = false in bbhost.toml, or BBHOST_LINUX_FSR4=0"
+                 : !api               ? "this build has no loader for AMD's DLLs: x86-64 Linux only"
+                 : !fsr4_dlls_beside_exe()
+                     ? "AMD's amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll are not beside bbhost"
+                     : "";
+    if (!g_fsr4_off.empty()) {
+        host_log("upscaler: FSR 4 is not available: %s", g_fsr4_off.c_str());
         return;
     }
-    if (!fsr4_dlls_beside_exe()) {
-        host_log("upscaler: FSR 4 (linux_fsr4) asked for, but AMD's amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll are not "
-                 "beside bbhost (%s) - they come with the Windows package",
-                 dir.c_str());
-        return;
-    }
-    host_log("upscaler: FSR 4 through AMD's Windows DLLs and bbhost's PE loader - experimental and untested on Linux");
     ub_open_desc od{};
     od.struct_size = sizeof(od);
     od.vendor_folder = dir.c_str();
     od.engine_version = BBHOST_VERSION;
     od.log = &bridge_log;
     if (api->open_context(&od, &g_fsr4_ctx) != UB_OK) {
-        host_log("upscaler: FSR 4 is not available: %s", api->last_error(nullptr));
+        g_fsr4_off = api->last_error(nullptr);
+        host_log("upscaler: FSR 4 is not available: %s", g_fsr4_off.c_str());
         return;
     }
     g_fsr4 = api;
@@ -271,7 +272,7 @@ bool upscaler_open() {
         }
         host_log("upscaler: %s did not load: %s", p.c_str(), dlerror());
     }
-    // FSR 3 whatever the bridge: bbhost's FidelityFX library; FSR 4 beside it where asked for.
+    // FSR 3 whatever the bridge: bbhost's FidelityFX library; FSR 4 beside it, from AMD's DLLs.
     const bool fsr = open_fsr(dir);
     open_fsr4(dir);
     if (!h) {
@@ -388,17 +389,20 @@ void upscaler_attach(VkInstance instance, VkPhysicalDevice phys, VkDevice device
         host_log("upscaler: FSR %s%s%s", c.fsr ? "available: " : "not available", c.fsr ? c.fsr_versions.c_str() : "",
                  c.fsr || c.fsr_reason.empty() ? "" : (" (" + c.fsr_reason + ")").c_str());
     }
+    c.fsr4_reason = g_fsr4_off;
     if (g_fsr4 && g_fsr4->attach_device(g_fsr4_ctx, &dd) != UB_OK) {
-        host_log("upscaler: FSR 4's attach failed: %s", g_fsr4->last_error(g_fsr4_ctx));
+        c.fsr4_reason = g_fsr4->last_error(g_fsr4_ctx);
+        host_log("upscaler: FSR 4's attach failed: %s", c.fsr4_reason.c_str());
     } else if (g_fsr4) {
         g_fsr4_attached = true;
         ub_caps caps{};
         caps.struct_size = sizeof(caps);
         if (g_fsr4->get_caps(g_fsr4_ctx, &caps) == UB_OK) {
             c.fsr4 = caps.fsr4_available != 0;
+            c.fsr4_reason = caps.fsr_reason;
             if (c.fsr4) c.fsr_versions = caps.fsr_versions;  // (AMD's list, newest first)
-            host_log("upscaler: FSR 4 (AMD's DLLs, experimental) %s%s", c.fsr4 ? "available: " : "not available",
-                     c.fsr4 ? caps.fsr_versions : (std::string("(") + caps.fsr_reason + ")").c_str());
+            host_log("upscaler: FSR 4 (AMD's DLLs) %s%s", c.fsr4 ? "available: " : "not available",
+                     c.fsr4 ? caps.fsr_versions : (std::string(" (") + caps.fsr_reason + ")").c_str());
         }
     }
     g_caps_fsr4.store(c.fsr4, std::memory_order_relaxed);
@@ -419,7 +423,16 @@ bool upscaler_wants_compute_derivatives() {
 #if defined(_WIN32)
     return false;
 #else
-    return g_fsr != nullptr;
+    return g_fsr != nullptr || g_fsr4 != nullptr;
+#endif
+}
+
+bool upscaler_wants_fsr4(std::uint32_t vendor) {
+#if defined(_WIN32)
+    (void)vendor;
+    return false;
+#else
+    return g_fsr4 != nullptr && vendor == 0x1002;  // (AMD: FSR 4 runs on no other)
 #endif
 }
 
@@ -494,7 +507,7 @@ bool upscaler_offered(int index) {
     const bool tried = g_tried.load(std::memory_order_acquire);
     // FSR 3: the device's answer, or before there is one (the setup window) bbhost's FidelityFX library beside bbhost.
     if (index == 2) return tried ? g_caps_fsr.load(std::memory_order_relaxed) : ffx_beside_exe();
-    // FSR 4: only where asked for (linux_fsr4, experimental): the device's answer, or before there is one AMD's DLLs beside bbhost.
+    // FSR 4: the device's answer, or before there is one AMD's DLLs beside bbhost.
     if (index == 3) return linux_fsr4_wanted() && (tried ? g_caps_fsr4.load(std::memory_order_relaxed) : fsr4_dlls_beside_exe());
     if (index != 4) return false;
     // DLSS: the device's answer, or before there is one a bridge beside bbhost.
@@ -613,6 +626,20 @@ bool upscaler_evaluate(VkCommandBuffer cb, const UpscaleCall& c) {
     d.camera_fov_y = c.fov_y;
     d.dlss_preset = c.dlss_preset;  // a 1.0.0 bridge (no such field) reads its struct only as far as its own
     if (r.api->evaluate(r.ctx, cb, &d) == UB_OK) return true;
+#if !defined(_WIN32)
+    // FSR 4 failed and FSR 3 is there: only FSR 4 goes, and the next frame's route is FSR 3's.
+    if (r.api == g_fsr4 && g_caps_fsr.load(std::memory_order_relaxed)) {
+        const std::string why = r.api->last_error(r.ctx);
+        g_caps_fsr4.store(false, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(g_caps_mu);
+            g_caps.fsr4 = false;
+            g_caps.fsr4_reason = why;
+        }
+        host_log("upscaler: FSR 4's evaluate failed, FSR 3 from now on: %s", why.c_str());
+        return false;
+    }
+#endif
     g_failed.store(true, std::memory_order_relaxed);
     host_log("upscaler: evaluate failed, the plain picture from now on: %s", r.api->last_error(r.ctx));
     return false;
@@ -622,6 +649,7 @@ bool upscaler_evaluate(VkCommandBuffer cb, const UpscaleCall& c) {
 
 bool upscaler_open() { return false; }
 bool upscaler_wants_compute_derivatives() { return false; }
+bool upscaler_wants_fsr4(std::uint32_t) { return false; }
 bool upscaler_offered(int index) { return index == 0 || index == 1; }
 const VkInstanceCreateInfo* upscaler_prepare_instance(const VkInstanceCreateInfo* in) { return in; }
 void upscaler_instance_done(VkResult) {}

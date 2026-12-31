@@ -1051,7 +1051,17 @@ picture drawn at the Resolution and stretched to the window.
 | TAA | bbhost's own temporal anti-aliasing: any GPU, Windows and Linux, the 3D at the Resolution - one below the window keeps the game and its HUD at the window's size, as DLSS and FSR do |
 | DLSS | NVIDIA RTX cards, on Windows and on Linux: DLAA, Quality, Balanced or Performance (the 3D at the full Resolution, two thirds, about 59% or half each way) and its model (DLSS preset K, J, L or M) |
 | FSR 3 | AMD FidelityFX FSR 3.1.6, any GPU, on Windows and Linux (the Steam Deck included): Native AA, Quality, Balanced or Performance |
-| FSR 4 | AMD's newest, on Windows only, where the GPU and driver run it (FSR 3 elsewhere) |
+| FSR 4 | AMD's newest, on Windows and Linux (the Steam Deck included), where an AMD GPU and its driver run it (FSR 3 elsewhere) |
+
+On Linux FSR 4 is AMD's own code from its Windows DLLs, `amd_fidelityfx_loader_vk.dll`
+and `amd_fidelityfx_upscaler_vk.dll` beside bbhost, run inside bbhost by a small
+loader (`src/host/pe_loader.h`) without Wine: AMD publishes FSR 4 for Vulkan in no
+other form. They are loaded on an AMD GPU only. AMD's code picks the network for
+the GPU by its family - a small one for the Steam Deck and RDNA 3.5, larger ones for RDNA 2, 3
+and 4 - and offers none for the rest, where choosing FSR 4 runs FSR 3; so it does
+if FSR 4 fails while playing. The log's `upscaler: FSR 4` line says which it is.
+`linux_fsr4 = false` under `[upscaler]` in bbhost.toml, or `BBHOST_LINUX_FSR4=0`,
+keeps the DLLs from being loaded at all.
 
 Frame generation (AMD FidelityFX) runs on Windows only. Turning it on or
 off, or changing V-Sync while it is on, makes AMD's swapchain again: the

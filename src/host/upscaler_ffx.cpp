@@ -69,7 +69,8 @@ namespace {
 struct Ctx {
     // AMD's own Windows DLLs through host/pe_loader.h (FSR 4), not bbhost's library (FSR 3).
     bool pe = false;
-    bool fsr4 = false;  // (pe) the DLLs offer FSR 4 on this device
+    bool fsr4 = false;   // (pe) the DLLs offer FSR 4 on this device
+    std::string folder;  // (pe) where the DLLs are
     std::mutex mu;
     ub_log_fn log = nullptr;
     void* log_user = nullptr;
@@ -239,9 +240,42 @@ ub_result UB_CALL open_context(const ub_open_desc* desc, ub_context** out) {
 
 #if defined(BBHOST_HAVE_PE_LOADER)
 // FSR 4: AMD's signed Windows DLLs from the vendor folder (amd_fidelityfx_loader_vk.dll, which loads
-// amd_fidelityfx_upscaler_vk.dll), through host/pe_loader.h. Experimental, untested on Linux hardware.
+// amd_fidelityfx_upscaler_vk.dll), through host/pe_loader.h.
 constexpr const char* kPeLoaderDll = "amd_fidelityfx_loader_vk.dll";
 constexpr const char* kPeUpscalerDll = "amd_fidelityfx_upscaler_vk.dll";
+
+// Maps the DLLs and finds their API. Why not, or "".
+std::string load_dlls(Ctx& c) {
+    pe::set_root(c.folder);
+    pe::allow(kPeLoaderDll);
+    pe::allow(kPeUpscalerDll);
+    std::string error;
+    pe::Module* m = pe::load(kPeLoaderDll, &error);
+    if (!m) return std::string(kPeLoaderDll) + " did not load: " + error;
+    g_pe_create = reinterpret_cast<PeCreate>(pe::symbol(m, "ffxCreateContext"));
+    g_pe_destroy = reinterpret_cast<PeDestroy>(pe::symbol(m, "ffxDestroyContext"));
+    g_pe_query = reinterpret_cast<PeQuery>(pe::symbol(m, "ffxQuery"));
+    g_pe_dispatch = reinterpret_cast<PeDispatch>(pe::symbol(m, "ffxDispatch"));
+    if (!g_pe_create || !g_pe_destroy || !g_pe_query || !g_pe_dispatch) return std::string(kPeLoaderDll) + " lacks the FidelityFX API's functions";
+    c.create = &pe_create;
+    c.destroy = &pe_destroy;
+    c.query = &pe_query;
+    c.dispatch = &pe_dispatch;
+    return "";
+}
+
+// Whether FSR 4 can run on a device at all, from what Vulkan says of it: AMD's DLLs offer it on AMD's GPUs alone.
+std::string device_why_not_fsr4(const ub_device_desc& d) {
+    const auto props = d.get_instance_proc_addr
+                           ? reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(d.get_instance_proc_addr(d.instance, "vkGetPhysicalDeviceProperties"))
+                           : nullptr;
+    if (!props) return "FSR 4 needs Vulkan 1.3";
+    VkPhysicalDeviceProperties p{};
+    props(d.physical_device, &p);
+    if (p.vendorID != 0x1002) return "FSR 4 needs an AMD graphics card";
+    if (p.apiVersion < VK_API_VERSION_1_3) return "FSR 4 needs Vulkan 1.3";
+    return "";
+}
 
 ub_result UB_CALL open_context_pe(const ub_open_desc* desc, ub_context** out) {
     std::lock_guard<std::mutex> lk(g_open_mu);
@@ -255,36 +289,12 @@ ub_result UB_CALL open_context_pe(const ub_open_desc* desc, ub_context** out) {
         g_open_error = "open_context: one context a process, and one is open";
         return UB_ERR_STATE;
     }
-    const std::string folder = desc->vendor_folder && *desc->vendor_folder ? desc->vendor_folder : ".";
-    pe::set_root(folder);
-    pe::allow(kPeLoaderDll);
-    pe::allow(kPeUpscalerDll);
-    std::string error;
-    pe::Module* m = pe::load(kPeLoaderDll, &error);
-    if (!m) {
-        g_open_error = std::string(kPeLoaderDll) + " did not load: " + error;
-        return UB_ERR_UNAVAILABLE;
-    }
-    g_pe_create = reinterpret_cast<PeCreate>(pe::symbol(m, "ffxCreateContext"));
-    g_pe_destroy = reinterpret_cast<PeDestroy>(pe::symbol(m, "ffxDestroyContext"));
-    g_pe_query = reinterpret_cast<PeQuery>(pe::symbol(m, "ffxQuery"));
-    g_pe_dispatch = reinterpret_cast<PeDispatch>(pe::symbol(m, "ffxDispatch"));
-    if (!g_pe_create || !g_pe_destroy || !g_pe_query || !g_pe_dispatch) {
-        g_open_error = std::string(kPeLoaderDll) + " lacks the FidelityFX API's functions";
-        return UB_ERR_UNAVAILABLE;
-    }
     auto* c = new Ctx();
     c->pe = true;
+    c->folder = desc->vendor_folder && *desc->vendor_folder ? desc->vendor_folder : ".";
     c->log = desc->log;
     c->log_user = desc->log_user;
-    c->create = &pe_create;
-    c->destroy = &pe_destroy;
-    c->query = &pe_query;
-    c->dispatch = &pe_dispatch;
-    c->versions = offered_versions(*c);  // (without a device: may be empty; asked again at attach_device)
     g_pe_ctx = c;
-    say(*c, UB_LOG_INFO, "AMD's FidelityFX DLLs through bbhost's PE loader (experimental): %s%s", folder.c_str(),
-        c->versions.empty() ? "" : (" - FSR " + c->versions).c_str());
     *out = reinterpret_cast<ub_context*>(c);
     return UB_OK;
 }
@@ -356,9 +366,11 @@ ub_result UB_CALL attach_device(ub_context* cx, const ub_device_desc* desc) {
     c->cmd_barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(c->gdpa(c->device, "vkCmdPipelineBarrier"));
     c->reason = c->cmd_barrier ? device_why_not(*desc) : "the device has no vkCmdPipelineBarrier";
 #if defined(BBHOST_HAVE_PE_LOADER)
+    if (c->pe && c->reason.empty()) c->reason = device_why_not_fsr4(*desc);
+    if (c->pe && c->reason.empty()) c->reason = load_dlls(*c);
     if (c->pe && c->reason.empty()) {
         // The DLLs' Vulkan calls go to this device; what they offer for it.
-        pe::set_vulkan(desc->get_instance_proc_addr, desc->instance, desc->get_device_proc_addr, desc->device);
+        pe::set_vulkan(desc->get_instance_proc_addr, desc->instance, desc->physical_device, desc->get_device_proc_addr, desc->device);
         VkDeviceContext dc{};
         dc.vkDevice = desc->device;
         dc.vkPhysicalDevice = desc->physical_device;
@@ -370,7 +382,6 @@ ub_result UB_CALL attach_device(ub_context* cx, const ub_device_desc* desc) {
             c->reason = "AMD's DLLs stopped: " + pe::failure();
         else if (!c->fsr4)
             c->reason = "AMD's DLLs offer no FSR 4 on this GPU and driver (" + (c->versions.empty() ? std::string("none") : c->versions) + ")";
-        say(*c, UB_LOG_INFO, "FSR 4 through AMD's DLLs: %s", c->reason.empty() ? ("offered: " + c->versions).c_str() : c->reason.c_str());
     }
 #endif
     c->available = c->reason.empty() && !c->dead;

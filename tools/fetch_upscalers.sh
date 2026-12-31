@@ -9,6 +9,8 @@
 # generation stay off and TAA (bbhost's own) still runs.
 #
 #   tools/fetch_upscalers.sh DIR        the five DLLs into DIR, their licences into DIR/licenses/
+#   tools/fetch_upscalers.sh --fsr4 DIR   the two FSR 4 on Linux runs on (host/pe_loader.h), and AMD's licence
+#   tools/fetch_upscalers.sh --fsr4-files   their names
 #   tools/fetch_upscalers.sh --sha256 FILE   the pinned SHA-256 of one of them (tools/check_release_bundle.sh)
 #   tools/fetch_upscalers.sh --files    their names
 #   UPSCALERS_CACHE=DIR (default build/upscalers)   where the downloads are kept
@@ -46,8 +48,18 @@ if [ "${1:-}" = --files ]; then
     echo "$files"
     exit 0
 fi
+fsr4_files="amd_fidelityfx_loader_vk.dll amd_fidelityfx_upscaler_vk.dll"
+if [ "${1:-}" = --fsr4-files ]; then
+    echo "$fsr4_files"
+    exit 0
+fi
+fsr4=0
+if [ "${1:-}" = --fsr4 ]; then
+    fsr4=1 files=$fsr4_files
+    shift
+fi
 dest=${1:-}
-[ -n "$dest" ] || fail "usage: tools/fetch_upscalers.sh DIR"
+[ -n "$dest" ] || fail "usage: tools/fetch_upscalers.sh [--fsr4] DIR"
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 # One file of a repository at a tag: from raw.githubusercontent.com, where
 # github.com's /raw/ address redirects, then from github.com itself (on
@@ -64,7 +76,7 @@ download() {  # REPO TAG PATH OUT
 }
 
 cache=${UPSCALERS_CACHE:-build/upscalers}
-mkdir -p "$cache" "$dest/licenses/fidelityfx" "$dest/licenses/dlss" "$dest/licenses/upscaler_bridge"
+mkdir -p "$cache" "$dest/licenses/fidelityfx"
 for f in $files; do
     want=$(pin "$f")
     if [ "$f" = upscaler_bridge.dll ]; then
@@ -90,6 +102,11 @@ for f in $files; do
     cp "$kept" "$dest/$f"
 done
 cp third_party/fidelityfx/LICENSE-signedbin.md "$dest/licenses/fidelityfx/LICENSE.md"
+if [ "$fsr4" = 1 ]; then
+    echo "upscalers: FidelityFX $FFX_TAG (loader, upscaler) for FSR 4 on Linux into $dest, with AMD's licence"
+    exit 0
+fi
+mkdir -p "$dest/licenses/dlss" "$dest/licenses/upscaler_bridge"
 cp third_party/dlss/LICENSE.txt "$dest/licenses/dlss/LICENSE.txt"
 cp third_party/upscaler_bridge/LICENSE.txt "$dest/licenses/upscaler_bridge/LICENSE.txt"
 echo "upscalers: FidelityFX $FFX_TAG (loader, upscaler, frame generation), DLSS $DLSS_TAG and the upscaler bridge into $dest, with their licences"

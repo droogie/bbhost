@@ -6073,8 +6073,8 @@ bool start_locked() {
         }
         host_log("gpu: GL's clip space %s", g.has_depth_clip_control ? "clipped at -w (VK_EXT_depth_clip_control)"
                                                                       : "clipped at 0 as D3D's (no VK_EXT_depth_clip_control, or BBHOST_GL_CLIP_SPACE=0)");
-        // FSR 3's two pyramid shaders (bbhost's FidelityFX library on Linux,
-        // host/upscaler_ffx.h) declare compute shaders' derivative groups -
+        // FSR's pyramid shaders (FSR 3's in bbhost's FidelityFX library on Linux,
+        // host/upscaler_ffx.h, and FSR 4's) declare compute shaders' derivative groups -
         // DXC's form of their QuadReadAcross* - which the device must turn on
         // for them to be valid (AMD's own Windows shaders declare the same).
         if (upscaler_wants_compute_derivatives()) {
@@ -6087,8 +6087,21 @@ bool start_locked() {
                 vkGetPhysicalDeviceFeatures2(g.phys, &qf);
                 g.compute_derivatives = qd.computeDerivativeGroupLinear;
             }
-            host_log("gpu: compute shaders' derivative groups for FSR 3 %s", g.compute_derivatives ? "on (VK_KHR_compute_shader_derivatives)"
-                                                                                                  : "not offered by this device: FSR 3 runs without them, as on Windows");
+            host_log("gpu: compute shaders' derivative groups for FSR %s", g.compute_derivatives ? "on (VK_KHR_compute_shader_derivatives)"
+                                                                                                  : "not offered by this device: FSR runs without them, as on Windows");
+        }
+        // FSR 4 on RDNA 4: a network of 8-bit floats in cooperative matrices, which AMD's DLL picks wherever the card lists
+        // these two (host/pe_loader.h; the other cards' networks: below, before the device is made).
+        VkPhysicalDeviceProperties vp{};
+        vkGetPhysicalDeviceProperties(g.phys, &vp);
+        if (upscaler_wants_fsr4(vp.vendorID) && has("VK_KHR_cooperative_matrix") && has("VK_EXT_shader_float8")) {
+            VkPhysicalDeviceShaderFloat8FeaturesEXT q8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR qm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+            qm.pNext = &q8;
+            VkPhysicalDeviceFeatures2 qf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            qf.pNext = &qm;
+            vkGetPhysicalDeviceFeatures2(g.phys, &qf);
+            g.float8_matrices = qm.cooperativeMatrix && q8.shaderFloat8 && q8.shaderFloat8CooperativeMatrix;
         }
         // VK_EXT_memory_budget: what the driver says this process holds per
         // heap - the number to compare with nvidia-smi when instances starve.
@@ -6224,6 +6237,10 @@ bool start_locked() {
     if (multi_draw) dext.push_back("VK_EXT_multi_draw");
     if (g.has_depth_clip_control) dext.push_back("VK_EXT_depth_clip_control");
     if (g.compute_derivatives) dext.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    if (g.float8_matrices) {
+        dext.push_back("VK_KHR_cooperative_matrix");
+        dext.push_back("VK_EXT_shader_float8");
+    }
     if (g_want_present && has_swapchain) {
         dext.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         g.present_capable = true;
@@ -6636,6 +6653,44 @@ bool start_locked() {
         } else {
             host_log("gpu: bindless asked for, but the device lacks descriptor indexing or push descriptors; off");
         }
+    }
+    // FSR 4's networks (AMD's DLLs on Linux, host/pe_loader.h): what their shaders declare that bbhost's own do not, each
+    // where the device has it. Every one: 32 lanes asked of each pass, and descriptors AMD's backend leaves unbound where
+    // a pass has no use for them; all but RDNA 4's: packed 8-bit dot products. RDNA 3's and 4's: 8-bit integers. RDNA 4's:
+    // 8-bit floats in cooperative matrices, Vulkan's memory model, 16-bit storage and variable pointers.
+    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR fmatrix{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    VkPhysicalDeviceShaderFloat8FeaturesEXT ffloat8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
+    if (upscaler_wants_fsr4(g.vendor_id)) {
+        VkPhysicalDeviceVulkan13Features q13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceVulkan12Features q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        q12.pNext = &q13;
+        VkPhysicalDeviceVulkan11Features q11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+        q11.pNext = &q12;
+        VkPhysicalDeviceFeatures2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        q2.pNext = &q11;
+        vkGetPhysicalDeviceFeatures2(g.phys, &q2);
+        if (q13.subgroupSizeControl) f13.subgroupSizeControl = VK_TRUE;
+        if (q12.descriptorBindingPartiallyBound) f12.descriptorBindingPartiallyBound = VK_TRUE;
+        f13.shaderIntegerDotProduct = q13.shaderIntegerDotProduct;
+        f12.shaderInt8 = q12.shaderInt8;
+        f2.features.shaderStorageImageExtendedFormats = q2.features.shaderStorageImageExtendedFormats;
+        if (g.float8_matrices) {
+            f12.vulkanMemoryModel = q12.vulkanMemoryModel;
+            f11.storageBuffer16BitAccess = q11.storageBuffer16BitAccess;
+            f11.variablePointersStorageBuffer = q11.variablePointersStorageBuffer;
+            f11.variablePointers = q11.variablePointers;
+            fmatrix.cooperativeMatrix = VK_TRUE;
+            ffloat8.shaderFloat8 = VK_TRUE;
+            ffloat8.shaderFloat8CooperativeMatrix = VK_TRUE;
+            ffloat8.pNext = f13.pNext;
+            fmatrix.pNext = &ffloat8;
+            f11.pNext = &fmatrix;
+            f13.pNext = &f11;
+        }
+        host_log("gpu: for FSR 4: 8-bit dot products %s, 8-bit integers %s, required subgroup sizes %s, 8-bit float matrices %s",
+                 f13.shaderIntegerDotProduct ? "on" : "not offered", f12.shaderInt8 ? "on" : "not offered",
+                 f13.subgroupSizeControl ? "on" : "not offered", g.float8_matrices ? "on" : "not offered (RDNA 4's)");
     }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &f2;
